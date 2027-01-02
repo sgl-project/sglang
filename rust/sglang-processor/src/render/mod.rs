@@ -309,6 +309,14 @@ impl ChatFormatter {
         &self,
         request: &dyn OAIChatLikeRequest,
     ) -> Result<RenderedPrompt, TemplateError> {
+        reject_bigint_tool_arguments(request)?;
+        self.render_prompt_inner(request)
+    }
+
+    fn render_prompt_inner(
+        &self,
+        request: &dyn OAIChatLikeRequest,
+    ) -> Result<RenderedPrompt, TemplateError> {
         match self {
             ChatFormatter::HuggingFace {
                 formatter,
@@ -506,7 +514,7 @@ impl ChatFormatter {
                             Ok((prompt, String::new()))
                         }
                     }
-                    Err(message) => Err(RenderError::Failed(message)),
+                    Err(error) => Err(error),
                 }
             }
             ChatFormatter::Glm53 {
@@ -1165,7 +1173,7 @@ impl ChatFormatter {
                 })
             },
         );
-        Some(encoded.map_err(|message| TemplateError::Renderer { message }))
+        Some(encoded.map_err(TemplateError::from))
     }
 
     /// The template's stop strings — Python `Conversation.stop_str`
@@ -1400,6 +1408,31 @@ fn validate_parser_continuation(needs_prefix: bool) -> Result<(), TemplateError>
         return Err(TemplateError::NeedsRenderFallback {
             message: "the Python response template's assistant continuation prefix".into(),
         });
+    }
+    Ok(())
+}
+
+// Dynamo reparses string arguments and can round nested integers on fallback.
+fn reject_bigint_tool_arguments(request: &dyn OAIChatLikeRequest) -> Result<(), TemplateError> {
+    let oversized = match request.typed_messages() {
+        Some(messages) => messages
+            .iter()
+            .filter_map(|message| match message {
+                ChatCompletionRequestMessage::Assistant(assistant) => assistant.tool_calls.as_ref(),
+                _ => None,
+            })
+            .flatten()
+            .any(|call| crate::has_bigint_literal(&call.function.arguments)),
+        None => request.messages().try_iter().is_ok_and(|messages| {
+            messages
+                .filter_map(|message| message.get_attr("tool_calls").ok()?.try_iter().ok())
+                .flatten()
+                .filter_map(|call| call.get_attr("function").ok()?.get_attr("arguments").ok())
+                .any(|args| args.as_str().is_some_and(crate::has_bigint_literal))
+        }),
+    };
+    if oversized {
+        return Err(RenderError::Declined("integer beyond 64 bits".into()).into());
     }
     Ok(())
 }

@@ -439,12 +439,20 @@ pub fn lower_chat(
     render: impl FnOnce(&Value) -> Option<Vec<u32>>,
     tokenizer: Option<Arc<dyn OpenAiTokenizer>>,
 ) -> Result<(GenerateRequest, ChatResponder), Unsupported> {
+    if std::str::from_utf8(body).is_ok_and(crate::has_bigint_literal) {
+        return Err(Unsupported("integer_beyond_64_bits"));
+    }
     let original: Value =
         serde_json::from_slice(body).map_err(|_| Unsupported("unparsed_request"))?;
+    // Continuation handling can remove the final tool call before rendering.
+    if has_bigint_tool_arguments(&original) {
+        return Err(Unsupported("integer_beyond_64_bits"));
+    }
     lower_chat_value(&original, headers, settings, model, render, tokenizer)
 }
 
 /// Lower an already parsed request so a host can reuse it on decline.
+/// Callers must check integer precision before parsing the raw body.
 pub fn lower_chat_value(
     original: &Value,
     headers: &OpenAiHeaders<'_>,
@@ -828,6 +836,24 @@ fn has_tools_or_media(message: &Value) -> bool {
         || message["content"]
             .as_array()
             .is_some_and(|parts| parts.iter().any(media))
+}
+
+/// The outer JSON scanner skips strings, but renderers parse assistant arguments again.
+pub fn has_bigint_tool_arguments(body: &Value) -> bool {
+    let Some(messages) = body["messages"].as_array() else {
+        return false;
+    };
+    messages
+        .iter()
+        .filter(|m| {
+            m["role"]
+                .as_str()
+                .is_some_and(|role| role.eq_ignore_ascii_case("assistant"))
+        })
+        .filter_map(|m| m["tool_calls"].as_array())
+        .flatten()
+        .filter_map(|call| call["function"]["arguments"].as_str())
+        .any(crate::has_bigint_literal)
 }
 
 /// An assistant `reasoning` string, which `ChatCompletionMessageGenericParam`
@@ -2079,6 +2105,24 @@ mod tests {
             .filter_map(|event| serde_json::from_str::<Value>(event.strip_prefix("data: ")?).ok())
             .find_map(|chunk| chunk.get("usage").filter(|u| !u.is_null()).cloned())
             .expect("usage chunk")
+    }
+
+    #[test]
+    fn lower_chat_declines_integer_beyond_64_bits() {
+        let body = br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"extra":{"id":18446744073709551616}}"#;
+        let result = lower_chat(
+            body,
+            &OpenAiHeaders::default(),
+            &OpenAiSettings::default(),
+            &ChatModel::default(),
+            |_: &Value| Some(vec![1]),
+            None,
+        );
+        assert!(matches!(result, Err(Unsupported("integer_beyond_64_bits"))));
+        let messages = json!([{"role":"assistant","content":"prefix","tool_calls":[{
+            "type":"function","id":"a","function":{"name":"f","arguments":r#"{"n":18446744073709551617}"#}
+        }]}]);
+        assert_eq!(unsupported(messages), Some("integer_beyond_64_bits"));
     }
 
     #[test]

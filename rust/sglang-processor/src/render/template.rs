@@ -635,6 +635,7 @@ impl ChatFormatter {
         tools: Option<&Value>,
         format: Option<bool>,
     ) -> Result<(RenderedPrompt, String), TemplateError> {
+        super::reject_bigint_tool_arguments(request)?;
         if let ChatFormatter::Legacy(formatter) = self {
             let continuing_assistant = continuing
                 && matches!(
@@ -673,7 +674,7 @@ impl ChatFormatter {
             tools,
             add_generation_prompt: format,
         };
-        let prompt = self.render_prompt(&request)?;
+        let prompt = self.render_prompt_inner(&request)?;
         Ok((prompt, continuation.unwrap_or_default()))
     }
 }

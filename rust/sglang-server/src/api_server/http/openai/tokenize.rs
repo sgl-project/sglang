@@ -7,7 +7,11 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::{State, rejection::JsonRejection},
+    body::Bytes,
+    extract::{
+        FromRequest, Request, State,
+        rejection::{JsonRejection, MissingJsonContentType},
+    },
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::post,
@@ -22,7 +26,7 @@ use sglang_processor::{
 };
 
 use super::super::auth::DeclaredRoute;
-use super::chat::deserialize_compat_chat_request;
+use super::chat::{BIGINT_ERROR, ChatJsonError, deserialize_compat_chat_request, parse_chat_json};
 use super::template::{ChatFormatter, RenderedChat};
 use super::{AppState, contains_media};
 use crate::api_server::core::CoreError;
@@ -134,13 +138,18 @@ fn core_error(error: CoreError, operation: &str) -> Response {
     }
 }
 
-async fn tokenize(
-    State(state): State<Arc<AppState>>,
-    body: Result<Json<Value>, JsonRejection>,
-) -> Response {
-    let body = match body {
-        Ok(Json(body)) => body,
-        Err(rejection) => return invalid_body(rejection.body_text()),
+async fn tokenize(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    if !super::json_content_type(request.headers()) {
+        return invalid_body(MissingJsonContentType::default().body_text());
+    }
+    let bytes = match Bytes::from_request(request, &state).await {
+        Ok(bytes) => bytes,
+        Err(error) => return invalid_body(error.body_text()),
+    };
+    let body = match parse_chat_json(&bytes) {
+        Ok(body) => body,
+        Err(ChatJsonError::Invalid(message)) => return invalid_body(message),
+        Err(ChatJsonError::Bigint) => return bad_request(BIGINT_ERROR),
     };
     let body: TokenizeBody = match serde_json::from_value(body) {
         Ok(body) => body,

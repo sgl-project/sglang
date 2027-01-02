@@ -133,32 +133,51 @@ struct ChatBody {
     ignore_eos: bool,
 }
 
-struct ParsedChatBody {
-    raw: Value,
-    ignore_eos: bool,
-    input_ids: Option<Vec<i64>>,
-}
+pub(super) const BIGINT_ERROR: &str =
+    "The Rust chat server cannot represent JSON integers outside [-2^63, 2^64 - 1] exactly.";
 
-impl ParsedChatBody {
-    fn from_raw(raw: Value) -> serde_json::Result<Self> {
-        let ignore_eos = parse_ignore_eos(&raw).map_err(serde::de::Error::custom)?;
-        let input_ids =
-            parse_chat_input_ids(&raw["input_ids"]).map_err(serde::de::Error::custom)?;
-        if input_ids.as_ref().is_some_and(Vec::is_empty) {
-            return Err(serde::de::Error::custom("input_ids cannot be empty"));
+fn has_bigint(body: &[u8]) -> bool {
+    if !std::str::from_utf8(body).is_ok_and(sglang_processor::has_bigint_literal) {
+        return false;
+    }
+    let Ok(fields) = serde_json::from_slice::<BTreeMap<String, &serde_json::value::RawValue>>(body)
+    else {
+        // Leave malformed JSON to the normal extractor.
+        return false;
+    };
+    // Text-only tokenization does not use the chat template.
+    if fields
+        .get("messages")
+        .is_none_or(|messages| messages.get() == "null")
+    {
+        return false;
+    }
+    fields.into_iter().any(|(name, raw)| {
+        // Opaque metadata is logged from the original bytes. Floating-point
+        // sampling fields accept integer spellings and validate their own range.
+        match name.as_str() {
+            "extra" | "metadata" | "logit_bias" | "temperature" | "top_p" | "min_p"
+            | "frequency_penalty" | "presence_penalty" | "repetition_penalty" => false,
+            _ => sglang_processor::has_bigint_literal(raw.get()),
         }
-        Ok(Self {
-            raw,
-            ignore_eos,
-            input_ids,
-        })
-    }
+    })
 }
 
-impl<'de> Deserialize<'de> for ParsedChatBody {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Self::from_raw(Value::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+pub(super) enum ChatJsonError {
+    Invalid(String),
+    Bigint,
+}
+
+pub(super) fn parse_chat_json(body: &[u8]) -> Result<Value, ChatJsonError> {
+    // Screen the original digits before Value can round them, but keep
+    // syntax and number-out-of-range errors ahead of precision errors.
+    let bigint = has_bigint(body);
+    let Json(raw) = Json::<Value>::from_bytes(body)
+        .map_err(|error| ChatJsonError::Invalid(error.body_text()))?;
+    if bigint || sglang_processor::openai::has_bigint_tool_arguments(&raw) {
+        return Err(ChatJsonError::Bigint);
     }
+    Ok(raw)
 }
 
 pub(crate) struct BorrowedValue<'a>(pub(crate) &'a Value);
@@ -358,17 +377,12 @@ fn deserialize_compat_response_format(value: &Value) -> serde_json::Result<Optio
 
 impl ChatBody {
     fn from_raw(raw: Value, defaults: &super::ChatTemplateKwargs) -> serde_json::Result<Self> {
-        Self::from_parsed(ParsedChatBody::from_raw(raw)?, defaults)
-    }
-
-    fn from_parsed(
-        ParsedChatBody {
-            raw,
-            ignore_eos,
-            input_ids,
-        }: ParsedChatBody,
-        defaults: &super::ChatTemplateKwargs,
-    ) -> serde_json::Result<Self> {
+        let ignore_eos = parse_ignore_eos(&raw).map_err(serde::de::Error::custom)?;
+        let input_ids =
+            parse_chat_input_ids(&raw["input_ids"]).map_err(serde::de::Error::custom)?;
+        if input_ids.as_ref().is_some_and(Vec::is_empty) {
+            return Err(serde::de::Error::custom("input_ids cannot be empty"));
+        }
         let empty_messages = Value::Array(Vec::new());
         if raw["messages"].as_array().is_some_and(Vec::is_empty) {
             ChatFormatter::validate_metadata_flags(&raw).map_err(serde::de::Error::custom)?;
@@ -454,27 +468,26 @@ async fn chat_completions(
         return openai_error(StatusCode::BAD_REQUEST, message, false);
     }
     let defaults = &state.server_args.default_chat_template_kwargs;
-    let (parsed, render_declined) = match fallback {
+    let (raw, render_declined) = match fallback {
         lowered::Fallback::Parsed {
             raw,
             render_declined,
-        } => (
-            ChatBody::from_raw(raw, defaults).map_err(|error| {
-                format!("Failed to deserialize the JSON body into the target type: {error}")
-            }),
-            render_declined,
-        ),
-        lowered::Fallback::Bytes => (
-            Json::<ParsedChatBody>::from_bytes(&body)
-                .map_err(|error| error.body_text())
-                .and_then(|Json(parsed)| {
-                    ChatBody::from_parsed(parsed, defaults).map_err(|error| {
-                        format!("Failed to deserialize the JSON body into the target type: {error}")
-                    })
-                }),
-            false,
-        ),
+        } => (Ok(raw), render_declined),
+        lowered::Fallback::Bytes => (parse_chat_json(&body), false),
+        lowered::Fallback::Invalid(error) => (Err(error), false),
     };
+    let raw = match raw {
+        Ok(raw) => raw,
+        Err(ChatJsonError::Invalid(message)) => {
+            return openai_error(StatusCode::BAD_REQUEST, message, false);
+        }
+        Err(ChatJsonError::Bigint) => {
+            return openai_error(StatusCode::BAD_REQUEST, BIGINT_ERROR, false);
+        }
+    };
+    let parsed = ChatBody::from_raw(raw, defaults).map_err(|error| {
+        format!("Failed to deserialize the JSON body into the target type: {error}")
+    });
     let ChatBody {
         request:
             ChatRequest {

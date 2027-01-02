@@ -559,7 +559,7 @@ pub(super) fn validate_tool_call_names(message: &Value) -> Result<(), RenderErro
 }
 
 /// `validate_assistant_tool_call_names` + `normalize_assistant_tool_call_arguments(strict=True)`;
-/// deeply nested arguments beyond serde_json's recursion limit decline to the engine.
+/// deeply nested arguments and integers too large for serde_json decline to the engine.
 pub(in crate::render) fn parse_tool_arguments(message: &mut Value) -> Result<(), RenderError> {
     validate_tool_call_names(message)?;
     if message["role"] != "assistant" {
@@ -574,8 +574,13 @@ pub(in crate::render) fn parse_tool_arguments(message: &mut Value) -> Result<(),
             && let Some(text) = arguments.as_str()
         {
             let parsed = serde_json::from_str::<Value>(text).map_err(|error| {
-                if error.to_string().starts_with("recursion limit exceeded") {
+                let message = error.to_string();
+                if message.starts_with("recursion limit exceeded") {
                     RenderError::Declined("deeply nested tool arguments".into())
+                } else if message.starts_with("number out of range")
+                    && crate::has_bigint_literal(text)
+                {
+                    RenderError::Declined("integer beyond 64 bits".into())
                 } else {
                     "Assistant tool call function.arguments must be valid JSON.".into()
                 }
@@ -677,6 +682,21 @@ mod tests {
             let body = json!({"messages": messages});
             assert_eq!(continues_final_message(&body), Ok(false), "{messages}");
         }
+    }
+
+    #[test]
+    fn tool_argument_overflow_declines_only_for_integers() {
+        let parse = |number: &str| {
+            let args = format!(r#"{{"id":{number}}}"#);
+            parse_tool_arguments(&mut json!({"role":"assistant","tool_calls":[
+                {"function":{"name":"f","arguments":args}}
+            ]}))
+        };
+        assert!(matches!(
+            parse(&"9".repeat(400)),
+            Err(RenderError::Declined(_))
+        ));
+        assert!(matches!(parse("1e400"), Err(RenderError::Failed(_))));
     }
 
     #[test]

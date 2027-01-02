@@ -146,6 +146,7 @@ impl OpenAiChat {
 /// Input for the typed handler when lowering is disabled or declines.
 pub(super) enum Fallback {
     Bytes,
+    Invalid(super::chat::ChatJsonError),
     Parsed { raw: Value, render_declined: bool },
 }
 
@@ -164,7 +165,7 @@ pub(super) async fn chat(
     let body_bytes = body.clone();
     let render_state = state.clone();
     let (generate, mut responder) = tokio::task::spawn_blocking(move || {
-        let raw = serde_json::from_slice(&body_bytes).map_err(|_| Fallback::Bytes)?;
+        let raw = super::chat::parse_chat_json(&body_bytes).map_err(Fallback::Invalid)?;
         let mut render_declined = false;
         lower_value(
             &render_state,
@@ -1402,6 +1403,73 @@ mod tests {
                 "expected {expected:?} in {direct_body}"
             );
             assert_eq!(direct_body, body_json(fallback).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn bigint_metadata_keeps_sampling_and_cache_settings() {
+        let tokenizer_json = std::fs::read_to_string(tokenizer_path()).unwrap();
+        let state = answering_app_state_built(
+            Arc::new(ServerArgs {
+                served_model_name: "model".into(),
+                ..Default::default()
+            }),
+            ChatFormatter::deepseek_v4(true, Some(&tokenizer_json)).unwrap(),
+            Some(tokenizer()),
+            |request| {
+                let request = request.kind.generate().unwrap();
+                assert_eq!(request.sampling_params.top_k, 1);
+                assert_eq!(request.cache_salt.as_deref(), Some("tenant-a"));
+                chunk(request.rid.as_str(), "ok", true)
+            },
+            None,
+        );
+        let body = r#"{"model":"model","messages":[{"role":"user","content":"hi"}],
+            "top_k":1,"cache_salt":"tenant-a","extra":{"id":18446744073709551616}}"#;
+        let request = axum::http::Request::post("/v1/chat/completions")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let response = oneshot(super::super::routes().with_state(state), request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn logit_bias_accepts_integer_literals_in_float_range() {
+        let app = lowered_state(|rid| chunk(rid, "ok", true));
+        let body = r#"{"model":"model","messages":[{"role":"user","content":"hi"}],
+            "logit_bias":{"0":-100000000000000000000}}"#;
+        let request = axum::http::Request::post("/v1/chat/completions")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        assert_eq!(oneshot(app, request).await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn chat_and_tokenize_refuse_lossy_tool_arguments() {
+        let app = lowered_state(|rid| chunk(rid, "ok", true));
+        let args = r#"{"id":18446744073709551617}"#;
+        for arguments in [args.to_owned(), json!(args).to_string()] {
+            let body = r#"{"model":"model","messages":[{"role":"user","content":"hi"},
+                {"role":"assistant","tool_calls":[{"id":"a","type":"function",
+                "function":{"name":"f","arguments":ARGS}}]},
+                {"role":"tool","tool_call_id":"a","content":"ok"}]}"#
+                .replace("ARGS", &arguments);
+            for path in ["/v1/chat/completions", "/v1/tokenize"] {
+                let request = axum::http::Request::post(path)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.clone()))
+                    .unwrap();
+                let response = oneshot(app.clone(), request).await;
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                assert!(
+                    body_json(response)
+                        .await
+                        .to_string()
+                        .contains("cannot represent JSON integers")
+                );
+            }
         }
     }
 

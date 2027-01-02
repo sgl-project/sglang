@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use deepseek_recipe::openai::ChatCompletionRequest;
 use deepseek_recipe::request::{ConversationRequest, ConversionOptions, ProtocolRequest};
+use deepseek_recipe_core::messages::InputMessage;
 use deepseek_recipe_core::multimodal::ImageSource;
 use deepseek_recipe_core::special_tokens::SpecialTokensMap;
 use deepseek_recipe_encoding::PromptEncoding;
@@ -21,6 +22,7 @@ use super::pydantic_dump::{
 };
 use crate::py::python_json_compact;
 use crate::reasoning::{normalized_request_effort, requested_thinking};
+use crate::render::RenderError;
 use crate::render::template::ChatInput;
 
 /// The checkpoint tokenizer's image token; recipe's bundled tokenizer spells it `<｜image｜>`.
@@ -187,7 +189,7 @@ pub(in crate::render) fn render(
     input: ChatInput,
     request: &Value,
     defaults: &HashMap<String, Value>,
-) -> Result<(RenderedPrompt, Vec<String>), String> {
+) -> Result<(RenderedPrompt, Vec<String>), RenderError> {
     if let Some(message) =
         super::template_context::request_chat_template_error(request, Some(defaults))
     {
@@ -243,6 +245,19 @@ pub(in crate::render) fn render(
     }
 
     let converted = convert(body)?;
+    // Recipe parses historical arguments into serde_json values before emitting DSML.
+    for message in &converted.conversation.messages {
+        if let InputMessage::Assistant {
+            tool_calls: Some(calls),
+            ..
+        } = message
+            && calls
+                .iter()
+                .any(|call| crate::has_bigint_literal(&call.arguments))
+        {
+            return Err(RenderError::Declined("integer beyond 64 bits".into()));
+        }
+    }
     let rendered = if v41 {
         DeepseekV41Encoding::new()
             .with_special_tokens(special_tokens())
@@ -674,6 +689,22 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn recipe_declines_bigint_tool_history() {
+        let request = json!({"messages":[
+            {"role":"user","content":"Hi"},
+            {"role":"assistant","tool_calls":[{"id":"a","type":"function",
+                "function":{"name":"f","arguments":r#"{"id":18446744073709551617}"#}}]},
+            {"role":"tool","tool_call_id":"a","content":"ok"}
+        ]});
+        for v41 in [false, true] {
+            assert!(matches!(
+                render(v41, ChatInput::Chat, &request, &HashMap::new()),
+                Err(RenderError::Declined(_))
+            ));
+        }
+    }
+
+    #[test]
     fn message_tools_validation_stripping_and_tool_choice_parity() {
         let defaults = HashMap::new();
 
@@ -689,7 +720,10 @@ mod tests {
             ),
         ] {
             let err = render(false, ChatInput::Chat, &bad_body, &defaults).unwrap_err();
-            assert!(err.contains(want), "got `{err}`");
+            assert!(
+                matches!(&err, RenderError::Failed(message) if message.contains(want)),
+                "got `{err:?}`"
+            );
         }
 
         // User ignores and assistant strips `tools`.

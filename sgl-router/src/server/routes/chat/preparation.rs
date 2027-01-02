@@ -23,12 +23,14 @@ use crate::workers::{MediaUrlPolicy, Worker};
 use axum::http::HeaderMap;
 use bytes::Bytes;
 use serde::de::IgnoredAny;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{json, Number, Value};
 use sglang_processor::openai::{
-    has_reasoning_alias, lower_chat, lower_completion, GenerateRequest, OpenAiHeaders,
-    OpenAiSettings, Responder, ROUTING_KEY_HEADER,
+    has_bigint_tool_arguments, has_reasoning_alias, lower_chat, lower_completion, GenerateRequest,
+    OpenAiHeaders, OpenAiSettings, Responder, ROUTING_KEY_HEADER,
 };
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Startup-owned rendering and tokenization resources. Engine settings and routing
@@ -346,11 +348,7 @@ impl Preprocessor {
         // MiniMax-M3.1's thinking contract, before anything renders or forwards the
         // body, so the engine and the router's render see the same request.
         if path == CHAT_PATH && self.tokenizers.is_minimax_m31(&model.0) {
-            if let Ok(mut value) = serde_json::from_slice::<Value>(&body) {
-                if enforce_minimax_m31_thinking(&mut value)? {
-                    body = Bytes::from(serde_json::to_vec(&value).map_err(|_| invalid_request())?);
-                }
-            }
+            body = minimax_m31_body(body)?;
         }
         // The fleet's sampling contract applies to the client's body on both routes.
         let sampling_defaults =
@@ -418,12 +416,18 @@ impl Preprocessor {
         let can_forward_input_ids =
             forwarding_scope.is_some_and(|scope| scope != ForwardingScope::Never);
         let needs_tokens = should_tokenize_request(can_forward_input_ids, needs_request_tokens);
-        // Parse the full body only when rendering or routing needs tokens.
-        let parsed_body = needs_tokens
-            .then(|| serde_json::from_slice(&body))
-            .transpose()
-            .map_err(|_| invalid_request())?;
+        let raw_bigint = needs_tokens && has_bigint(&body);
+        let parsed_body = if !needs_tokens {
+            None
+        } else if raw_bigint {
+            Some(caller_fields(&body)?)
+        } else {
+            Some(serde_json::from_slice(&body).map_err(|_| invalid_request())?)
+        };
+        let bigint = raw_bigint
+            || (path == CHAT_PATH && parsed_body.as_ref().is_some_and(has_bigint_tool_arguments));
         let (tokens, render_fallback) = match parsed_body.as_ref() {
+            Some(body) if bigint && !has_caller_input_ids(body) => (None, path == CHAT_PATH),
             Some(body)
                 if path == CHAT_PATH
                     && (render_declined || scope.is_err())
@@ -475,7 +479,7 @@ impl Preprocessor {
             input_ids_forwarding: forwarding,
             forwarding_booked: false,
             engine_body: None,
-            parsed_body,
+            parsed_body: parsed_body.filter(|_| !bigint && path == CHAT_PATH),
             sampling_defaults,
             responder: None,
             prefill_metadata: PrefillMetadata {
@@ -592,7 +596,7 @@ impl Preprocessor {
             input_ids_forwarding: None,
             forwarding_booked: false,
             engine_body: None,
-            parsed_body: Some(value),
+            parsed_body: None,
             sampling_defaults: Vec::new(),
             responder: None,
             prefill_metadata: PrefillMetadata::default(),
@@ -812,6 +816,7 @@ impl PreparedRequest {
         &mut self,
         ctx: &crate::server::app_context::AppContext,
     ) -> Result<(), ApiError> {
+        let parsed = self.parsed_body.take();
         let Some(prefetcher) = ctx.mm_prefetch.as_deref() else {
             return Ok(());
         };
@@ -822,32 +827,21 @@ impl PreparedRequest {
         let Some(policy) = shared_media_url_policy(&workers) else {
             return Ok(());
         };
-        let value = match self.parsed_body.take() {
-            Some(value) => value,
-            None if !may_carry_http_image(&self.body) => return Ok(()),
-            None => match crate::off_worker::run(|| serde_json::from_slice::<Value>(&self.body)) {
-                Ok(value) => value,
-                // `parse_routing_fields` already accepted this body (for example
-                // an out-of-range float literal such as `1e400` that serde_json
-                // rejects). Skip prefetch and let the engine apply its own
-                // media URL policy.
-                Err(_) => return Ok(()),
-            },
-        };
-        let Some(media) = prefetcher.prefetch(&value, &self.model.0, &policy).await? else {
-            self.parsed_body = Some(value);
+        let Some(value) = parsed.or_else(|| prefetch_body(&self.body)) else {
             return Ok(());
         };
-        let (bytes, value) = crate::off_worker::run(|| {
+        let Some(media) = prefetcher.prefetch(&value, &self.model.0, &policy).await? else {
+            return Ok(());
+        };
+        let bytes = crate::off_worker::run(|| {
             let mut value = value;
             media.apply(&mut value);
-            serde_json::to_vec(&value).map(|bytes| (Bytes::from(bytes), value))
+            serde_json::to_vec(&value).map(Bytes::from)
         })
         .map_err(|e| {
             ApiError::Internal(anyhow::Error::new(e).context("serialize the prefetched body"))
         })?;
         self.engine_body = Some(EngineBody { bytes, policy });
-        self.parsed_body = Some(value);
         Ok(())
     }
 
@@ -859,7 +853,6 @@ impl PreparedRequest {
             return;
         }
         self.engine_body = None;
-        self.parsed_body = None;
     }
 
     /// The engine body for one dispatch attempt; each attempt brings its own
@@ -878,19 +871,19 @@ impl PreparedRequest {
             .as_ref()
             .filter(|_| self.input_ids_forwarding == Some(InputIdsForwarding::Forwarded))
             .map(|tokens| tokens.ids.as_slice());
-        // The first attempt consumes the cached parse; a retry re-parses `body`.
+        // Prefer the prefetched engine body when present; rebuild via RawValue
+        // so untouched fields (including integers past 64 bits) stay verbatim.
         let body = build_outgoing_body(
             self.engine_body
                 .as_ref()
                 .map_or(&self.body, |engine_body| &engine_body.bytes),
-            self.parsed_body.take(),
             input_ids,
             bootstrap,
             &self.sampling_defaults,
             engine_rid,
         )?;
         // Book only after the outgoing body exists; a request rejected here
-        // (an f64-overflow literal re-parsed for PD bootstrap) was never dispatched.
+        // was never dispatched.
         if let (Some(forwarding), false) = (self.input_ids_forwarding, self.forwarding_booked) {
             self.forwarding_booked = true;
             metrics.record_input_ids_forwarding(&self.model.0, forwarding);
@@ -1402,10 +1395,16 @@ pub(super) fn append_fields(body: &Bytes, fields: &[(&str, String)]) -> Option<B
     Some(Bytes::from(output))
 }
 
-/// Preserve original bytes where possible; reuse parsed JSON for token or bootstrap injection.
+fn to_raw_field<T: Serialize>(value: &T) -> Result<Box<RawValue>, ApiError> {
+    serde_json::value::to_raw_value(value).map_err(|e| {
+        ApiError::Internal(anyhow::Error::new(e).context("serialize injected request field"))
+    })
+}
+
+/// Preserve original bytes where possible; keep untouched JSON values verbatim
+/// via `RawValue` when injecting token IDs or bootstrap fields.
 fn build_outgoing_body(
     body: &Bytes,
-    parsed_body: Option<Value>,
     input_ids: Option<&[u32]>,
     bootstrap: Option<&BootstrapFields>,
     sampling_defaults: &[(SamplingField, Number)],
@@ -1427,30 +1426,24 @@ fn build_outgoing_body(
         }
     }
     crate::off_worker::run_for_body(body.len(), || {
-        let parsed = match parsed_body {
-            Some(cached_body) => cached_body,
-            None => serde_json::from_slice(body).map_err(|_| invalid_request())?,
-        };
-        let mut body_fields = match parsed {
-            Value::Object(map) => map,
-            _ => {
-                return Err(invalid_request());
-            }
-        };
+        // Keep every untouched JSON value verbatim, including integers past 64 bits
+        // and numbers outside f64 range, rather than round-tripping through Value.
+        let mut body_fields: BTreeMap<String, Box<RawValue>> =
+            serde_json::from_slice(body).map_err(|_| invalid_request())?;
         if let Some(rid) = rid {
-            body_fields.insert("rid".into(), Value::String(rid.to_owned()));
+            body_fields.insert("rid".into(), to_raw_field(&rid)?);
         }
         for (field, default) in sampling_defaults {
-            body_fields.insert(field.wire_name().into(), default.clone().into());
+            body_fields.insert(field.wire_name().into(), to_raw_field(default)?);
         }
         if let Some(token_ids) = input_ids {
-            body_fields.insert("input_ids".into(), json!(token_ids));
+            body_fields.insert("input_ids".into(), to_raw_field(&token_ids)?);
         }
         if let Some(bootstrap) = bootstrap {
-            body_fields.insert("bootstrap_host".into(), json!(bootstrap.host));
+            body_fields.insert("bootstrap_host".into(), to_raw_field(&bootstrap.host)?);
             // A missing port must be JSON null, not omitted; the engine's validator distinguishes them.
-            body_fields.insert("bootstrap_port".into(), json!(bootstrap.port));
-            body_fields.insert("bootstrap_room".into(), json!(bootstrap.room));
+            body_fields.insert("bootstrap_port".into(), to_raw_field(&bootstrap.port)?);
+            body_fields.insert("bootstrap_room".into(), to_raw_field(&bootstrap.room)?);
         }
         let bytes = serde_json::to_vec(&body_fields).map_err(|e| {
             ApiError::Internal(anyhow::Error::new(e).context("re-serialize injected request body"))
@@ -1975,6 +1968,100 @@ fn invalid_request() -> ApiError {
     ApiError::BadRequest("invalid request: body must be a JSON object".into())
 }
 
+fn has_bigint(body: &[u8]) -> bool {
+    std::str::from_utf8(body).is_ok_and(sglang_processor::has_bigint_literal)
+}
+
+// Read only caller IDs and their cache namespace without parsing opaque numbers.
+fn caller_fields(body: &[u8]) -> Result<Value, ApiError> {
+    let fields: BTreeMap<String, &RawValue> =
+        serde_json::from_slice(body).map_err(|_| invalid_request())?;
+    let mut caller = json!({});
+    for key in ["input_ids", "model", "lora_path", "cache_salt"] {
+        if let Some(raw) = fields.get(key) {
+            caller[key] = serde_json::from_str(raw.get()).unwrap_or(Value::Null);
+        }
+    }
+    Ok(caller)
+}
+
+// Prefetch reserializes the whole request. Leave media URL handling to the engine
+// if serde_json would round an integer or reject a number such as 1e400.
+fn prefetch_body(body: &[u8]) -> Option<Value> {
+    if !may_carry_http_image(body) {
+        return None;
+    }
+    crate::off_worker::run(|| {
+        if has_bigint(body) {
+            return None;
+        }
+        serde_json::from_slice(body)
+            .ok()
+            .filter(|value| !has_bigint_tool_arguments(value))
+    })
+}
+
+// Apply the same policy as count_tokens to just the string controls. Keep all
+// siblings raw, including numbers in chat_template_kwargs and tool history.
+fn minimax_m31_body(body: Bytes) -> Result<Bytes, ApiError> {
+    type Fields<'a> = BTreeMap<String, &'a RawValue>;
+    fn string(fields: &Fields<'_>, key: &str) -> Option<String> {
+        serde_json::from_str(fields.get(key)?.get()).ok()
+    }
+
+    let mut fields: Fields = serde_json::from_slice(&body).map_err(|_| invalid_request())?;
+    let mut controls = json!({"reasoning_effort": string(&fields, "reasoning_effort")});
+    let mut nested = Vec::new();
+    for (parent, keys) in [
+        ("thinking", &["type"][..]),
+        ("reasoning", &["effort", "reasoning_effort"]),
+        (
+            "chat_template_kwargs",
+            &["thinking_mode", "reasoning_effort"],
+        ),
+    ] {
+        let Some(raw) = fields.get(parent) else {
+            continue;
+        };
+        let Ok(children) = serde_json::from_str::<Fields>(raw.get()) else {
+            continue;
+        };
+        for key in keys {
+            if let Some(s) = string(&children, key) {
+                controls[parent][*key] = s.into();
+            }
+        }
+        nested.push((parent, children));
+    }
+    if !enforce_minimax_m31_thinking(&mut controls)? {
+        return Ok(body);
+    }
+
+    let low = to_raw_field(&"low")?;
+    if controls["reasoning_effort"] == "low" {
+        fields.insert("reasoning_effort".into(), &low);
+    }
+    let mut updates = Vec::new();
+    for (parent, mut children) in nested {
+        let mut changed = false;
+        for (key, value) in &mut children {
+            if controls[parent][key] == "low" {
+                *value = &low;
+                changed = true;
+            }
+        }
+        if changed {
+            updates.push((parent, to_raw_field(&children)?));
+        }
+    }
+    for (key, value) in &updates {
+        fields.insert((*key).into(), value);
+    }
+    serde_json::to_vec(&fields)
+        .map(Bytes::from)
+        .map_err(|_| invalid_request())
+}
+
 /// MiniMax-M3.1's thinking contract (its inspection manual and MiniMax's Provider
 /// Verifier, `m3_a_reasoning_effort`), which the engine does not enforce:
 ///
@@ -2044,6 +2131,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn minimax_m31_rewrites_only_effort_fields() {
+        let raw = br#"{"reasoning_effort":"minimal","reasoning":{"effort":"Minimal"},
+            "chat_template_kwargs":{"reasoning_effort":"minimal","id":18446744073709551617},
+            "messages":[{"role":"user","content":"minimal","id":18446744073709551617}]}"#;
+        let body = minimax_m31_body(Bytes::from_static(raw)).unwrap();
+        let text = std::str::from_utf8(&body).unwrap();
+        assert_eq!(text.matches("18446744073709551617").count(), 2);
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["reasoning_effort"], "low");
+        assert_eq!(value["reasoning"]["effort"], "low");
+        assert_eq!(value["chat_template_kwargs"]["reasoning_effort"], "low");
+        assert_eq!(value["messages"][0]["content"], "minimal");
+    }
+
+    #[test]
+    fn media_prefetch_skips_lossy_numbers() {
+        let body = r#"{"image_url":"https://example.org/a.png","id":18446744073709551617}"#;
+        assert!(prefetch_body(body.as_bytes()).is_none());
+        assert!(prefetch_body(body.replace("18446744073709551617", "1e20").as_bytes()).is_some());
+    }
+
+    #[test]
     fn minimax_m31_thinking_contract() {
         let run = |mut v: Value| enforce_minimax_m31_thinking(&mut v).map(|changed| (changed, v));
         for bad in [
@@ -2085,6 +2194,43 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn bigint_chat_preserves_original_body_and_caller_ids() {
+        let ctx = tokenizer_ctx_with_config(json!({
+            "chat_template": "{% for m in messages %}{{ m.content }}{% endfor %}"
+        }));
+        let prepare = |raw: &'static str| {
+            let body = Bytes::from_static(raw.as_bytes());
+            let mut request = ctx
+                .openai(
+                    Ok(Some(&OpenAiSettings::default())),
+                    CHAT_PATH,
+                    ModelId("stub-model".into()),
+                    parse_routing_fields(&body).unwrap(),
+                    &HeaderMap::new(),
+                    body.clone(),
+                    true,
+                    false,
+                )
+                .unwrap();
+            assert!(request.parsed_body.is_none());
+            let outgoing = request.outgoing_body(&ctx.metrics, None, None).unwrap();
+            assert_eq!(outgoing, body);
+            request
+        };
+        for raw in [
+            r#"{"model":"stub-model","messages":[{"role":"user","content":"hi"}], "extra":{"id":18446744073709551617}}"#,
+            r#"{"messages":[{"role":"assistant","content":"hi","tool_calls":[{"type":"function","id":"a","function":{"name":"f","arguments":"{\"id\":18446744073709551617}"}}]}]}"#,
+        ] {
+            assert!(prepare(raw).tokens.is_none());
+        }
+        let request = prepare(
+            r#"{"input_ids":[7,8,9],"cache_salt":"a","extra":{"id":18446744073709551617}}"#,
+        );
+        assert_eq!(request.input_token_count, 3);
+        assert_eq!(request.cache_namespace.cache_salt.as_deref(), Some("a"));
+    }
+
+    #[test]
     fn requested_token_metadata_requires_tokenization() {
         assert!(should_tokenize_request(false, true));
         assert!(!should_tokenize_request(false, false));
@@ -2100,6 +2246,10 @@ mod tests {
 
     /// The stub context with the tiny tokenizer, whose post-processor prepends BOS (id 256).
     fn tokenizer_ctx() -> Preprocessor {
+        tokenizer_ctx_with_config(json!({}))
+    }
+
+    fn tokenizer_ctx_with_config(config: Value) -> Preprocessor {
         let tokenizer = std::fs::read_to_string("tests/fixtures/tiny_tokenizer.json").unwrap();
         let mut tokenizer: Value = serde_json::from_str(&tokenizer).unwrap();
         tokenizer["post_processor"] = json!({"type": "TemplateProcessing",
@@ -2111,7 +2261,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tokenizer.json");
         std::fs::write(&path, tokenizer.to_string()).unwrap();
-        std::fs::write(dir.path().join("tokenizer_config.json"), "{}").unwrap();
+        std::fs::write(dir.path().join("tokenizer_config.json"), config.to_string()).unwrap();
         let mut ctx = crate::server::app_context::AppContext::stub();
         ctx.config.model.tokenizer_path = Some(path.to_str().unwrap().into());
         Preprocessor::new(
@@ -2398,23 +2548,39 @@ mod tests {
                 .as_object_mut()
                 .unwrap()
                 .extend(fields.as_object().unwrap().clone());
-            for value in [None, Some(original.clone())] {
-                let out =
-                    build_outgoing_body(&body, value, ids, bootstrap.as_ref(), &[], None).unwrap();
-                assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), expected);
-            }
+            let out = build_outgoing_body(&body, ids, bootstrap.as_ref(), &[], None).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn outgoing_body_preserves_bigint_literals_when_injecting_bootstrap() {
+        let huge = "9".repeat(400);
+        let raw = format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"extra":{{"u":18446744073709551616,"neg":-9223372036854775809,"huge":{huge}}}}}"#
+        );
+        let body = Bytes::from(raw);
+        let bootstrap = BootstrapFields {
+            host: "127.0.0.1".into(),
+            port: Some(8998),
+            room: 42,
+        };
+        let out = build_outgoing_body(&body, None, Some(&bootstrap), &[], Some("rid-1")).unwrap();
+        let text = std::str::from_utf8(&out).unwrap();
+        assert!(text.contains("18446744073709551616"), "got {text}");
+        assert!(text.contains("-9223372036854775809"), "got {text}");
+        assert!(text.contains(&huge), "got {text}");
+        assert!(text.contains(r#""bootstrap_room":42"#), "got {text}");
+        assert!(text.contains(r#""rid":"rid-1""#), "got {text}");
     }
 
     #[test]
     fn outgoing_body_without_injection_reuses_original_bytes() {
         for raw in [r#"{"model":"x"}"#, r#"{"model":"x","messages":[]}"#] {
             let body = Bytes::copy_from_slice(raw.as_bytes());
-            for value in [None, Some(serde_json::from_slice(&body).unwrap())] {
-                let out = build_outgoing_body(&body, value, None, None, &[], None).unwrap();
-                assert_eq!(out, body);
-                assert_eq!(out.as_ptr(), body.as_ptr());
-            }
+            let out = build_outgoing_body(&body, None, None, &[], None).unwrap();
+            assert_eq!(out, body);
+            assert_eq!(out.as_ptr(), body.as_ptr());
         }
     }
 
@@ -3014,7 +3180,7 @@ mod tests {
             &metrics(),
         )
         .unwrap();
-        let out = build_outgoing_body(&body, None, Some(&[1, 2, 3]), None, &inject, None).unwrap();
+        let out = build_outgoing_body(&body, Some(&[1, 2, 3]), None, &inject, None).unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&out).unwrap(),
             json!({
@@ -3145,13 +3311,11 @@ mod tests {
             let body = Bytes::copy_from_slice(raw.as_bytes());
             let inject = resolve_sampling_defaults(&config, &fields_of(raw), &metrics()).unwrap();
             assert_eq!(inject.len(), 2);
-            for value in [None, Some(serde_json::from_slice(&body).unwrap())] {
-                let out = build_outgoing_body(&body, value, None, None, &inject, None).unwrap();
-                assert_eq!(std::str::from_utf8(&out).unwrap(), expected, "{raw}");
-                let parsed: Value = serde_json::from_slice(&out).unwrap();
-                assert_eq!(parsed["temperature"], json!(1.0));
-                assert_eq!(parsed["n"], json!(1));
-            }
+            let out = build_outgoing_body(&body, None, None, &inject, None).unwrap();
+            assert_eq!(std::str::from_utf8(&out).unwrap(), expected, "{raw}");
+            let parsed: Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(parsed["temperature"], json!(1.0));
+            assert_eq!(parsed["n"], json!(1));
         }
     }
 
