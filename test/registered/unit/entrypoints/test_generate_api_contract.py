@@ -7,7 +7,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.testclient import TestClient
 
 from sglang.srt.entrypoints import http_server
@@ -82,6 +82,35 @@ class TestAbortRoute(CustomTestCase):
             response = client.post("/abort_request", json={"abort_all": True})
             self.assertEqual(response.status_code, 200)
             manager.abort_request.assert_called_with(rid="", abort_all=True)
+
+
+class TestValidateJsonRequest(CustomTestCase):
+    def test_optional_whitespace_before_content_type_parameters(self):
+        """A JSON Content-Type is still application/json when optional whitespace
+        surrounds the ';' before its parameters; the gate must admit both spellings."""
+        app = FastAPI()
+
+        async def echo(body: dict):
+            return body
+
+        app.add_api_route(
+            "/echo",
+            echo,
+            methods=["POST"],
+            dependencies=[Depends(http_server.validate_json_request)],
+        )
+        client = TestClient(app)
+        for content_type in (
+            "application/json; charset=utf-8",
+            "application/json ; charset=utf-8",
+        ):
+            with self.subTest(content_type=content_type):
+                response = client.post(
+                    "/echo",
+                    content=b'{"text": "hi"}',
+                    headers={"content-type": content_type},
+                )
+                self.assertEqual(response.status_code, 200)
 
 
 class TestGenerateRouteGate(CustomTestCase):
