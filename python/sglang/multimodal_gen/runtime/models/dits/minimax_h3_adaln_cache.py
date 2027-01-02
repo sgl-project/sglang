@@ -662,6 +662,16 @@ class MiniMaxH3AdalnCache(nn.Module):
         self.rebuilds = 0
 
     def load(self, device: torch.device) -> None:
+        # build(), host-tier swaps and invalidate() mutate these slabs in place,
+        # usually outside inference mode. If load() runs while an outer
+        # inference_mode is active (e.g. the MiniMax-H3 warmup/offload path),
+        # zeros() and to(device) would create inference tensors and the first
+        # rebuild would raise "Inplace update to inference tensor outside
+        # InferenceMode". Materialize the mutable slabs as regular tensors.
+        with torch.inference_mode(False):
+            self._load(device)
+
+    def _load(self, device: torch.device) -> None:
         if self.path is None:
             self._allocate(device)
             if self.host_cache_bytes > 0:
@@ -728,6 +738,13 @@ class MiniMaxH3AdalnCache(nn.Module):
         self.register_buffer("plan_lengths", plan_lengths.to(device), persistent=False)
         self.register_buffer("block_params", block_params.to(device), persistent=False)
         self.register_buffer("final_params", final_params.to(device), persistent=False)
+
+    def _apply(self, fn, recurse=True):
+        # The offload prefetch path moves these buffers between CPU and CUDA
+        # under an outer inference_mode. Let the move recreate them as regular
+        # tensors so the in-place writes in build() and invalidate() stay valid.
+        with torch.inference_mode(False):
+            return super()._apply(fn, recurse=recurse)
 
     def _allocate(self, device: torch.device) -> None:
         """Empty slab for the rebuild path; its pointers must never move.
