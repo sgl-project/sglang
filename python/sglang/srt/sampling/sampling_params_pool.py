@@ -217,7 +217,8 @@ class SamplingParamsPool:
         values = self.table.values.index_select(1, req_pool_indices)
         floats = values.view(torch.float32)
         seeds = None
-        if _deterministic():
+        # DICE verifies with the seeded sampler, so every row carries its seed.
+        if _deterministic() or get_spec().speculative_dice:
             seeds = _join_seed_halves(
                 values[self.table.SEED_LO], values[self.table.SEED_HI]
             )
@@ -225,7 +226,7 @@ class SamplingParamsPool:
             if get_spec().speculative_algorithm is not None:
                 print_warning_once(
                     "sampling_seed is ignored with speculative decoding unless "
-                    "--enable-deterministic-inference is set."
+                    "--enable-deterministic-inference or --speculative-dice is set."
                 )
             else:
                 seeds = _join_seed_halves(

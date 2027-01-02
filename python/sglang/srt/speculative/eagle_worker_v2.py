@@ -121,10 +121,10 @@ from sglang.srt.speculative.eagle_worker_common import (
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
     build_verify_draft_probs,
+    draft_child_probs,
     draft_probs_need_vocab_scatter,
     draft_scope,
     get_plan_stream,
-    renorm_draft_probs,
     sample_draft_proposal,
     select_top_k_tokens,
     spec_stage_span,
@@ -1007,13 +1007,16 @@ class EAGLEWorkerV2(BaseSpecWorker):
                         topk_p = torch.ones_like(topk_index, dtype=torch.float32)
                         forward_batch.positions.add_(1)
                 else:
-                    probs = renorm_draft_probs(
+                    # A draft row sits one position before the node it expands.
+                    forward_batch.positions.add_(1)
+                    probs = draft_child_probs(
                         logits_output.next_token_logits,
                         forward_batch.sampling_info,
-                        needs_draft_probs,
+                        positions=forward_batch.positions,
+                        rows_per_req=self.topk,
+                        hot_token_id=self.hot_token_id,
                     )
                     topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
-                    forward_batch.positions.add_(1)
                 if self.draft_runner.model_config.model_is_mrope and mrope is None:
                     forward_batch.mrope_positions.add_(1)
                 vocab_bound = (
@@ -1124,6 +1127,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             can_split_prefill=self.can_split_prefill_draft_extend,
             seed_dsa_topk_from_draft_extend=self.seed_dsa_topk_from_draft_extend,
             get_dsa_extend_topk_buf=self._get_dsa_extend_topk_buf,
+            hot_token_id=self.hot_token_id,
             mm_input_embeds=mm_input_embeds,
             iteration_ids=iteration_ids,
         )
@@ -1149,6 +1153,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             draft_runtime=self.draft_runtime,
             seed_dsa_topk_from_draft_extend=self.seed_dsa_topk_from_draft_extend,
             get_dsa_extend_topk_buf=self._get_dsa_extend_topk_buf,
+            hot_token_id=self.hot_token_id,
             vocab_shard_draft=self.vocab_shard_draft,
             iteration_ids=iteration_ids,
         )

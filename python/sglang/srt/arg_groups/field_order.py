@@ -649,5 +649,8 @@ POSITIONAL_FIELD_ORDER = (
     "model_forward_backend",
     "hicache_mamba_size",
     "enable_bf16_indexer",
+    "speculative_dice",
+    "speculative_dice_alpha",
+    "speculative_dice_sigma",
 )
 # fmt: on

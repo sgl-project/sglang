@@ -7,6 +7,8 @@ flashinfer is pinned because this runs on the cheap (5090) runner, where fa3
 
 import unittest
 
+import requests
+
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.abort_timeout_kit import AbortAllMixin
@@ -21,7 +23,7 @@ from sglang.test.kits.spec_server_kits import (
 )
 from sglang.test.server_fixtures.spec_eagle_fixture import Eagle3Base, EagleLlama2Base
 
-register_cuda_ci(est_time=840, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=900, stage="extra-a", runner_config="1-gpu-small")
 
 
 class TestEagle3Topk16(
@@ -93,6 +95,36 @@ class TestEagleLlama3TokenMap(EagleLlama2Base, SpecAccuracyKit):
         "thunlp/LLaMA3-Instruct-8B-FR-Spec/freq_32768.pt",
     )
     env_overrides = ((envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY, 1),)
+
+
+class TestEagle3Dice(Eagle3Base):
+    """DICE on an EAGLE3 tree (topk=4)."""
+
+    spec_topk = 4
+    spec_tokens = 8
+    extra_args = ("--speculative-dice",)
+
+    def test_sampling_seed_fixes_the_sample(self):
+        """A sampled request's sampling_seed decides its output, as without
+        speculative decoding; without DICE (or deterministic mode) the seed is ignored."""
+
+        def generate(seed):
+            requests.get(self.base_url + "/flush_cache")
+            return requests.post(
+                self.base_url + "/generate",
+                json={
+                    "text": "The capital of France is",
+                    "sampling_params": {
+                        "temperature": 1.0,
+                        "max_new_tokens": 64,
+                        "sampling_seed": seed,
+                    },
+                },
+            ).json()["text"]
+
+        first = generate(1)
+        self.assertEqual(generate(1), first)
+        self.assertNotEqual(generate(2), first)
 
 
 if __name__ == "__main__":

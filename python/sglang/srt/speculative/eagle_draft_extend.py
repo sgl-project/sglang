@@ -46,9 +46,9 @@ from sglang.srt.speculative.pp_draft_embedding import (
     resolve_draft_embed_and_head_for_runners,
 )
 from sglang.srt.speculative.spec_utils import (
+    draft_child_probs,
     draft_top1_proposal,
     load_token_map,
-    renorm_draft_probs,
     sample_draft_proposal,
 )
 from sglang.srt.utils.async_probe import maybe_detect_inf, maybe_detect_nan
@@ -508,6 +508,7 @@ def draft_extend_for_prefill(
     can_split_prefill: bool,
     seed_dsa_topk_from_draft_extend: bool = False,
     get_dsa_extend_topk_buf: Optional[Callable[[int], torch.Tensor]] = None,
+    hot_token_id: Optional[torch.Tensor] = None,
     mm_input_embeds: Optional[torch.Tensor] = None,
     iteration_ids: Optional[IterationIds] = None,
 ) -> EagleDraftInput:
@@ -533,6 +534,7 @@ def draft_extend_for_prefill(
             use_fused_draft_sample=use_fused_draft_sample,
             seed_dsa_topk_from_draft_extend=seed_dsa_topk_from_draft_extend,
             get_dsa_extend_topk_buf=get_dsa_extend_topk_buf,
+            hot_token_id=hot_token_id,
             mm_input_embeds=mm_input_embeds,
             iteration_ids=iteration_ids,
         )
@@ -573,6 +575,7 @@ def draft_extend_for_prefill(
         use_fused_draft_sample=use_fused_draft_sample,
         seed_dsa_topk_from_draft_extend=seed_dsa_topk_from_draft_extend,
         get_dsa_extend_topk_buf=get_dsa_extend_topk_buf,
+        hot_token_id=hot_token_id,
         mm_input_embeds=mm_input_embeds,
         iteration_ids=iteration_ids,
     )
@@ -589,6 +592,7 @@ def _draft_extend_for_prefill_split(
     use_fused_draft_sample: bool,
     seed_dsa_topk_from_draft_extend: bool = False,
     get_dsa_extend_topk_buf: Optional[Callable[[int], torch.Tensor]] = None,
+    hot_token_id: Optional[torch.Tensor] = None,
     mm_input_embeds: Optional[torch.Tensor],
     iteration_ids: Optional[IterationIds],
 ) -> EagleDraftInput:
@@ -629,6 +633,7 @@ def _draft_extend_for_prefill_split(
         use_fused_draft_sample=use_fused_draft_sample,
         seed_dsa_topk_from_draft_extend=seed_dsa_topk_from_draft_extend,
         get_dsa_extend_topk_buf=get_dsa_extend_topk_buf,
+        hot_token_id=hot_token_id,
         mm_input_embeds=(
             None if mm_input_embeds is None else mm_input_embeds[last_rows]
         ),
@@ -648,6 +653,7 @@ def _run_draft_extend_for_prefill(
     use_fused_draft_sample: bool,
     seed_dsa_topk_from_draft_extend: bool = False,
     get_dsa_extend_topk_buf: Optional[Callable[[int], torch.Tensor]] = None,
+    hot_token_id: Optional[torch.Tensor] = None,
     mm_input_embeds: Optional[torch.Tensor],
     iteration_ids: Optional[IterationIds] = None,
     write_cols: Optional[Cols] = None,
@@ -739,8 +745,12 @@ def _run_draft_extend_for_prefill(
             fused=use_fused_draft_sample,
         )
     else:
-        probs = renorm_draft_probs(
-            logits_output.next_token_logits, batch.sampling_info, False
+        probs = draft_child_probs(
+            logits_output.next_token_logits,
+            batch.sampling_info,
+            positions=batch.seq_lens,
+            rows_per_req=1,
+            hot_token_id=hot_token_id,
         )
         topk_p, topk_index = fast_topk(probs, topk, dim=-1)
     return EagleDraftInput(
@@ -771,6 +781,7 @@ def draft_extend_for_decode(
     draft_runtime: EagleDraftRuntime,
     seed_dsa_topk_from_draft_extend: bool = False,
     get_dsa_extend_topk_buf: Optional[Callable[[int], torch.Tensor]] = None,
+    hot_token_id: Optional[torch.Tensor] = None,
     vocab_shard_draft: bool = False,
     iteration_ids: Optional[IterationIds] = None,
 ) -> None:
@@ -935,10 +946,12 @@ def draft_extend_for_decode(
                 draft_logits_output.next_token_logits
             )
         else:
-            probs = renorm_draft_probs(
+            probs = draft_child_probs(
                 draft_logits_output.next_token_logits,
                 batch.sampling_info,
-                get_spec().speculative_use_rejection_sampling,
+                positions=batch_result.new_seq_lens,
+                rows_per_req=1,
+                hot_token_id=hot_token_id,
             )
             ret_topk_p, ret_topk_index = fast_topk(probs, topk, dim=-1)
         return None, ret_topk_p, ret_topk_index
