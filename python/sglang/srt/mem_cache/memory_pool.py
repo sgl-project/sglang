@@ -7810,6 +7810,13 @@ class MiniMaxSparseKVPool(KVCache):
             from sglang.kernels.ops.kvcache.minimax_store_kv_index import store_kv_index
 
             main = self.main_pool
+            # The kernel writes the buffers directly, past set_kv_buffer's check.
+            maybe_detect_oob(
+                loc,
+                0,
+                main.size + main.page_size,
+                "set_fused_kv_index_buffer (MiniMax sparse)",
+            )
             head_bytes = main.head_dim * main.dtype.itemsize
             if disable_value:
                 idx_k_cache = self.get_index_k_buffer(layer.layer_id).flatten(1)
