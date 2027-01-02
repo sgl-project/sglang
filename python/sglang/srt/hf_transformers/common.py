@@ -120,14 +120,12 @@ from sglang.srt.configs.inkling2 import (
 from sglang.srt.configs.internvl import InternVLChatConfig
 from sglang.srt.configs.qwen4_exp import Qwen4Config, Qwen4MoeConfig
 from sglang.srt.utils import get_bool_env_var, logger, lru_cache_frozenset
-from sglang.srt.utils.gguf_reference import (  # noqa: F401
-    check_gguf_file,
-    resolve_hf_gguf_reference,
+from sglang.srt.utils.gguf_reference import check_gguf_file as check_gguf_file
+from sglang.srt.utils.gguf_reference import (
+    resolve_hf_gguf_reference as resolve_hf_gguf_reference,
 )
-from sglang.srt.utils.hf_transformers_patches import (  # noqa: F401
-    get_rope_config,
-    normalize_rope_scaling_compat,
-)
+from sglang.srt.utils.hf_transformers_patches import get_rope_config as get_rope_config
+from sglang.srt.utils.hf_transformers_patches import normalize_rope_scaling_compat
 from sglang.srt.utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
 
 if get_bool_env_var("SGLANG_USE_MODELSCOPE"):
