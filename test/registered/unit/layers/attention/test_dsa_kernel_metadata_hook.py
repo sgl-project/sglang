@@ -1,5 +1,6 @@
 """Custom metadata must stay fresh without adding work to default DSA replay."""
 
+import json
 import sys
 from types import SimpleNamespace
 
@@ -128,6 +129,122 @@ def test_shared_step_metadata_needs_identical_steps(
     monkeypatch.setattr(_Step, "requires_eager_metadata", eager)
     backend = _multi_step_backend(monkeypatch)
     assert backend._shares_step_metadata is shares
+
+
+@pytest.mark.parametrize(
+    (
+        "adaptive",
+        "cfg_data",
+        "draft_tokens",
+        "max_reqs",
+        "capture_rows",
+        "disable_cg_legacy",
+        "route_cg_bs",
+        "mlp_sync_tp",
+        "expected",
+    ),
+    [
+        # DEFAULT_ADAPTIVE_CONFIG: R=2048, graph_max_bs=256 -> 2048 (not 16384).
+        (True, None, 4, 2048, 2048, False, None, 1, 2048),
+        # R=512, graph_max_bs=256 -> capture_max_rows=2048 protects steps=7.
+        (True, None, 4, 512, 2048, False, None, 1, 2048),
+        # Legacy disable_cuda_graph=True overridden by decode.backend=FULL still
+        # includes capture_max_rows (matching capture_decode_graph precedence).
+        (True, None, 4, 512, 2048, True, None, 1, 2048),
+        # Single full-width tier with low startup (steps=1, draft_tokens=2).
+        (True, {"1": {"candidate_steps": [1, 7]}}, 2, 12, None, False, None, 1, 96),
+        # b_0 > R clamps to slot 0 (_find_closest_bs); b_1 > R is skipped.
+        (
+            True,
+            {"16": {"candidate_steps": [1, 7]}, "32": {"candidate_steps": [0]}},
+            2,
+            4,
+            None,
+            False,
+            None,
+            1,
+            32,
+        ),
+        # Eager MLP-sync alignment: R=64 -> bs=63 at width=2 gives 126 -> 128.
+        (True, None, 4, 64, None, False, None, 8, 128),
+        # Non-monotonic config where cuda_graph_bs_decode pads raw_bs=32 -> 64.
+        (
+            True,
+            {"1": {"candidate_steps": [0]}, "64": {"candidate_steps": [3]}},
+            4,
+            32,
+            4,
+            False,
+            [64],
+            1,
+            128,
+        ),
+        # Non-adaptive and non-speculative paths keep the original formula.
+        (False, None, 4, 10, None, False, None, 1, 40),
+        (False, None, None, 0, None, False, None, 1, 1),
+    ],
+)
+def test_dcp_sharded_topk_max_rows_bound(
+    tmp_path,
+    monkeypatch,
+    adaptive,
+    cfg_data,
+    draft_tokens,
+    max_reqs,
+    capture_rows,
+    disable_cg_legacy,
+    route_cg_bs,
+    mlp_sync_tp,
+    expected,
+):
+    from sglang.srt.layers import dp_attention
+    from sglang.srt.model_executor.cuda_graph_config import (
+        Backend,
+        CudaGraphConfig,
+        PhaseConfig,
+    )
+    from sglang.srt.runtime_context import get_context
+
+    cfg_path = None
+    if cfg_data is not None:
+        cfg_file = tmp_path / "adaptive.json"
+        cfg_file.write_text(json.dumps(cfg_data))
+        cfg_path = str(cfg_file)
+    cg_backend = Backend.DISABLED if capture_rows is None else Backend.FULL
+    cg_bs = None if capture_rows is None else [1, 256]
+    args = {
+        "speculative_adaptive": adaptive,
+        "speculative_adaptive_config": cfg_path,
+        "disable_cuda_graph": disable_cg_legacy,
+        "cuda_graph_bs_decode": route_cg_bs,
+        "cuda_graph_config": CudaGraphConfig(
+            decode=PhaseConfig(backend=cg_backend, bs=cg_bs)
+        ),
+    }
+    if draft_tokens is not None:
+        args.update(
+            speculative_algorithm="EAGLE", speculative_num_draft_tokens=draft_tokens
+        )
+
+    def _max_decode_logits_rows():
+        if capture_rows is None:
+            raise AssertionError(
+                "max_decode_logits_rows must not be called when decode graphs are disabled"
+            )
+        return capture_rows
+
+    runner = SimpleNamespace(
+        max_running_requests=max_reqs,
+        max_decode_logits_rows=_max_decode_logits_rows,
+    )
+    monkeypatch.setattr(dp_attention, "require_mlp_sync", lambda: mlp_sync_tp > 1)
+    monkeypatch.setattr(
+        dsa_backend,
+        "get_parallel",
+        lambda: SimpleNamespace(attn_tp_size=mlp_sync_tp),
+    )
+    with get_context().override_server_args(**args):
+        assert dsa_backend._dcp_topk_max_rows(runner, draft_tokens) == expected
 
 
 if __name__ == "__main__":
