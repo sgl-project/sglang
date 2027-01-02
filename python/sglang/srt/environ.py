@@ -2651,6 +2651,10 @@ class Envs:
     # has no custom all-reduce that takes the rows it logs once and keeps the FP32
     # all-reduce.
     SGLANG_OPT_USE_INKLING2_BF16_EP_COMBINE = EnvBool(False)
+    # gfx950 ROCm, Inkling-2-Small at EP8 on AITER's fused MoE: decode batches
+    # (1-16 tokens) of the MXFP4 expert layers run the FlyDSL decode MoE
+    # (inkling2_flydsl_decode) instead of the fused front and AITER's stages.
+    SGLANG_INKLING2_FLYDSL_DECODE = EnvBool(False)
 
     # ===================================================================
     # DSA backend (GLM 5 and DeepSeek V3.2)
