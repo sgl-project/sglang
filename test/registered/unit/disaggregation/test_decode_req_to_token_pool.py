@@ -61,6 +61,20 @@ def test_request_pool_clear_keeps_row_generations_monotonic(pool_cls, pool_kwarg
     assert pool.req_generation[row].item() != stored_generation
 
 
+def test_decode_clear_resets_state_before_releasing_request_rows():
+    pool = HybridMambaDecodeReqToTokenPool.__new__(HybridMambaDecodeReqToTokenPool)
+    pool._alloc_size = 3
+    pool.free_slots = []
+
+    def clear_state():
+        assert pool.free_slots == []
+
+    pool.state = SimpleNamespace(clear=clear_state)
+    pool.clear()
+
+    assert pool.free_slots == [1, 2]
+
+
 def _decode_mamba_spec_state_size(*, size, pre_alloc_size, verify_rows, replayssm_spec):
     captured = {}
 
