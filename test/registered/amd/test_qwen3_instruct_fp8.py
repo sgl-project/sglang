@@ -50,7 +50,7 @@ class TestQwen3Instruct2507FP8(CustomTestCase):
         kill_process_tree(cls.process.pid)
 
     def test_a_gsm8k(self):
-        requests.get(self.base_url + "/flush_cache")
+        requests.post(self.base_url + "/flush_cache")
         check_gsm8k(self, self.model, min_accuracy=0.95)
 
     def test_bs_1_speed(self):

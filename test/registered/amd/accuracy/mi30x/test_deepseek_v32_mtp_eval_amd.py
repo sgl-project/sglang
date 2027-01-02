@@ -89,7 +89,7 @@ class TestDeepseekV32TPMTP(CustomTestCase):
 
         Named with 'a' prefix to run first (alphabetically) to warm up the server.
         """
-        requests.get(self.base_url + "/flush_cache")
+        requests.post(self.base_url + "/flush_cache")
         check_gsm8k(
             self,
             "deepseek-v32 TP+MTP MI325",

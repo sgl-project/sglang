@@ -110,7 +110,7 @@ def launch_kimi(model, base_url, tp_size, timeout, *, watchdog_timeout=None):
 
 
 def check_kimi_accuracy(case, name, gpu, model, tp_size, threshold):
-    requests.get(case.base_url + "/flush_cache")
+    requests.post(case.base_url + "/flush_cache")
     acc = evaluate_few_shot(case.base_url)["accuracy"]
     status = "✅ PASS" if acc >= threshold else "❌ FAIL"
     print(f"  accuracy={acc:.3f} threshold={threshold} {status}")

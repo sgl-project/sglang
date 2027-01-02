@@ -1122,7 +1122,7 @@ def _refuse_decision_layout(obj: EmbeddingReqInput) -> None:
         raise ValueError("decision_layout is set only by /v1/systemone")
 
 
-@app.api_route("/flush_cache", methods=["GET", "POST"])
+@app.post("/flush_cache")
 async def flush_cache(timeout: float = Query(0.0, ge=0.0)):
     """Flush the radix cache."""
     ret = await _global_state.tokenizer_manager.flush_cache(timeout_s=timeout)
@@ -1314,7 +1314,7 @@ async def get_hicache_l3_cache_layout():
     return merged or disabled_l3_layout("No scheduler layout replies")
 
 
-@app.api_route("/start_profile", methods=["GET", "POST"])
+@app.post("/start_profile")
 async def start_profile_async(obj: Annotated[Optional[ProfileReq], Body()] = None):
     """Start profiling."""
     await _global_state.tokenizer_manager.start_profile(obj or ProfileReq())
@@ -1324,7 +1324,7 @@ async def start_profile_async(obj: Annotated[Optional[ProfileReq], Body()] = Non
     )
 
 
-@app.api_route("/stop_profile", methods=["GET", "POST"])
+@app.post("/stop_profile")
 async def stop_profile_async():
     """Stop profiling."""
     await _global_state.tokenizer_manager.stop_profile()
@@ -1334,7 +1334,7 @@ async def stop_profile_async():
     )
 
 
-@app.api_route("/set_trace_level", methods=["GET", "POST"])
+@app.post("/set_trace_level")
 def set_trace_level(level: int = Query(..., ge=0)):
     set_global_trace_level(level)
 
@@ -1344,7 +1344,7 @@ def set_trace_level(level: int = Query(..., ge=0)):
     )
 
 
-@app.api_route("/freeze_gc", methods=["GET", "POST"])
+@app.post("/freeze_gc")
 async def freeze_gc_async():
     """
     See engine.freeze_gc for more details.
@@ -1356,7 +1356,7 @@ async def freeze_gc_async():
     )
 
 
-@app.api_route("/start_expert_distribution_record", methods=["GET", "POST"])
+@app.post("/start_expert_distribution_record")
 async def start_expert_distribution_record_async():
     """Start recording the expert distribution. Clear the previous record if any."""
     await _global_state.tokenizer_manager.start_expert_distribution_record()
@@ -1366,7 +1366,7 @@ async def start_expert_distribution_record_async():
     )
 
 
-@app.api_route("/stop_expert_distribution_record", methods=["GET", "POST"])
+@app.post("/stop_expert_distribution_record")
 async def stop_expert_distribution_record_async():
     """Stop recording the expert distribution."""
     await _global_state.tokenizer_manager.stop_expert_distribution_record()
@@ -1376,7 +1376,7 @@ async def stop_expert_distribution_record_async():
     )
 
 
-@app.api_route("/dump_expert_distribution_record", methods=["GET", "POST"])
+@app.post("/dump_expert_distribution_record")
 async def dump_expert_distribution_record_async():
     """Dump expert distribution record."""
     await _global_state.tokenizer_manager.dump_expert_distribution_record()
@@ -1654,7 +1654,7 @@ async def get_weights_by_name(
         return _create_error_response(e)
 
 
-@app.api_route("/release_memory_occupation", methods=["GET", "POST"])
+@app.post("/release_memory_occupation")
 async def release_memory_occupation(
     obj: Annotated[ReleaseMemoryOccupationReqInput, Body()], request: Request
 ):
@@ -1665,7 +1665,7 @@ async def release_memory_occupation(
         return _create_error_response(e)
 
 
-@app.api_route("/resume_memory_occupation", methods=["GET", "POST"])
+@app.post("/resume_memory_occupation")
 async def resume_memory_occupation(
     obj: Annotated[ResumeMemoryOccupationReqInput, Body()], request: Request
 ):
@@ -1697,7 +1697,7 @@ async def check_weights(
     return ORJSONResponse(body, status_code=200 if success else HTTPStatus.BAD_REQUEST)
 
 
-@app.api_route("/slow_down", methods=["GET", "POST"])
+@app.post("/slow_down")
 async def slow_down(obj: Annotated[SlowDownReqInput, Body()], request: Request):
     """Slow down the system deliberately. Only for testing. Example scenario:
     when we want to test performance of D in large-scale PD disaggregation and have no enough nodes for P,
@@ -1758,7 +1758,7 @@ async def unload_lora_adapter(
     return ORJSONResponse(msgspec_to_builtins(result), status_code=status_code)
 
 
-@app.api_route("/open_session", methods=["GET", "POST"])
+@app.post("/open_session")
 async def open_session(obj: Annotated[OpenSessionReqInput, Body()], request: Request):
     """Open a session, and return its unique session id."""
     try:
@@ -1772,7 +1772,7 @@ async def open_session(obj: Annotated[OpenSessionReqInput, Body()], request: Req
         return _create_error_response(e)
 
 
-@app.api_route("/close_session", methods=["GET", "POST"])
+@app.post("/close_session")
 async def close_session(obj: Annotated[CloseSessionReqInput, Body()], request: Request):
     """Close the session."""
     try:
@@ -1782,7 +1782,7 @@ async def close_session(obj: Annotated[CloseSessionReqInput, Body()], request: R
         return _create_error_response(e)
 
 
-@app.api_route("/configure_logging", methods=["GET", "POST"])
+@app.post("/configure_logging")
 async def configure_logging(
     obj: Annotated[ConfigureLoggingReq, Body()], request: Request
 ):

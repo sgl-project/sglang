@@ -55,7 +55,7 @@ class TestQwen35EagleRS(CustomTestCase):
         kill_process_tree(cls.process.pid)
 
     def test_a_gsm8k(self):
-        requests.get(self.base_url + "/flush_cache")
+        requests.post(self.base_url + "/flush_cache")
 
         args = gsm8k_completion_args(self.base_url, self.model)
         metrics = run_eval(args)

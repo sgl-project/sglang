@@ -55,7 +55,7 @@ class TestKimiK2Instruct0905(CustomTestCase):
         kill_process_tree(cls.process.pid)
 
     def test_a_gsm8k(self):
-        requests.get(self.base_url + "/flush_cache")
+        requests.post(self.base_url + "/flush_cache")
         check_gsm8k(self, "Kimi-K2-Instruct-0905", parallel=512, min_accuracy=0.94)
 
     def test_bs_1_speed(self):

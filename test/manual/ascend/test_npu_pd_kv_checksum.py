@@ -335,7 +335,7 @@ class TestNpuPdKvChecksumMatrix(_NpuPdKvChecksumBase):
         for url in urls:
             deadline = time.monotonic() + 30
             while True:
-                response = requests.get(f"{url}/flush_cache", timeout=10)
+                response = requests.post(f"{url}/flush_cache", timeout=10)
                 if response.status_code == 200:
                     break
                 self.assertEqual(response.status_code, 400, response.text)

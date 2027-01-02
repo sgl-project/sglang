@@ -132,7 +132,7 @@ class TestStartProfile(CustomTestCase):
             )
         )
         self._post_request()
-        response = requests.get(
+        response = requests.post(
             f"{DEFAULT_URL_FOR_TEST}/stop_profile", headers=ADMIN_HEADERS_FOR_TEST
         )
         self.assertEqual(response.status_code, 200)

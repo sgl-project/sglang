@@ -106,7 +106,7 @@ class TestDeepseekV4ProFp4MTP(CustomTestCase):
         kill_process_tree(cls.process.pid)
 
     def test_a_gsm8k(self):
-        requests.get(self.base_url + "/flush_cache")
+        requests.post(self.base_url + "/flush_cache")
         check_gsm8k(
             self,
             f"deepseek-v4-pro-fp4 MTP, {FLASHMLA_BACKEND}",
