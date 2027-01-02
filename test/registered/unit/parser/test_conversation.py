@@ -537,10 +537,19 @@ class TestTemplateRegistry(CustomTestCase):
         result = get_conv_template_by_model_path("llava-hf/llava-next-video-34b")
         self.assertEqual(result, "chatml-llava")
 
-    def test_get_conv_template_by_model_path_paddle_ocr(self):
-        """Test that paddleocr model path is matched correctly."""
-        result = get_conv_template_by_model_path("PaddleOCR/PaddleOCR-2.9")
-        self.assertEqual(result, "paddle-ocr")
+    def test_get_conv_template_by_model_path_paddle_ocr_uses_checkpoint_template(self):
+        """PaddleOCR-VL releases ship different chat templates (0.9B ends the
+        prompt in "Assistant: ", 1.5+ in "Assistant:\n"), so neither the path
+        nor model_type may pick the built-in paddle-ocr template."""
+        for path in ("PaddlePaddle/PaddleOCR-VL", "PaddlePaddle/PaddleOCR-VL-1.8"):
+            with self.subTest(path=path):
+                self.assertIsNone(get_conv_template_by_model_path(path))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with open(os.path.join(tmpdir, "config.json"), "w", encoding="utf-8") as f:
+                json.dump({"model_type": "paddleocr_vl"}, f)
+            self.assertEqual(get_model_type(tmpdir), "paddleocr_vl")
+            self.assertIsNone(get_conv_template_by_model_path(tmpdir))
+        self.assertTrue(chat_template_exists("paddle-ocr"))
 
     def test_get_conv_template_by_model_path_deepseek_ocr(self):
         """Test that deepseek-ocr model path is matched correctly."""
