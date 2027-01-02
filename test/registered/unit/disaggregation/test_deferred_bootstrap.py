@@ -1,9 +1,21 @@
 """Lifecycle tests for the shared pre-allocation bootstrap rendezvous."""
 
 import itertools
+import threading
 import unittest
+from collections import defaultdict
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
+from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.common import conn as common_conn
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
+from sglang.srt.disaggregation.common.conn import (
+    CommonKVManager,
+    CommonKVReceiver,
+    CommonKVSender,
+    KVTransferError,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
@@ -132,6 +144,201 @@ class TestDeferredBootstrap(unittest.TestCase):
             operation()
             self.assertTrue(self.table.lock.acquire(blocking=False))
             self.table.lock.release()
+
+
+class TestDuplicateBootstrapRoomOwnership(unittest.TestCase):
+    def _make_manager(self, *, is_prefill: bool) -> CommonKVManager:
+        mgr = CommonKVManager.__new__(CommonKVManager)
+        mgr.request_status = {}
+        mgr.failure_lock = threading.Lock()
+        mgr.failure_records = {}
+        mgr._status_lock = threading.Lock()
+        mgr._staging_lock = threading.Lock()
+        mgr._staging_outstanding = {}
+        mgr._deferred_ack_targets = {}
+        mgr._deferred_ack_poisoned_rooms = set()
+        mgr._closed_rooms = None
+        mgr._send_records = None
+        mgr._staging_ctx = None
+        mgr._dropped_aux_rooms = None
+        mgr.req_to_decode_prefix_len = {}
+        mgr.transfer_infos = {}
+        mgr.required_prefill_response_num_table = {}
+        mgr.prefill_response_tracker = {}
+        mgr.addr_to_rooms_tracker = defaultdict(set)
+        mgr.defer_decode_allocation = True
+        mgr.deferred_bootstrap = DeferredBootstrap(timeout=10) if is_prefill else None
+        mgr.sender_trace_module = None
+        mgr.is_dummy_cp_rank = False
+        mgr.enable_deferred_decode_kv_release = False
+        mgr.bootstrap_timeout = 30
+        mgr.waiting_timeout = 30
+        mgr._notify_bootstrap = Mock()
+        mgr._maybe_ack_drained_abort = Mock()
+        return mgr
+
+    def test_duplicate_sender_fails_inflight_room_and_isolates_failure_records(self):
+        mgr = self._make_manager(is_prefill=True)
+        with patch.object(
+            common_conn, "get_parallel", return_value=SimpleNamespace(num_dp_ranks=1)
+        ):
+            owner = CommonKVSender(mgr, "127.0.0.1:8765", bootstrap_room=42)
+            mgr.deferred_bootstrap.register(42, ("decode", 1234))
+            mgr.update_status(42, KVPoll.WaitingForInput)
+            mgr._notify_bootstrap.reset_mock()
+
+            duplicate = CommonKVSender(mgr, "127.0.0.1:8765", bootstrap_room=42)
+
+        # In-flight room collisions are ambiguous (handshake is keyed only by
+        # room), so the live room fails closed and notifies decode, while the
+        # duplicate does not take ownership or steal failure_records.
+        self.assertFalse(duplicate._owns_bootstrap_room)
+        self.assertEqual(duplicate.poll(), KVPoll.Failed)
+        self.assertFalse(duplicate.failed_by_requested_abort())
+        self.assertEqual(mgr.request_status[42], KVPoll.Failed)
+        self.assertEqual(mgr.failure_records[42], "Duplicate bootstrap room")
+        self.assertIs(mgr.deferred_bootstrap.rooms[42].owner, owner)
+        self.assertTrue(mgr.deferred_bootstrap.rooms[42].failed)
+        mgr._notify_bootstrap.assert_called_once_with(42, ([("decode", 1234)], True))
+
+        # The duplicate must raise its local reason without popping or clearing
+        # the owner's diagnostic record.
+        with self.assertRaises(KVTransferError) as dup_err:
+            duplicate.failure_exception()
+        self.assertEqual(dup_err.exception.failure_reason, "Duplicate bootstrap room")
+        self.assertFalse(dup_err.exception.is_from_another_rank)
+        self.assertEqual(mgr.request_status[42], KVPoll.Failed)
+        self.assertEqual(mgr.failure_records[42], "Duplicate bootstrap room")
+        self.assertIs(mgr.deferred_bootstrap.rooms[42].owner, owner)
+
+        # The real owner still consumes its own diagnostic record and cleans up.
+        with self.assertRaises(KVTransferError) as owner_err:
+            owner.failure_exception()
+        self.assertEqual(owner_err.exception.failure_reason, "Duplicate bootstrap room")
+        self.assertFalse(owner_err.exception.is_from_another_rank)
+        self.assertNotIn(42, mgr.request_status)
+        self.assertNotIn(42, mgr.failure_records)
+
+    def test_duplicate_sender_preserves_concluded_success_and_prior_failure(self):
+        # 1) Already-concluded / Success owner must not be flipped to Failed.
+        mgr = self._make_manager(is_prefill=True)
+        with patch.object(
+            common_conn, "get_parallel", return_value=SimpleNamespace(num_dp_ranks=1)
+        ):
+            owner = CommonKVSender(mgr, "127.0.0.1:8765", bootstrap_room=42)
+            mgr.deferred_bootstrap.conclude(42)
+            mgr.update_status(42, KVPoll.Success)
+            mgr._notify_bootstrap.reset_mock()
+
+            duplicate = CommonKVSender(mgr, "127.0.0.1:8765", bootstrap_room=42)
+
+        self.assertFalse(duplicate._owns_bootstrap_room)
+        self.assertEqual(duplicate.poll(), KVPoll.Failed)
+        self.assertEqual(mgr.request_status[42], KVPoll.Success)
+        self.assertNotIn(42, mgr.failure_records)
+        self.assertIs(mgr.deferred_bootstrap.rooms[42].owner, owner)
+        self.assertFalse(mgr.deferred_bootstrap.rooms[42].failed)
+        mgr._notify_bootstrap.assert_not_called()
+        with self.assertRaises(KVTransferError) as dup_err:
+            duplicate.failure_exception()
+        self.assertEqual(dup_err.exception.failure_reason, "Duplicate bootstrap room")
+        self.assertEqual(mgr.request_status[42], KVPoll.Success)
+
+        # 2) Already-failed owner keeps its original root-cause failure reason.
+        mgr2 = self._make_manager(is_prefill=True)
+        with patch.object(
+            common_conn, "get_parallel", return_value=SimpleNamespace(num_dp_ranks=1)
+        ):
+            owner2 = CommonKVSender(mgr2, "127.0.0.1:8765", bootstrap_room=43)
+            mgr2.record_failure(43, "RDMA write error")
+            mgr2.update_status(43, KVPoll.Failed)
+
+            duplicate2 = CommonKVSender(mgr2, "127.0.0.1:8765", bootstrap_room=43)
+
+        with self.assertRaises(KVTransferError) as dup2_err:
+            duplicate2.failure_exception()
+        self.assertEqual(dup2_err.exception.failure_reason, "Duplicate bootstrap room")
+        self.assertEqual(mgr2.failure_records[43], "RDMA write error")
+        with self.assertRaises(KVTransferError) as owner2_err:
+            owner2.failure_exception()
+        self.assertEqual(owner2_err.exception.failure_reason, "RDMA write error")
+        self.assertFalse(owner2_err.exception.is_from_another_rank)
+
+    def test_cancelled_room_owner_still_records_manager_failure(self):
+        mgr = self._make_manager(is_prefill=True)
+        mgr.deferred_bootstrap.cancel(99)
+        with patch.object(
+            common_conn, "get_parallel", return_value=SimpleNamespace(num_dp_ranks=1)
+        ):
+            sender = CommonKVSender(mgr, "127.0.0.1:8765", bootstrap_room=99)
+
+        self.assertTrue(sender._owns_bootstrap_room)
+        self.assertEqual(sender.poll(), KVPoll.Failed)
+        self.assertEqual(mgr.request_status[99], KVPoll.Failed)
+        self.assertEqual(
+            mgr.failure_records[99], "Duplicate or cancelled bootstrap room"
+        )
+        with self.assertRaises(KVTransferError) as err:
+            sender.failure_exception()
+        self.assertEqual(
+            err.exception.failure_reason, "Duplicate or cancelled bootstrap room"
+        )
+        self.assertFalse(err.exception.is_from_another_rank)
+        self.assertNotIn(99, mgr.request_status)
+        self.assertNotIn(99, mgr.failure_records)
+
+    def test_duplicate_receiver_fails_inflight_and_preserves_success(self):
+        # 1) In-flight decode collision fails closed so opposite-order A/B
+        # arrivals cannot cross-pair A's KV with B's receiver.
+        mgr = self._make_manager(is_prefill=False)
+        owner = CommonKVReceiver(mgr, "127.0.0.1:8765", bootstrap_room=42)
+        mgr.update_status(42, KVPoll.WaitingForInput)
+
+        duplicate = CommonKVReceiver(mgr, "127.0.0.1:8765", bootstrap_room=42)
+
+        self.assertFalse(duplicate._owns_bootstrap_room)
+        self.assertEqual(duplicate.poll(), KVPoll.Failed)
+        self.assertEqual(mgr.request_status[42], KVPoll.Failed)
+        self.assertEqual(owner.poll(), KVPoll.Failed)
+        self.assertEqual(mgr.failure_records[42], "Duplicate decode bootstrap room")
+
+        # Duplicate failure_exception must not pop the owner's failure record.
+        with self.assertRaises(KVTransferError) as dup_err:
+            duplicate.failure_exception()
+        self.assertEqual(
+            dup_err.exception.failure_reason, "Duplicate decode bootstrap room"
+        )
+        self.assertFalse(dup_err.exception.is_from_another_rank)
+        self.assertEqual(mgr.request_status[42], KVPoll.Failed)
+        self.assertEqual(mgr.failure_records[42], "Duplicate decode bootstrap room")
+
+        with self.assertRaises(KVTransferError) as owner_err:
+            owner.failure_exception()
+        self.assertEqual(
+            owner_err.exception.failure_reason, "Duplicate decode bootstrap room"
+        )
+        self.assertFalse(owner_err.exception.is_from_another_rank)
+        self.assertNotIn(42, mgr.request_status)
+        self.assertNotIn(42, mgr.failure_records)
+
+        # 2) Already-Success receiver must not be clobbered by a duplicate.
+        mgr2 = self._make_manager(is_prefill=False)
+        owner2 = CommonKVReceiver(mgr2, "127.0.0.1:8765", bootstrap_room=44)
+        mgr2.update_status(44, KVPoll.Success)
+
+        duplicate2 = CommonKVReceiver(mgr2, "127.0.0.1:8765", bootstrap_room=44)
+
+        self.assertFalse(duplicate2._owns_bootstrap_room)
+        self.assertEqual(duplicate2.poll(), KVPoll.Failed)
+        self.assertEqual(mgr2.request_status[44], KVPoll.Success)
+        self.assertEqual(owner2.poll(), KVPoll.Success)
+        self.assertNotIn(44, mgr2.failure_records)
+        with self.assertRaises(KVTransferError) as dup2_err:
+            duplicate2.failure_exception()
+        self.assertEqual(
+            dup2_err.exception.failure_reason, "Duplicate decode bootstrap room"
+        )
+        self.assertEqual(mgr2.request_status[44], KVPoll.Success)
 
 
 if __name__ == "__main__":
