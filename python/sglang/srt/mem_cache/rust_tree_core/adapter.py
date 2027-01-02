@@ -997,6 +997,20 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             )
         )
 
+    def touch_prefix(
+        self, params: MatchPrefixParams
+    ) -> list[CacheAction | ComponentAction]:
+        key = params.key
+        actions = self._binding.touch_prefix(
+            self._bindings.MatchParamsBinding(
+                key=_radix_key_buffer(key),
+                extra_key=key.extra_key,
+                cache_salt=key.cache_salt,
+                media_boundaries=key.media_identity.slice(0, key._raw_len()).boundaries,
+            )
+        )
+        return self._cache_actions_from_tagged(actions)
+
     def inc_full_pin(self, node_id: NodeId) -> None:
         self._binding.inc_full_pin(node_id)
 

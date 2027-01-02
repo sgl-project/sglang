@@ -53,7 +53,15 @@ def _raw_binding(core_class, is_eagle=False, slots=((0, "token"),), **overrides)
 @pytest.mark.parametrize("mutation", ["reorder", "duplicate", "past_end", "short_key"])
 @pytest.mark.parametrize(
     "operation",
-    ["match", "full_match", "swa_ranges", "swa_attach", "insert", "begin_insert"],
+    [
+        "match",
+        "touch",
+        "full_match",
+        "swa_ranges",
+        "swa_attach",
+        "insert",
+        "begin_insert",
+    ],
 )
 def test_native_calls_revalidate_mutated_media_boundaries(
     core_class, is_eagle, mutation, operation
@@ -92,6 +100,7 @@ def test_native_calls_revalidate_mutated_media_boundaries(
         params.media_boundaries = [(offset, b"a" * 32) for offset in offsets]
     calls = {
         "match": (binding.match_prefix, (params,)),
+        "touch": (binding.touch_prefix, (params,)),
         "full_match": (binding.match_full_device_prefix, (params,)),
         "swa_ranges": (binding.swa_tombstone_ranges, (params, 0, 4)),
         "swa_attach": (binding.attach_swa_window, (params, 0, 4, values)),

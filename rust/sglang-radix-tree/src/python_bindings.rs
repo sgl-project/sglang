@@ -1177,9 +1177,10 @@ macro_rules! __tree_core_methods {
                 &self,
                 py: Python<'_>,
                 params: &MatchParamsBinding,
-            ) -> PyResult<MatchResultBinding> {
-                // borrow media inputs and prepare only visited pages, without holding the GIL
-                let result = py.detach(|| {
+            ) -> PyResult<MatchResult> {
+                // Setters can change the constructor-validated snapshot before lookup.
+                validate_media_boundaries(&params.media_boundaries, params.key.len())?;
+                Ok(py.detach(|| {
                     let key = K::query_key(&params.key, &params.media_boundaries);
                     let params = MatchPrefixParams {
                         key: &key,
@@ -1189,8 +1190,7 @@ macro_rules! __tree_core_methods {
                         ),
                     };
                     self.core().match_prefix(&params)
-                });
-                MatchResultBinding::from_match_result(py, result)
+                }))
             }
 
             /// Read-only FULL-device match, independent of auxiliary components.
@@ -2932,9 +2932,20 @@ macro_rules! tree_core_binding {
                 py: Python<'_>,
                 params: &MatchParamsBinding,
             ) -> PyResult<MatchResultBinding> {
-                // setters can change the constructor-validated snapshot before lookup
-                validate_media_boundaries(&params.media_boundaries, params.key.len())?;
-                catch_native_panic(|| self.inner.match_prefix(py, params))
+                catch_native_panic(|| {
+                    MatchResultBinding::from_match_result(py, self.inner.match_prefix(py, params)?)
+                })
+            }
+
+            fn touch_prefix(
+                &self,
+                py: Python<'_>,
+                params: &MatchParamsBinding,
+            ) -> PyResult<Py<PyList>> {
+                catch_native_panic(|| {
+                    let result = self.inner.match_prefix(py, params)?;
+                    cache_actions_to_py(py, result.cache_actions)
+                })
             }
 
             /// Read-only FULL-device match, independent of auxiliary components.
