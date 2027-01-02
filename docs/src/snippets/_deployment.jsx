@@ -91,8 +91,8 @@
 //                      override the page value per cell (entry → config → "P50").
 //                      Legacy "Mean" data is being re-measured to P50; drop once done
 //   specDefaultMaxRunningRequests optional — positive integer overriding the
-//                      generic 48 ceiling in the speculative-decoding
-//                      --max-running-requests hint banner (default 48)
+//                      generic default in the speculative-decoding
+//                      --max-running-requests hint banner (default 48–128)
 //   multiNodeHints     optional — {[hwId]: string[]} prepended as `# ...` lines
 //   dockerImages       optional — `docker run` image, keyed by
 //                      `hw|variant|quant` then `variant|quant` then
@@ -387,7 +387,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     // Hanging indent: wrapped rows start at the flag column.
     commandLine: { display: "block", paddingInlineStart: "2ch", textIndent: "-2ch" },
     // Amber callout under the command when speculative decoding (MTP, DSpark, ...)
-    // is on but --max-running-requests isn't set (SGLang then caps it at 48).
+    // is on but --max-running-requests isn't set (SGLang then caps it at 48–128).
     mtpWarn: {
       display: "flex", alignItems: "flex-start", gap: "8px",
       margin: "0 10px 10px", padding: "8px 12px", borderRadius: "var(--sg-radius-inner)",
@@ -3919,8 +3919,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   }, [recipeTagsKey, recipeCommand]);
   // Speculative-decoding hint on the EFFECTIVE flags — speculation can arrive via
   // the Spec Decode overlay as well as the cell. SGLang resets
-  // --max-running-requests to 48 when spec is on and it's unset; verified for both
-  // EAGLE/MTP and DSPARK (server_args reports max_running_requests=48 either way).
+  // --max-running-requests to 48–128 when spec is on and it's unset; see
+  // _default_speculative_max_running_requests in arg_groups/speculative_hook.py.
   const isCommentOnlyCmd = isDynamic && isCommentOnlyCommand(command);
   const effFlags = isCommentOnlyCmd
     ? []
@@ -3932,7 +3932,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   const specMrrFlag = effFlags.find(
     (f) => f.split(/[\s=]/)[0] === "--max-running-requests");
   // Two cases, both worth surfacing when speculation is on:
-  //   mtpHint       — the flag is MISSING, so SGLang silently caps at 48 (a hazard)
+  //   mtpHint       — the flag is MISSING, so SGLang silently caps it (a hazard)
   //   specPinnedHint— the recipe PINS it, which is safe but is a fixed number the
   //                   reader still has to match to their own concurrency
   const mtpHint = !!specAlgoFlag && !specMrrFlag;
@@ -3940,7 +3940,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   const specMrrValue = specMrrFlag
     ? (specMrrFlag.split(/[\s=]/).filter(Boolean)[1] || "")
     : "";
-  const specDefaultMrr = config.specDefaultMaxRunningRequests ?? 48;
+  const specDefaultMrr = config.specDefaultMaxRunningRequests ?? "48–128 (by GPU memory and draft length)";
   // Name the algorithm in the banner rather than hardcoding "MTP" — the same reset
   // applies to DSpark and friends, and a DSpark user reading "(MTP)" would be
   // misled. The cookbook calls the EAGLE-based path MTP, so keep that mapping.

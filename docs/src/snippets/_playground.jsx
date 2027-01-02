@@ -2745,7 +2745,7 @@ export const Playground = ({ config }) => {
     },
     // Amber callout under the playground command when the effective (post-
     // override) command turns speculative decoding on without setting
-    // --max-running-requests (SGLang then caps it at 48).
+    // --max-running-requests (SGLang then caps it at 48–128).
     mtpWarn: {
       display: "flex", alignItems: "flex-start", gap: "8px",
       margin: "0 10px 10px", padding: "8px 12px", borderRadius: "var(--sg-radius-inner)",
@@ -3528,7 +3528,7 @@ export const Playground = ({ config }) => {
     ? (pgSpecAlgoFlag.split(/[\s=]/).filter(Boolean)[1] || "") : "";
   const pgSpecAlgoName = specAlgoLabels[pgSpecAlgoValue.toUpperCase()]
     || pgSpecAlgoValue || "MTP";
-  const specDefaultMrr = config.specDefaultMaxRunningRequests ?? 48;
+  const specDefaultMrr = config.specDefaultMaxRunningRequests ?? "48–128 (by GPU memory and draft length)";
 
   // Interleave prefill-CP + DP-Attention hint on the EFFECTIVE command:
   // models with `interleaveCpRequiresDp1` (e.g. DeepSeek-V4 on CUDA/HIP)

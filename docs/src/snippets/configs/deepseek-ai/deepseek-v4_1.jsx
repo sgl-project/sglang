@@ -15,6 +15,9 @@ export const config = {
 
   latencyPercentile: "P50",
 
+  // deepseek_v4_hook.py sets max_running_requests=256 before the speculative default applies.
+  specDefaultMaxRunningRequests: 256,
+
   supportedHardware: ["h200", "b200", "b300", "gb300", "vera-rubin", "mi355x", "rtxpro6000", "a3", "a5"],
 
   hardware: [
