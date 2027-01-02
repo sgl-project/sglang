@@ -658,3 +658,79 @@ def test_denoising_builds_scoped_fa_metadata(precision, ring_degree):
     )
     config["precision"] = "mxfp4"
     assert metadata.precision == precision
+
+
+def test_blocked_mask_conventions_agree_on_one_logical_mask():
+    """A boolean SDPA mask attends where True and an additive one attends at 0,
+    so collapsing the two branches silently inverts the boolean case.
+    """
+    from sglang.multimodal_gen.runtime.layers.attention.layer import (
+        blocked_mask_from_sdpa_mask,
+    )
+
+    allow = torch.tensor([[True, True, False], [True, False, False]])
+    blocked = blocked_mask_from_sdpa_mask(allow)
+    assert blocked.dtype == torch.bool
+    assert blocked.tolist() == [[False, False, True], [False, True, True]]
+    # Pi0.5 builds the same logical mask additively via prepare_attention_masks_4d.
+    for dtype in (torch.float32, torch.bfloat16):
+        additive = torch.where(allow, 0.0, -2.3819763e38).to(dtype)
+        assert torch.equal(blocked_mask_from_sdpa_mask(additive), blocked)
+
+
+def test_forward_masked_sends_blocked_mask_without_expanding_gqa(native):
+    """Short queries route too: a denoise step's 50 action tokens against the
+    cached prefix measured about 1.1x ahead of SDPA, so nothing may reintroduce
+    a lower bound on query length.
+    """
+    _, _, build, native_float = native
+    impl = build(num_kv_heads=2)
+    query = torch.randn(1, 8, 4, 64, dtype=torch.bfloat16)
+    key = torch.randn(1, 8, 2, 64, dtype=torch.bfloat16)
+    blocked = torch.zeros(1, 1, 8, 8, dtype=torch.bool)
+    blocked[..., -1] = True
+
+    out = impl.forward_masked(query, key, key, blocked_mask=blocked)
+
+    assert out is not None and out.shape == query.shape
+    native_float.assert_called_once()
+    kwargs = native_float.call_args.kwargs
+    assert kwargs["atten_mask"] is blocked
+    assert kwargs["input_layout"] == "BNSD"
+    # Grouped-query inputs stay unexpanded; the op is told the head counts.
+    assert (kwargs["num_heads"], kwargs["num_key_value_heads"]) == (4, 2)
+    assert native_float.call_args.args[1].shape[1] == 2
+
+
+def test_forward_masked_declines_rather_than_dropping_the_mask(native):
+    """An impl that cannot apply an external mask must return None so the caller
+    falls back to SDPA, instead of running unmasked attention. The operator takes
+    fp16 and bf16 only.
+    """
+    _, _, build, native_float = native
+    impl = build(num_kv_heads=2)
+    query = torch.randn(1, 8, 4, 64, dtype=torch.float32)
+    key = torch.randn(1, 8, 2, 64, dtype=torch.float32)
+    blocked = torch.zeros(1, 1, 8, 8, dtype=torch.bool)
+
+    assert impl.forward_masked(query, key, key, blocked_mask=blocked) is None
+    native_float.assert_not_called()
+
+
+@pytest.mark.parametrize("num_kv_heads, routed", [(4, False), (2, True)])
+def test_forward_masked_declines_multi_head_attention(native, num_kv_heads, routed):
+    """What the operator saves is the grouped-query head expansion SDPA needs.
+    With one KV head per query head there is nothing to skip and it measured at
+    parity, so it declines rather than widening what it touches for no gain. A
+    guard that degraded to always-true would cover that case silently.
+    """
+    _, _, build, native_float = native
+    impl = build(num_kv_heads=num_kv_heads)
+    query = torch.randn(1, 16, 4, 64, dtype=torch.bfloat16)
+    key = torch.randn(1, 16, num_kv_heads, 64, dtype=torch.bfloat16)
+    blocked = torch.zeros(1, 1, 16, 16, dtype=torch.bool)
+
+    out = impl.forward_masked(query, key, key, blocked_mask=blocked)
+
+    assert (out is not None) == routed
+    assert native_float.called == routed

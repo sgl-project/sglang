@@ -200,6 +200,30 @@ class AttentionImpl(ABC, Generic[T]):
         backend cannot serve these inputs that way."""
         return False
 
+    def forward_masked(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        *,
+        blocked_mask: torch.Tensor,
+        attn_metadata: T | None = None,
+    ) -> torch.Tensor | None:
+        """Attend under an explicit boolean mask, or None when unsupported.
+
+        ``blocked_mask`` is ``True`` where a query/key pair must not attend --
+        the inverse of a boolean SDPA mask -- and broadcasts to
+        ``[batch, num_heads, query_len, key_len]``. Q/K/V keep ``forward``'s
+        ``[batch, seq, heads, head_dim]`` layout, and grouped-query inputs stay
+        unexpanded.
+
+        Returns None, having computed nothing, when this backend cannot serve
+        these inputs, so the caller falls back to SDPA. A query row that blocks
+        every key has no defined output here; pass such a mask only when those
+        rows are dropped or ignored downstream.
+        """
+        return None
+
     def ulysses_qkv_format(
         self,
         query: torch.Tensor,

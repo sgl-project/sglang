@@ -499,6 +499,41 @@ def prepare_sdpa_mask(
     return (mask - 1.0) * torch.finfo(dtype).max
 
 
+def blocked_mask_from_sdpa_mask(mask: torch.Tensor) -> torch.Tensor:
+    """Invert an SDPA attention mask into the boolean mask fused backends take.
+
+    Boolean SDPA masks attend where True, additive masks attend at 0 and block
+    with a negative bias, and both become True-blocks-the-pair here. Valid only
+    for a mask that blocks or allows a pair outright: a soft bias would collapse
+    to "blocked" and change the scores.
+    """
+    if mask.dtype == torch.bool:
+        return ~mask
+    return mask != 0
+
+
+def sdpa_bool_mask(blocked: torch.Tensor, *, device: torch.device) -> torch.Tensor:
+    """Turn a True-blocks mask into the boolean mask SDPA attends under.
+
+    On torch_npu, SDPA is markedly slower given a float additive mask than a
+    boolean one at the same shape, and a binary mask loses nothing in the
+    conversion.
+
+    A query row that blocks every key is the one place the two forms can part,
+    and which way depends on the kernel. torch_npu returns the uniform average
+    over V under either, and CUDA's memory-efficient kernel zero-fills under
+    either. CPU PyTorch and CUDA's math kernel return the average for the float
+    mask but zero-fill the boolean one. None yields a NaN. Only use this where
+    such rows are dropped or ignored downstream.
+    """
+    mask = (~blocked).to(device=device)
+    if mask.dim() == 2:
+        return mask[:, None, None, :]
+    if mask.dim() == 3:
+        return mask[:, None, :, :]
+    return mask
+
+
 def build_varlen_mask_meta(
     key_mask: torch.Tensor,
 ) -> dict:
@@ -1077,6 +1112,7 @@ class LocalAttention(nn.Module):
         attn_mask: torch.Tensor | None = None,
         *,
         native_masked_gqa: bool = False,
+        mask_is_binary: bool = False,
     ) -> torch.Tensor:
         """
         Apply local attention between query, key and value tensors.
@@ -1085,6 +1121,11 @@ class LocalAttention(nn.Module):
             q (torch.Tensor): Query tensor of shape [batch_size, seq_len, num_heads, head_dim]
             k (torch.Tensor): Key tensor of shape [batch_size, seq_len, num_heads, head_dim]
             v (torch.Tensor): Value tensor of shape [batch_size, seq_len, num_heads, head_dim]
+            mask_is_binary (bool): Declares that ``attn_mask`` blocks or allows
+                each pair outright and carries no soft bias, letting a backend
+                serve it with a fused masked kernel instead of SDPA. Set it only
+                for a mask built that way, and only where query rows that block
+                every key are dropped or ignored downstream.
 
         Returns:
             torch.Tensor: Output tensor after local attention
@@ -1103,10 +1144,25 @@ class LocalAttention(nn.Module):
                 raise NotImplementedError(
                     "Skip Softmax does not support LocalAttention masks."
                 )
+            blocked = blocked_mask_from_sdpa_mask(attn_mask) if mask_is_binary else None
+            if blocked is not None:
+                fused_output = self.attn_impl.forward_masked(
+                    q,
+                    k,
+                    v,
+                    blocked_mask=blocked,
+                    attn_metadata=ctx_attn_metadata,
+                )
+                if fused_output is not None:
+                    return fused_output
             q_ = q.transpose(1, 2)
             k_ = k.transpose(1, 2)
             v_ = v.transpose(1, 2)
-            mask = prepare_sdpa_mask(attn_mask, dtype=q_.dtype, device=q_.device)
+            mask = (
+                sdpa_bool_mask(blocked, device=q_.device)
+                if blocked is not None
+                else prepare_sdpa_mask(attn_mask, dtype=q_.dtype, device=q_.device)
+            )
 
             if q_.shape[1] != k_.shape[1] and not native_masked_gqa:
                 repeat_factor = q_.shape[1] // k_.shape[1]
@@ -1145,6 +1201,7 @@ class LocalAttention(nn.Module):
         attn_mask: torch.Tensor | None = None,
         *,
         native_masked_gqa: bool = False,
+        mask_is_binary: bool = False,
     ) -> torch.Tensor:
         return _new_attention_output(q, v)
 
