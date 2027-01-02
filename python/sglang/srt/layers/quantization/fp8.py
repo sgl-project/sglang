@@ -196,6 +196,18 @@ _is_shuffle_moe_mxfp4 = is_gfx95_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
 
 
+def should_convert_mxfp8_to_block_fp8(quant_config: Optional[Fp8Config]) -> bool:
+    per_config = getattr(quant_config, "convert_mxfp8_to_block_fp8", None)
+    return bool(
+        (
+            _mxfp8_to_block_fp8_required
+            or (_is_hip and envs.SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE.get())
+        )
+        if per_config is None
+        else per_config
+    )
+
+
 def _require_fp4_dtype():
     fp4_dtype = getattr(torch, "float4_e2m1fn_x2", None)
     if fp4_dtype is None:
@@ -349,18 +361,15 @@ class Fp8Config(QuantizationConfig):
 
     @property
     def derived_weight_cache_error(self) -> Optional[str]:
-        if not self.use_mxfp8:
+        if not (self.use_mxfp8 and _is_hip and _is_gfx1250_supported):
             return None
-        per_config = self.convert_mxfp8_to_block_fp8
-        convert = (
-            (
-                _mxfp8_to_block_fp8_required
-                or (_is_hip and envs.SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE.get())
-            )
-            if per_config is None
-            else per_config
-        )
-        if not convert and resolve_mxfp8_dense_gemm_backend().is_gfx1250_mxfp8_native():
+        if should_convert_mxfp8_to_block_fp8(self):
+            return None
+        try:
+            is_native = resolve_mxfp8_dense_gemm_backend().is_gfx1250_mxfp8_native()
+        except (RuntimeError, ValueError):
+            return None
+        if is_native:
             return "gfx1250 native preshuffled MXFP8 layers do not support online weight updates."
         return None
 
@@ -760,14 +769,8 @@ class Fp8LinearMethod(LinearMethodBase):
         self.block_quant = (
             self.use_mxfp8 or self.quant_config.weight_block_size is not None
         )
-        per_config = self.quant_config.convert_mxfp8_to_block_fp8
-        self.convert_mxfp8_to_block = self.use_mxfp8 and (
-            (
-                _mxfp8_to_block_fp8_required
-                or (_is_hip and envs.SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE.get())
-            )
-            if per_config is None
-            else per_config
+        self.convert_mxfp8_to_block = (
+            self.use_mxfp8 and should_convert_mxfp8_to_block_fp8(self.quant_config)
         )
         self.weight_block_size = self.quant_config.weight_block_size
         self.use_npu_block_fp8 = (
@@ -1895,9 +1898,19 @@ class Fp8LinearMethod(LinearMethodBase):
                         "Untiled MXFP8 BF16-dequant fallback expects unquantized "
                         "activations, not a pre-quantized tuple."
                     )
+                w = layer.mxfp8_dequant_weight
+                if (
+                    x.dtype == torch.float16
+                    and self.mxfp8_dense_backend.is_gfx1250_mxfp8_native()
+                ):
+                    return F.linear(
+                        x.float(),
+                        w.float(),
+                        None if bias is None else bias.float(),
+                    ).to(x.dtype)
                 return F.linear(
                     x,
-                    layer.mxfp8_dequant_weight.to(x.dtype),
+                    w.to(x.dtype),
                     None if bias is None else bias.to(x.dtype),
                 )
             backend = self.mxfp8_dense_backend

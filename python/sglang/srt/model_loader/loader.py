@@ -2046,6 +2046,7 @@ class ShardedStateLoader(BaseModelLoader):
         with set_default_torch_dtype(model_config.dtype):
             with torch.device(device_config.device):
                 model = _initialize_model(model_config, self.load_config, quant_config)
+                _check_no_gfx1250_native_mxfp8(model, "sharded_state loading")
                 padded_weights = {}
                 for module_name, module in model.named_modules():
                     quant_method = getattr(module, "quant_method", None)
@@ -2386,24 +2387,33 @@ class PreshardedModelLoader(DefaultModelLoader):
 
             if is_hip() and is_gfx1250_supported():
                 from sglang.srt.layers.quantization.fp8 import (
-                    _mxfp8_to_block_fp8_required,
+                    Fp8Config,
+                    should_convert_mxfp8_to_block_fp8,
                 )
                 from sglang.srt.layers.quantization.fp8_utils import (
                     resolve_mxfp8_dense_gemm_backend,
                 )
 
-                if (
-                    _mxfp8_to_block_fp8_required
-                    or envs.SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE.get()
-                ):
-                    shard_config["mxfp8_dense_backend"] = "block_fp8_128"
+                try:
+                    quant_config = self.model_quant_config(model_config)
+                except Exception:
+                    shard_config["mxfp8_dense_backend"] = "unavailable"
                 else:
-                    try:
-                        shard_config["mxfp8_dense_backend"] = (
-                            resolve_mxfp8_dense_gemm_backend().value
-                        )
-                    except (RuntimeError, ValueError):
-                        shard_config["mxfp8_dense_backend"] = "unavailable"
+                    # Composite configs (e.g. QuarkConfig) can wrap inner MXFP8 linears.
+                    may_have_mxfp8 = quant_config is not None and (
+                        not isinstance(quant_config, Fp8Config)
+                        or quant_config.use_mxfp8
+                    )
+                    if may_have_mxfp8:
+                        if should_convert_mxfp8_to_block_fp8(quant_config):
+                            shard_config["mxfp8_dense_backend"] = "block_fp8_128"
+                        else:
+                            try:
+                                shard_config["mxfp8_dense_backend"] = (
+                                    resolve_mxfp8_dense_gemm_backend().value
+                                )
+                            except (RuntimeError, ValueError):
+                                shard_config["mxfp8_dense_backend"] = "unavailable"
         return shard_config
 
     @staticmethod
@@ -2476,21 +2486,24 @@ class PreshardedModelLoader(DefaultModelLoader):
                     (name, tuple(t.shape), str(t.dtype))
                     for name, t in state_dict.items()
                 )
-                from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+                from sglang.srt.utils import is_gfx1250_supported, is_hip
 
-                mxfp8_layouts = set()
-                for mod in meta_model.modules():
-                    qm = getattr(mod, "quant_method", None)
-                    if not (isinstance(qm, Fp8LinearMethod) and qm.use_mxfp8):
-                        continue
-                    if qm.convert_mxfp8_to_block:
-                        mxfp8_layouts.add("block_fp8_128")
-                    elif qm.mxfp8_dense_backend is not None:
-                        mxfp8_layouts.add(qm.mxfp8_dense_backend.value)
-                if mxfp8_layouts:
-                    sig_input.append(
-                        ("__mxfp8_dense_layouts__", tuple(sorted(mxfp8_layouts)))
-                    )
+                if is_hip() and is_gfx1250_supported():
+                    from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
+                    mxfp8_layouts = set()
+                    for mod in meta_model.modules():
+                        qm = getattr(mod, "quant_method", None)
+                        if not (isinstance(qm, Fp8LinearMethod) and qm.use_mxfp8):
+                            continue
+                        if qm.convert_mxfp8_to_block:
+                            mxfp8_layouts.add("block_fp8_128")
+                        elif qm.mxfp8_dense_backend is not None:
+                            mxfp8_layouts.add(qm.mxfp8_dense_backend.value)
+                    if mxfp8_layouts:
+                        sig_input.append(
+                            ("__mxfp8_dense_layouts__", tuple(sorted(mxfp8_layouts)))
+                        )
             del meta_model
             return self._hash_structural_signature(sig_input)
         except Exception as e:

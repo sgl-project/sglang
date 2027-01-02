@@ -1,7 +1,7 @@
 """Invariants for gfx1250 native 1x32 MXFP8 dense GEMM: dispatch policy,
-rank-uniform update guard, online/serialized GPU parity (split-K, untiled N/K
-fallback with mixed bias, strided M=1, plain layout), CP-TP decode context,
-and torch.compile fullgraph."""
+split-K selection, update/export guards, online/serialized GPU parity (tiled
+N%64==32, untiled N/K fallback with FP16 non-overflow, strided M=1, plain
+layout), CP-TP decode context restoration, and torch.compile fullgraph."""
 
 import types
 import unittest
@@ -13,6 +13,10 @@ import torch
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
     _block_quant_stack_applies,
 )
+from sglang.multimodal_gen.runtime.layers.quantization.mxfp8 import (
+    ComfyMXFP8LinearMethod,
+    MXFP8Config,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp import cp_decode_attn_tp
 from sglang.srt.layers.cp.cp_decode_attn_tp import CpDecodeAttnTpContext
@@ -23,6 +27,7 @@ from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.layers.quantization.fp8_utils import (
     Fp8GemmRunnerBackend,
     Mxfp8DenseGemmBackend,
+    _select_gfx1250_mxfp8_splitk,
     resolve_mxfp8_dense_gemm_backend,
 )
 from sglang.srt.layers.quantization.mxfp8_block_convert import (
@@ -30,6 +35,7 @@ from sglang.srt.layers.quantization.mxfp8_block_convert import (
 )
 from sglang.srt.layers.utils.common import linear_accepts_fp8_tuple
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_loader.loader import _check_no_gfx1250_native_mxfp8
 from sglang.srt.utils import is_gfx1250_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
@@ -37,27 +43,33 @@ from sglang.test.test_utils import CustomTestCase
 register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd")
 
 
-def _mxfp8_config(*, serialized: bool = True) -> Fp8Config:
-    return Fp8Config(
+def _mxfp8_config(
+    *, serialized: bool = True, convert_to_block: bool | None = None
+) -> Fp8Config:
+    cfg = Fp8Config(
         is_checkpoint_fp8_serialized=serialized,
         activation_scheme="dynamic",
         weight_block_size=[1, 32] if serialized else None,
         scale_fmt="ue8m0",
         use_mxfp8=True,
     )
+    cfg.convert_mxfp8_to_block_fp8 = convert_to_block
+    return cfg
 
 
 @contextmanager
 def _gfx1250_dispatch(
     *,
+    gfx1250: bool = True,
     native: bool = True,
     runner: Fp8GemmRunnerBackend = Fp8GemmRunnerBackend.AUTO,
     deterministic: bool = False,
+    force_block_convert: bool = False,
 ):
     with (
         patch.object(fp8_utils, "_is_hip", True),
         patch.object(fp8_utils, "_is_gfx95_supported", False),
-        patch.object(fp8_utils, "_is_gfx1250_supported", True),
+        patch.object(fp8_utils, "_is_gfx1250_supported", gfx1250),
         patch.object(fp8_utils, "_use_aiter_native_mxfp8_gfx1250", native),
         patch.object(
             mxfp8_input,
@@ -66,8 +78,9 @@ def _gfx1250_dispatch(
         ),
         patch.object(fp8_utils, "get_fp8_gemm_runner_backend", return_value=runner),
         patch.object(fp8_mod, "_is_hip", True),
+        patch.object(fp8_mod, "_is_gfx1250_supported", gfx1250),
         patch.object(fp8_mod, "_mxfp8_to_block_fp8_required", False),
-        envs.SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE.override(False),
+        envs.SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE.override(force_block_convert),
     ):
         yield
 
@@ -83,21 +96,80 @@ class TestGfx1250NativeMxfp8Dispatch(CustomTestCase):
             (False, R.AUTO, False, B.GFX95_DOT_SCALED),
         ]
         for native, runner, det, expected in cases:
-            with self.subTest(native=native, runner=runner, det=det):
-                with _gfx1250_dispatch(native=native, runner=runner, deterministic=det):
-                    self.assertEqual(resolve_mxfp8_dense_gemm_backend(), expected)
+            with (
+                self.subTest(native=native, runner=runner, det=det),
+                _gfx1250_dispatch(native=native, runner=runner, deterministic=det),
+            ):
+                self.assertEqual(resolve_mxfp8_dense_gemm_backend(), expected)
 
         with _gfx1250_dispatch(native=True):
             self.assertIsNotNone(_mxfp8_config().derived_weight_cache_error)
         with _gfx1250_dispatch(native=True, runner=R.TRITON):
             self.assertIsNone(_mxfp8_config().derived_weight_cache_error)
+        with _gfx1250_dispatch(gfx1250=False, native=True):
+            self.assertIsNone(_mxfp8_config().derived_weight_cache_error)
+        with _gfx1250_dispatch(native=True):
+            self.assertIsNone(
+                _mxfp8_config(convert_to_block=True).derived_weight_cache_error
+            )
+        with _gfx1250_dispatch(native=True, force_block_convert=True):
+            self.assertIsNone(_mxfp8_config().derived_weight_cache_error)
 
-        with _gfx1250_dispatch(native=False, runner=R.AITER):
-            with self.assertRaises(RuntimeError):
-                resolve_mxfp8_dense_gemm_backend()
-        with _gfx1250_dispatch(native=True, runner=R.AITER, deterministic=True):
-            with self.assertRaises(ValueError):
-                resolve_mxfp8_dense_gemm_backend()
+        with (
+            _gfx1250_dispatch(native=False, runner=R.AITER),
+            self.assertRaises(RuntimeError),
+        ):
+            resolve_mxfp8_dense_gemm_backend()
+        with (
+            _gfx1250_dispatch(native=True, runner=R.AITER, deterministic=True),
+            self.assertRaises(ValueError),
+        ):
+            resolve_mxfp8_dense_gemm_backend()
+
+    def test_splitk_and_guards(self):
+        splitk_cases = [
+            (False, (64, 2112, 4096), 1),
+            (True, (64, 2112, 4096), 8),
+            (True, (65, 2112, 4096), None),
+            (True, (16, 20480, 4096), 4),
+            (True, (16, 2112, 1024), None),
+        ]
+        for flydsl, (m, n, k), expected in splitk_cases:
+            with (
+                self.subTest(flydsl=flydsl, shape=(m, n, k)),
+                patch.object(fp8_utils, "_use_aiter_flydsl_splitk_gfx1250", flydsl),
+            ):
+                self.assertEqual(_select_gfx1250_mxfp8_splitk(m, n, k), expected)
+
+        with _gfx1250_dispatch(native=True):
+            mxfp8_method = Fp8LinearMethod(_mxfp8_config())
+            block_cfg = Fp8Config(
+                is_checkpoint_fp8_serialized=True,
+                activation_scheme="dynamic",
+                weight_block_size=[128, 128],
+            )
+            block_method = Fp8LinearMethod(block_cfg)
+
+        mxfp8_layer = torch.nn.Module()
+        mxfp8_layer.quant_method = mxfp8_method
+        block_layer = torch.nn.Module()
+        block_layer.quant_method = block_method
+        self.assertFalse(linear_accepts_fp8_tuple(mxfp8_layer))
+        self.assertTrue(linear_accepts_fp8_tuple(block_layer))
+        self.assertFalse(_block_quant_stack_applies(wkv_linears=[mxfp8_layer]))
+
+        with self.assertRaises(NotImplementedError):
+            _check_no_gfx1250_native_mxfp8(mxfp8_layer, "test_op")
+        _check_no_gfx1250_native_mxfp8(block_layer, "test_op")
+
+        with _gfx1250_dispatch(native=True):
+            comfy_cfg = MXFP8Config(
+                is_checkpoint_fp8_serialized=True,
+                layer_markers={"w": {}},
+            )
+            comfy_method = ComfyMXFP8LinearMethod(comfy_cfg)
+        with self.assertRaises(NotImplementedError):
+            comfy_method.process_weights_after_loading(torch.nn.Module())
 
 
 @unittest.skipUnless(
@@ -192,26 +264,38 @@ class TestGfx1250NativeMxfp8Gpu(CustomTestCase):
             )
 
             # Tiled K=4096 exercises split-K=8 (M<=64 when flydsl present) and CSV path (M>64).
-            for keep_plain in (False, True):
-                layer, wq, ws, w_ref = self._build_layer(
-                    method, 2112, 4096, keep_plain=keep_plain
-                )
-                if not keep_plain:
-                    layer.quant_method = method
-                    self.assertFalse(linear_accepts_fp8_tuple(layer))
-                    self.assertFalse(_block_quant_stack_applies(wkv_linears=[layer]))
-                else:
-                    torch.testing.assert_close(
-                        layer.weight.data.view(torch.uint8), wq.view(torch.uint8)
+            layer, _, _, w_ref = self._build_layer(method, 2112, 4096, keep_plain=False)
+            self.assertIsNotNone(layer._derived_weight_cache_error)
+            self.assertIsNotNone(layer._weight_export_error)
+            for m in (1, 64, 128):
+                with self.subTest(keep_plain=False, m=m):
+                    x = torch.randn((m, 4096), device="cuda", dtype=torch.bfloat16)
+                    b = torch.randn((2112,), device="cuda", dtype=torch.bfloat16)
+                    self._assert_parity(
+                        method.apply(layer, x, bias=b), self._quant_ref(x, w_ref, b)
                     )
-                    torch.testing.assert_close(layer.weight_scale_inv.data, ws)
-                for m in (1, 64, 128):
-                    with self.subTest(keep_plain=keep_plain, m=m):
-                        x = torch.randn((m, 4096), device="cuda", dtype=torch.bfloat16)
-                        b = torch.randn((2112,), device="cuda", dtype=torch.bfloat16)
-                        self._assert_parity(
-                            method.apply(layer, x, bias=b), self._quant_ref(x, w_ref, b)
-                        )
+
+            # Tiled shape with N % 64 == 32.
+            n32_layer, _, _, n32_ref = self._build_layer(method, 96, 256)
+            x_n32 = torch.randn((8, 256), device="cuda", dtype=torch.bfloat16)
+            self._assert_parity(
+                method.apply(n32_layer, x_n32), self._quant_ref(x_n32, n32_ref)
+            )
+
+            # keep_plain=True preserves exact checkpoint bytes.
+            plain_layer, wq, ws, plain_ref = self._build_layer(
+                method, 2112, 4096, keep_plain=True
+            )
+            torch.testing.assert_close(
+                plain_layer.weight.data.view(torch.uint8), wq.view(torch.uint8)
+            )
+            torch.testing.assert_close(plain_layer.weight_scale_inv.data, ws)
+            xp = torch.randn((16, 4096), device="cuda", dtype=torch.bfloat16)
+            bp = torch.randn((2112,), device="cuda", dtype=torch.bfloat16)
+            self._assert_parity(
+                method.apply(plain_layer, xp, bias=bp),
+                self._quant_ref(xp, plain_ref, bp),
+            )
 
             # Online MXFP8 quantization path.
             online_m = Fp8LinearMethod(_mxfp8_config(serialized=False))
@@ -227,11 +311,43 @@ class TestGfx1250NativeMxfp8Gpu(CustomTestCase):
             for n_u, k_u in ((48, 1024), (128, 96)):
                 with self.subTest(untiled=(n_u, k_u)):
                     ulayer, _, _, w_u = self._build_layer(method, n_u, k_u)
+                    self.assertTrue(ulayer._use_mxfp8_dequant_weight)
+                    self.assertIsNotNone(ulayer._derived_weight_cache_error)
+                    self.assertIsNotNone(ulayer._weight_export_error)
                     xu = torch.randn((4, k_u), device="cuda", dtype=torch.float16)
                     bias_u = torch.randn((n_u,), device="cuda", dtype=torch.float32)
                     out_u = method.apply(ulayer, xu, bias=bias_u)
                     self.assertEqual(out_u.dtype, torch.float16)
                     self._assert_parity(out_u, xu.float() @ w_u.t() + bias_u, tol=5e-3)
+
+            # Untiled FP16 overflow witness: 448 * 2^(136-127) = 229376 > 65504.
+            ov_layer = torch.nn.Module()
+            ov_layer.tp_group = None
+            ov_layer.keep_plain_weight_layout = False
+            method.create_weights(
+                ov_layer,
+                input_size_per_partition=96,
+                output_partition_sizes=[48],
+                input_size=96,
+                output_size=48,
+                params_dtype=torch.bfloat16,
+            )
+            ov_layer.to("cuda")
+            ov_layer.weight.data.copy_(
+                torch.full((48, 96), 448.0, device="cuda", dtype=torch.float32).to(
+                    ov_layer.weight.dtype
+                )
+            )
+            ov_layer.weight_scale_inv.data.view(torch.uint8).fill_(136)
+            method.process_weights_after_loading(ov_layer)
+            x_oh = torch.zeros((1, 96), device="cuda", dtype=torch.float16)
+            x_oh[0, 0] = 2**-5
+            out_oh = method.apply(ov_layer, x_oh)
+            self.assertEqual(out_oh.dtype, torch.float16)
+            self.assertTrue(torch.isfinite(out_oh).all())
+            torch.testing.assert_close(
+                out_oh, torch.full((1, 48), 7168.0, device="cuda", dtype=torch.float16)
+            )
 
             # 3D, FP16+FP32 bias, M=1 strided row, offset-1 unaligned, M=0, and K mismatch.
             layer, _, _, w_ref = self._build_layer(method, 512, 1024)
@@ -248,9 +364,12 @@ class TestGfx1250NativeMxfp8Gpu(CustomTestCase):
                 :, :1024
             ]
             self.assertEqual(x_m1_strided.stride(), (1032, 1))
-            self._assert_parity(
-                method.apply(layer, x_m1_strided), self._quant_ref(x_m1_strided, w_ref)
+            x_m1_canon = x_m1_strided.clone(memory_format=torch.contiguous_format)
+            self.assertEqual(x_m1_canon.stride(), (1024, 1))
+            out_strided = fp8_utils._aiter_gfx1250_native_mxfp8_gemm(
+                x_m1_strided, layer.weight, layer.weight_scale_inv
             )
+            self._assert_parity(out_strided, self._quant_ref(x_m1_canon, w_ref))
 
             x_unaligned = torch.randn(
                 (4 * 1024 + 1,), device="cuda", dtype=torch.bfloat16
@@ -294,6 +413,12 @@ class TestGfx1250NativeMxfp8Gpu(CustomTestCase):
                     layer, layer.quant_method, w, serialized=True
                 )
                 orig_w = layer.weight.data.clone()
+                orig_ws = layer.weight_scale_inv.data.clone()
+                orig_dq = (
+                    layer.mxfp8_dequant_weight.data.clone()
+                    if layer._use_mxfp8_dequant_weight
+                    else None
+                )
                 for rank in (0, 1):
                     parallel = types.SimpleNamespace(
                         cp_decode_attn_mode="tp", attn_cp_rank=rank, attn_cp_size=2
@@ -321,6 +446,9 @@ class TestGfx1250NativeMxfp8Gpu(CustomTestCase):
                     )
                     self._assert_parity(out, ref, tol=0.01)
                 torch.testing.assert_close(layer.weight.data, orig_w)
+                torch.testing.assert_close(layer.weight_scale_inv.data, orig_ws)
+                if orig_dq is not None:
+                    torch.testing.assert_close(layer.mxfp8_dequant_weight.data, orig_dq)
 
             # torch.compile(fullgraph=True) parity vs eager.
             method = Fp8LinearMethod(qcfg)
