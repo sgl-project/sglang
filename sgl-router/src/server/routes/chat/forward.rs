@@ -352,7 +352,6 @@ async fn dispatch_attempt<T: Transport>(
     };
     let active_request_guard = ctx.router_inflight_load.register_aged(
         prefill.id.clone(),
-        prefill.url.clone(),
         request.input_token_count,
         0,
         request_started_at.elapsed(),
@@ -491,7 +490,6 @@ async fn dispatch_attempt<T: Transport>(
                 decode_load,
                 ctx.router_inflight_load.register_aged(
                     decode.id.clone(),
-                    decode.url.clone(),
                     0,
                     1,
                     request_started_at.elapsed(),
