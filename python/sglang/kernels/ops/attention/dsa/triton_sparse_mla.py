@@ -37,6 +37,10 @@ _IS_GFX95 = is_gfx95_supported()
 _GLM53_DSA_INDEX_TOPK = 2048
 _GLM53_DSA_INDEX_KPOOL = 4
 GLM53_MAX_TOKENS_BY_HEADS = {8: 131072, 16: 65536}
+# Rows where the gfx950 FP8 tuning beats the untuned path for a GLM-5.3 FP8 KV cache.
+# From 65 rows the untuned split-K halves its split count; below that it is not slower.
+_GLM53_FP8_TUNED_MIN_ROWS = 65
+_GLM53_FP8_TUNED_MAX_ROWS_BY_HEADS = {8: GLM53_MAX_TOKENS_BY_HEADS[8], 16: 512}
 # Measured on MI355X, 64 heads, topk 2048: the decode plan with more splits (1-14 rows)
 # ran 1.05-2.5x slower than the BLOCK_H=16 path; at 16 splits it is at parity.
 _DECODE_MAX_SPLITS = 16
@@ -69,7 +73,7 @@ def can_use_glm53_triton_sparse_attention(
     return (
         (_IS_GFX95 if is_gfx95 is None else is_gfx95)
         and q_dtype == torch.bfloat16
-        and kv_dtype == torch.bfloat16
+        and kv_dtype in (torch.bfloat16, torch.float8_e4m3fn)
         and max_tokens is not None
         and (num_tokens is None or 0 < num_tokens <= max_tokens)
         and q_nope_dim == 512
@@ -472,6 +476,12 @@ def _is_gfx950_sparse_mla_fp8(
     )
 
 
+def _glm53_fp8_rows_tuned(H: int, rows: int) -> bool:
+    """Whether GLM-5.3 FP8 KV prefill or MTP verify rows take the gfx950 FP8 tuning."""
+    max_rows = _GLM53_FP8_TUNED_MAX_ROWS_BY_HEADS.get(H)
+    return max_rows is not None and _GLM53_FP8_TUNED_MIN_ROWS <= rows <= max_rows
+
+
 # Tuning constants below were measured on MI355X (TP4/EP4, GLM-5.2, FP8 KV).
 def _gfx950_sparse_mla_kv_splits(
     base_ctas: int,
@@ -561,8 +571,8 @@ def _prune_configs(configs, named_args, **kwargs):
     """Drop wasteful configs and retain the established FP8 search space."""
     topk = named_args["topk"]
     if can_use_glm53_triton_sparse_attention(
-        q_dtype=torch.bfloat16,
-        kv_dtype=torch.bfloat16,
+        q_dtype=named_args["q_nope_ptr"].dtype,
+        kv_dtype=named_args["kv_ptr"].dtype,
         num_tokens=named_args["q_nope_ptr"].shape[0],
         num_heads=kwargs["H"],
         q_nope_dim=kwargs["D_V"],
@@ -1899,6 +1909,7 @@ def _triton_sparse_mla_fwd_splitk(
     kv_splits: int,
     topk_length: torch.Tensor | None = None,
     use_topk_length: bool = False,
+    optimize_gfx950_fp8: bool | None = None,
     decode_tuned: bool = False,
     return_lse: bool = False,
     bf16_dot: bool = False,
@@ -1941,7 +1952,10 @@ def _triton_sparse_mla_fwd_splitk(
     h_padded = n_head_blocks * BLOCK_H
     num_cu = _cu_count(q_nope.device)
     base_ctas = seq * n_head_blocks
-    optimize_gfx950_fp8 = _is_gfx950_sparse_mla_fp8(kv.dtype, H, d_v, d_tail, kv_dim)
+    if optimize_gfx950_fp8 is None:
+        optimize_gfx950_fp8 = _is_gfx950_sparse_mla_fp8(
+            kv.dtype, H, d_v, d_tail, kv_dim
+        )
 
     num_groups = d_v // 128
     assert num_groups <= 4, (
@@ -2209,8 +2223,17 @@ def triton_sparse_mla_fwd(
     max_kv_splits = max(1, topk // _PREFERRED_BLOCK_K)
     head_blocks = max(1, (H + BLOCK_H - 1) // BLOCK_H)
     base_ctas = seq * head_blocks
+    d_tail = q_rope.shape[-1]
+    kv_dim = kv.shape[-1]
     optimize_gfx950_fp8 = _is_gfx950_sparse_mla_fp8(
-        kv.dtype, H, d_v, q_rope.shape[-1], kv.shape[-1]
+        kv.dtype, H, d_v, d_tail, kv_dim
+    ) or (
+        _IS_GFX95
+        and kv.dtype == torch.float8_e4m3fn
+        and d_v == 512
+        and d_tail == 0
+        and kv_dim == 512
+        and _glm53_fp8_rows_tuned(H, seq)
     )
     use_topk_length = (kv_mxfp4 and topk_length is not None) or (
         optimize_gfx950_fp8
@@ -2236,6 +2259,7 @@ def triton_sparse_mla_fwd(
                 kv_splits=1,
                 topk_length=topk_length,
                 use_topk_length=True,
+                optimize_gfx950_fp8=optimize_gfx950_fp8,
                 return_lse=return_lse,
                 bf16_dot=bf16_dot,
                 kv_format=kv_format,
@@ -2311,6 +2335,7 @@ def triton_sparse_mla_fwd(
                     sm_scale,
                     d_v,
                     kv_splits=1,
+                    optimize_gfx950_fp8=optimize_gfx950_fp8,
                     return_lse=return_lse,
                     bf16_dot=bf16_dot,
                     kv_format=kv_format,
@@ -2350,6 +2375,7 @@ def triton_sparse_mla_fwd(
         sm_scale,
         d_v,
         kv_splits,
+        optimize_gfx950_fp8=optimize_gfx950_fp8,
         return_lse=return_lse,
         bf16_dot=bf16_dot,
         kv_format=kv_format,

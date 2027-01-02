@@ -73,6 +73,13 @@ class TestPackedRowInference(CustomTestCase):
         self.assertTrue(
             can_use_glm53_triton_sparse_attention(**base, num_tokens=None, num_heads=16)
         )
+        self.assertTrue(
+            can_use_glm53_triton_sparse_attention(
+                **base | dict(kv_dtype=torch.float8_e4m3fn),
+                num_tokens=None,
+                num_heads=16,
+            )
+        )
 
         for override in (
             dict(num_tokens=65537, num_heads=16),
@@ -80,7 +87,15 @@ class TestPackedRowInference(CustomTestCase):
             dict(num_tokens=8192, num_heads=16, topk_width=2048),
             dict(num_tokens=8192, num_heads=16, q_dtype=torch.float32),
             dict(num_tokens=8192, num_heads=16, q_rope_dim=64),
-            dict(num_tokens=8192, num_heads=16, kv_dtype=torch.float8_e4m3fn),
+            dict(num_tokens=8192, num_heads=16, q_dtype=torch.float8_e4m3fn),
+            dict(
+                num_tokens=8192,
+                num_heads=16,
+                q_dtype=torch.float8_e4m3fn,
+                kv_dtype=torch.float8_e4m3fn,
+            ),
+            dict(num_tokens=8192, num_heads=16, kv_dtype=torch.float8_e4m3fnuz),
+            dict(num_tokens=8192, num_heads=16, kv_dtype=torch.float32),
             dict(num_tokens=8192, num_heads=16, is_gfx95=False),
             dict(num_tokens=8192, num_heads=32),
             dict(
@@ -116,6 +131,7 @@ class TestPackedRowInference(CustomTestCase):
         with patch.object(triton_sparse_mla, "_IS_GFX95", True):
             self.assertTrue(resolve(backend(), torch.bfloat16))
             self.assertTrue(resolve(backend(num_q_heads=8), torch.bfloat16))
+            self.assertTrue(resolve(backend(kv_cache_dtype=fp8), torch.bfloat16))
             self.assertFalse(
                 resolve(
                     backend(
@@ -130,7 +146,7 @@ class TestPackedRowInference(CustomTestCase):
                 resolve(backend(dsa_index_kpool=1, kv_cache_dtype=fp8), torch.bfloat16)
             )
             for name, overrides in (
-                ("fp8_kv", dict(kv_cache_dtype=fp8)),
+                ("fp8_e4m3fnuz_kv", dict(kv_cache_dtype=torch.float8_e4m3fnuz)),
                 ("32_heads", dict(num_q_heads=32)),
             ):
                 with self.subTest(name), self.assertRaises(ValueError):
@@ -139,27 +155,58 @@ class TestPackedRowInference(CustomTestCase):
             with self.assertRaises(ValueError):
                 resolve(backend(), torch.bfloat16)
 
+    def test_glm53_fp8_prefill_tuning_covers_measured_rows(self):
+        from sglang.kernels.ops.attention.dsa import triton_sparse_mla
+
+        rows_tuned = triton_sparse_mla._glm53_fp8_rows_tuned
+        for heads, rows in (
+            (16, 65),
+            (16, 128),
+            (16, 512),
+            (8, 65),
+            (8, 128),
+            (8, 32768),
+            (8, 131072),
+        ):
+            with self.subTest(heads=heads, rows=rows):
+                self.assertTrue(rows_tuned(heads, rows))
+        for heads, rows in ((16, 64), (16, 513), (8, 64), (8, 131073), (4, 256)):
+            with self.subTest(heads=heads, rows=rows):
+                self.assertFalse(rows_tuned(heads, rows))
+
+        gate = triton_sparse_mla._is_gfx950_sparse_mla_fp8
+        with patch.object(triton_sparse_mla, "is_gfx95_supported", return_value=True):
+            self.assertTrue(gate(torch.float8_e4m3fn, 16, 512, 64, 576))
+            self.assertFalse(gate(torch.float8_e4m3fn, 16, 512, 0, 512))
+
     def test_glm53_2051_prune_selects_the_measured_config(self):
         from sglang.kernels.ops.attention.dsa import triton_sparse_mla
 
-        named_args = {
-            "topk": 2048 + 4 - 1,
-            "q_nope_ptr": torch.empty(1, 16, 512, device="meta"),
-            "kv_ptr": torch.empty(1, 1, 512, device="meta"),
-        }
-        with patch.object(triton_sparse_mla, "_IS_GFX95", True):
-            configs = triton_sparse_mla._prune_configs(
-                triton_sparse_mla._SPLIT_DIM_CONFIGS,
-                named_args,
-                USE_FP8_DOT=False,
-                H=16,
-                D_V=512,
-                D_TAIL=0,
-            )
-        self.assertEqual(len(configs), 1)
-        self.assertEqual(configs[0].kwargs["BLOCK_N"], 32)
-        self.assertEqual(configs[0].num_warps, 2)
-        self.assertEqual(configs[0].num_stages, 3)
+        for use_fp8_dot, kv_dtype in (
+            (False, torch.bfloat16),
+            (True, torch.float8_e4m3fn),
+        ):
+            named_args = {
+                "topk": 2048 + 4 - 1,
+                "q_nope_ptr": torch.empty(
+                    1, 16, 512, device="meta", dtype=torch.bfloat16
+                ),
+                "kv_ptr": torch.empty(1, 1, 512, device="meta", dtype=kv_dtype),
+            }
+            with self.subTest(use_fp8_dot=use_fp8_dot):
+                with patch.object(triton_sparse_mla, "_IS_GFX95", True):
+                    configs = triton_sparse_mla._prune_configs(
+                        triton_sparse_mla._SPLIT_DIM_CONFIGS,
+                        named_args,
+                        USE_FP8_DOT=use_fp8_dot,
+                        H=16,
+                        D_V=512,
+                        D_TAIL=0,
+                    )
+                self.assertEqual(len(configs), 1)
+                self.assertEqual(configs[0].kwargs["BLOCK_N"], 32)
+                self.assertEqual(configs[0].num_warps, 2)
+                self.assertEqual(configs[0].num_stages, 3)
 
     def test_query_strides_are_runtime_arguments(self):
         import triton.language as tl
@@ -800,6 +847,183 @@ class TestTritonDSAZeroRope(CustomTestCase):
                 self.assertTrue(torch.equal(actual, torch.zeros_like(actual)))
                 del q, indices, actual
                 empty_gpu_cache()
+
+    @staticmethod
+    def _fp8_inputs(tokens, heads, seed, live_topk=2051):
+        torch.manual_seed(seed)
+        q = torch.randn(tokens, heads, 512, device="cuda", dtype=torch.bfloat16)
+        kv = torch.randn(4096, 1, 512, device="cuda", dtype=torch.bfloat16)
+        indices = torch.randint(
+            0, 4096, (tokens, 1, 2051), device="cuda", dtype=torch.int32
+        )
+        indices[..., live_topk:] = -1
+        return q, kv.to(torch.float8_e4m3fn), indices
+
+    def test_glm53_raw_fp8_kv_write_matches_cast(self):
+        from sglang.kernels.ops.kvcache.mla_buffer import (
+            set_mla_kv_buffer_triton_fp8_quant,
+        )
+
+        torch.manual_seed(7)
+        nope = torch.randn(64, 1, 512, device="cuda", dtype=torch.bfloat16) * 100
+        rope = nope.new_empty(64, 1, 0)
+        loc = torch.randperm(299, device="cuda")[:64] + 1
+        loc[5] = 0
+        buffer = torch.zeros(300, 1, 512, device="cuda", dtype=torch.uint8)
+        set_mla_kv_buffer_triton_fp8_quant(buffer, loc, nope, rope, torch.float8_e4m3fn)
+        expected = nope.to(torch.float8_e4m3fn).view(torch.uint8)
+        written = loc != 0
+        self.assertTrue(torch.equal(buffer[loc[written]], expected[written]))
+        self.assertTrue(torch.equal(buffer[0], torch.zeros_like(buffer[0])))
+
+    def test_glm53_fp8_kv_matches_torch(self):
+        # 65 and 96 rows: the tuned split-K with the doubled split count
+        cases = (
+            (17, 16),
+            (65, 16),
+            (96, 16),
+            (128, 16),
+            (513, 16),
+            (17, 8),
+            (96, 8),
+            (128, 8),
+            (1024, 8),
+        )
+        for tokens, heads in cases:
+            for seed in (7, 11):
+                for live_topk in (1, 512, 2051):
+                    with self.subTest(
+                        tokens=tokens, heads=heads, seed=seed, live_topk=live_topk
+                    ):
+                        q, kv, indices = self._fp8_inputs(
+                            tokens, heads, seed, live_topk
+                        )
+                        expected = _torch_sparse_attention(
+                            q.to(torch.float8_e4m3fn),
+                            kv,
+                            indices,
+                            1.0 / math.sqrt(256),
+                            d_v=512,
+                        )
+                        prefill = self._run(q, kv, indices).squeeze(0)
+                        torch.testing.assert_close(
+                            prefill, expected, atol=0.05, rtol=0.05
+                        )
+                        if tokens <= 128:
+                            decode = self._run_decode(q, kv, indices, []).squeeze(0)
+                            torch.testing.assert_close(
+                                decode, expected, atol=0.05, rtol=0.05
+                            )
+
+    def test_glm53_fp8_kv_masked_rows_and_cuda_graph_replay(self):
+        for tokens, heads in ((17, 16), (96, 16), (128, 16), (128, 8)):
+            with self.subTest(tokens=tokens, heads=heads):
+                q, kv, indices = self._fp8_inputs(tokens, heads, seed=7)
+                indices[0].fill_(-1)
+                workspace = []
+                eager = self._run(q, kv, indices)
+                eager_decode = self._run_decode(q, kv, indices, workspace)
+                self.assertTrue(torch.isfinite(eager).all())
+                self.assertTrue(torch.equal(eager[0, 0], torch.zeros_like(eager[0, 0])))
+                torch.cuda.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    captured = self._run(q, kv, indices)
+                    captured_decode = self._run_decode(q, kv, indices, workspace)
+                graph.replay()
+                torch.cuda.synchronize()
+                torch.testing.assert_close(captured, eager, atol=0, rtol=0)
+                torch.testing.assert_close(
+                    captured_decode, eager_decode, atol=0, rtol=0
+                )
+
+    def test_glm53_fp8_kv_production_grids_are_finite(self):
+        kv = torch.zeros(2112, 1, 512, device="cuda", dtype=torch.float8_e4m3fn)
+        base_indices = torch.arange(2051, device="cuda", dtype=torch.int32)
+        for tokens, heads in ((65536, 16), (131072, 8)):
+            with self.subTest(tokens=tokens, heads=heads):
+                q = torch.zeros(tokens, heads, 512, device="cuda", dtype=torch.bfloat16)
+                indices = (
+                    base_indices.view(1, 1, -1).expand(tokens, -1, -1).contiguous()
+                )
+                actual = self._run(q, kv, indices)
+                self.assertEqual(actual.shape, (1, tokens, heads, 512))
+                self.assertTrue(torch.equal(actual, torch.zeros_like(actual)))
+                del q, indices, actual
+                empty_gpu_cache()
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available() and is_hip() and is_gfx95_supported(),
+    "aiter_sparse_mla is gfx950-only",
+)
+class TestAiterSparseMla(CustomTestCase):
+    @staticmethod
+    def _attend(q, kv, indices, row_ptr):
+        from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
+
+        return DeepseekSparseAttnBackend._forward_aiter_sparse_mla(
+            SimpleNamespace(aiter_dsa_identity_scale=torch.ones((), device="cuda")),
+            q_nope=q,
+            kv_cache=kv,
+            page_table_1=indices[:, 0],
+            sm_scale=1.0 / math.sqrt(256),
+            row_ptr=row_ptr,
+        )
+
+    def test_fp8_kv_matches_torch(self):
+        """A decode batch, whose keys AITER splits, and a prefill chunk."""
+        from sglang.srt.layers.attention.dsa_backend import (
+            _aiter_fp8_keeps_small_weights,
+        )
+
+        if not _aiter_fp8_keeps_small_weights():
+            self.skipTest("start-up refuses aiter_sparse_mla with this AITER")
+        for tokens, heads in ((48, 16), (512, 8)):
+            with self.subTest(tokens=tokens, heads=heads):
+                q, kv, indices = TestTritonDSAZeroRope._fp8_inputs(
+                    tokens, heads, seed=7
+                )
+                keys = 2048 + torch.arange(tokens, device="cuda") % 4
+                keys[:3] = torch.tensor([0, 1, 700])
+                keys[-2:] = 0
+                columns = torch.arange(2051, device="cuda")
+                # As in long prompts, the first key of rows 3 to 6 takes 60 % of the
+                # weight; the rest, in 2,000 small and equal parts, must not get lost.
+                kv[..., 448:] = 1
+                kv[0, :, 448:] = 2
+                q[3:7] = 0
+                q[3:7, :, 448:] = 2
+                indices[3:7] = columns
+                indices.masked_fill_(columns >= keys[:, None, None], -1)
+                expected = _torch_sparse_attention(
+                    q, kv, indices, 1.0 / math.sqrt(256), d_v=512
+                )
+                row_ptr = torch.nn.functional.pad(keys.cumsum(0), (1, 0)).int()
+                actual = self._attend(q, kv, indices, row_ptr)
+                torch.testing.assert_close(actual, expected, atol=0.05, rtol=0.05)
+                # Counted keys, then metadata that lacks the last two rows (MLP sync
+                # padded the query after planning) or has one row more than the query.
+                for given in (None, row_ptr[:-2], torch.cat((row_ptr, row_ptr[-1:]))):
+                    same = self._attend(q, kv, indices, given)
+                    torch.testing.assert_close(same, actual, atol=0, rtol=0)
+
+    def test_absorbed_query_strides_ignore_the_row_count(self):
+        """AITER's kernels are compiled for the query's strides: if those follow the
+        row count, every new prefill length compiles the kernels again."""
+        from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla_rocm import (
+            rocm_absorb_q_bmm,
+        )
+
+        # The GLM-5.3-Flash checkpoints keep kv_b_proj in BF16.
+        w_kc = torch.randn(16, 512, 256, device="cuda", dtype=torch.bfloat16)
+        attn = SimpleNamespace(w_kc=w_kc.transpose(1, 2), w_scale=1.0)
+        for tokens in (1, 300, 417):
+            q = torch.randn(tokens, 16, 256, device="cuda", dtype=torch.bfloat16)
+            absorbed = rocm_absorb_q_bmm(attn, q, is_capture_mode=False)
+            self.assertEqual(absorbed.transpose(0, 1).stride(), (16 * 512, 512, 1))
+            expected = torch.bmm(q.transpose(0, 1), attn.w_kc)
+            torch.testing.assert_close(absorbed, expected, atol=0.1, rtol=0.02)
 
 
 @unittest.skipUnless(

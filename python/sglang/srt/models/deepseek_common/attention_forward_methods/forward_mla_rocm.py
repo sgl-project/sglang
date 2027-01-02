@@ -318,9 +318,15 @@ def rocm_absorb_q_bmm(
                 backend="gluon" if q_nope.shape[0] <= 4 else "triton",
             )
         else:
-            q_nope_out = torch.bmm(
+            # Token-major: AITER's sparse attention is compiled for the query's
+            # strides, and those of a head-major query follow the row count.
+            q_nope_out = q_nope.new_empty(
+                (*q_nope.shape[:2], attn.w_kc.shape[2]), dtype=torch.bfloat16
+            ).transpose(0, 1)
+            torch.bmm(
                 q_nope.to(torch.bfloat16).transpose(0, 1),
                 _absorb_weight_bf16(attn.w_kc, attn.w_scale),
+                out=q_nope_out,
             )
     return q_nope_out
 

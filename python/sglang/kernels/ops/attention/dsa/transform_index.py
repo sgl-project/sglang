@@ -107,6 +107,54 @@ def prepare_trtllm_nope_sparse_metadata(
     return topk_lens
 
 
+@triton.jit
+def _pack_page_table_rows_kernel(
+    page_table_ptr,
+    row_ptr_ptr,
+    result_ptr,
+    row_stride: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK_TOPK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    start = tl.load(row_ptr_ptr + row)
+    count = tl.load(row_ptr_ptr + row + 1) - start
+    for first in range(0, TOPK, BLOCK_TOPK):
+        offsets = first + tl.arange(0, BLOCK_TOPK)
+        live = offsets < count
+        slots = tl.load(page_table_ptr + row * row_stride + offsets, mask=live, other=0)
+        # Graph warm-up passes carry other rows' pointers: name slot 0 there, not -1.
+        tl.store(result_ptr + start + offsets, tl.maximum(slots, 0), mask=live)
+
+
+def pack_page_table_rows(
+    page_table: torch.Tensor, row_ptr: Optional[torch.Tensor] = None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Turn a sparse page table into CSR: (row pointers, slots without the -1 entries).
+
+    ``page_table``: [rows, topk] int32, the valid slots of a row before its -1 entries.
+    ``row_ptr``: [rows + 1] int32 prefix sum of the rows' valid slots; counted if None.
+    """
+    assert page_table.stride(1) == 1
+    rows, topk = page_table.shape
+    if row_ptr is None:
+        row_ptr = torch.zeros(rows + 1, dtype=torch.int32, device=page_table.device)
+        counts = (page_table >= 0).sum(dim=1, dtype=torch.int32)
+        torch.cumsum(counts, dim=0, out=row_ptr[1:])
+    assert row_ptr.shape == (rows + 1,), f"{row_ptr.shape=} for {rows=}"
+    slots = torch.empty(rows * topk, dtype=torch.int32, device=page_table.device)
+    _pack_page_table_rows_kernel[(rows,)](
+        page_table,
+        row_ptr,
+        slots,
+        page_table.stride(0),
+        TOPK=topk,
+        BLOCK_TOPK=512,
+        num_warps=4,
+    )
+    return row_ptr, slots
+
+
 def _allocate_prefill_result(
     topk_indices: torch.Tensor,
     real_num_tokens: int,
