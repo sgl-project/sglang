@@ -79,6 +79,17 @@ def _compute_pid(tile_id, num_pid_in_group, num_pid_m, GROUP_SIZE_M, NUM_SMS):
     return pid_m, pid_n
 
 
+def _dot_input_precision(a: torch.Tensor) -> str | None:
+    # "none" means no reduced-precision CUDA mode is configured.
+    if (
+        a.is_cuda
+        and a.dtype == torch.float32
+        and torch.backends.cuda.matmul.fp32_precision in ("none", "ieee")
+    ):
+        return "ieee"
+    return None
+
+
 @triton.jit(launch_metadata=_matmul_launch_metadata)
 def matmul_kernel_persistent(
     a_ptr,
@@ -100,6 +111,7 @@ def matmul_kernel_persistent(
     BLOCK_SIZE_K: tl.constexpr,  #
     GROUP_SIZE_M: tl.constexpr,  #
     NUM_SMS: tl.constexpr,  #
+    INPUT_PRECISION: tl.constexpr,
     A_LARGE: tl.constexpr,
     B_LARGE: tl.constexpr,
     C_LARGE: tl.constexpr,
@@ -150,7 +162,13 @@ def matmul_kernel_persistent(
             b = tl.load(
                 b_ptrs, mask=offs_k_for_mask[:, None] < K - ki * BLOCK_SIZE_K, other=0.0
             )
-            accumulator = tl.dot(a, b, accumulator)
+            # Omit input_precision so Triton honors TRITON_F32_DEFAULT.
+            if INPUT_PRECISION is None:
+                accumulator = tl.dot(a, b, accumulator)
+            else:
+                accumulator = tl.dot(
+                    a, b, accumulator, input_precision=INPUT_PRECISION
+                )
 
         offs_cm = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
         offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
@@ -270,6 +288,7 @@ def _matmul_persistent_triton(
         c.stride(1),  #
         bias.stride(0) if bias is not None else 0,
         NUM_SMS=NUM_SMS,  #
+        INPUT_PRECISION=_dot_input_precision(a),
         A_LARGE=(
             (M - 1) * abs(a.stride(0)) + (K - 1) * abs(a.stride(1)) >= 2**31
             if M > 0 and K > 0
@@ -1113,6 +1132,7 @@ def bmm_kernel_persistent(
     BLOCK_SIZE_K: tl.constexpr,  #
     GROUP_SIZE_M: tl.constexpr,  #
     NUM_SMS: tl.constexpr,  #
+    INPUT_PRECISION: tl.constexpr,
     A_LARGE: tl.constexpr,
     B_LARGE: tl.constexpr,
     C_LARGE: tl.constexpr,
@@ -1183,7 +1203,12 @@ def bmm_kernel_persistent(
             b = tl.load(
                 b_ptrs, mask=offs_k_for_mask[:, None] < K - ki * BLOCK_SIZE_K, other=0.0
             )
-            accumulator = tl.dot(a, b, accumulator)
+            if INPUT_PRECISION is None:
+                accumulator = tl.dot(a, b, accumulator)
+            else:
+                accumulator = tl.dot(
+                    a, b, accumulator, input_precision=INPUT_PRECISION
+                )
 
         offs_cm = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
         offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
@@ -1292,6 +1317,7 @@ def bmm_batch_invariant(a, b, *, out=None):
             c.stride(1),
             c.stride(2),  #
             NUM_SMS=NUM_SMS,  #
+            INPUT_PRECISION=_dot_input_precision(a),
             A_LARGE=a.numel() > 2**31,
             B_LARGE=b.numel() > 2**31,
             C_LARGE=c.numel() > 2**31,
