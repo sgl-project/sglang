@@ -26,6 +26,15 @@ def _req(num_tokens):
     )
 
 
+def _make_tokenizer_manager(**attrs):
+    from sglang.srt.managers.tokenizer_manager import TokenizerManager
+
+    tm = TokenizerManager.__new__(TokenizerManager)
+    for k, v in attrs.items():
+        setattr(tm, k, v)
+    return tm
+
+
 class TestValidateInputLength(CustomTestCase):
     def test_rejection_uses_openai_context_length_wording(self):
         req = _req(1500)
@@ -80,7 +89,6 @@ class TestValidateInputLength(CustomTestCase):
         from sglang.srt.configs.model_config import _has_noncausal_attention_fields
         from sglang.srt.managers.io_struct import GenerateReqInput
         from sglang.srt.managers.scheduler import Scheduler
-        from sglang.srt.managers.tokenizer_manager import TokenizerManager
         from sglang.srt.runtime_context import get_context
 
         # Validate error wording has no semicolons on bidir length overflow.
@@ -111,7 +119,7 @@ class TestValidateInputLength(CustomTestCase):
                 setattr(cfg, k, v)
             return cfg
 
-        tm = TokenizerManager.__new__(TokenizerManager)
+        tm = _make_tokenizer_manager()
         override = get_context().override_server_args(
             attention_backend="triton",
             page_size=1,
@@ -198,6 +206,112 @@ class TestValidateInputLength(CustomTestCase):
         )
         self.assertIsNotNone(err)
         self.assertNotIn(chr(59), err)
+
+
+class TestModelRequestType(CustomTestCase):
+    """Ensure pooling models reject generation requests before dispatch."""
+
+    def setUp(self):
+        from sglang.srt.runtime_context import get_context
+
+        override = get_context().override_server_args()
+        override.install()
+        self.addCleanup(override.restore)
+        self.manager = _make_tokenizer_manager(
+            is_generation=False,
+            is_single_token_read=False,
+            max_req_len=128,
+            max_req_input_len=122,
+            num_reserved_tokens=0,
+            allow_auto_truncate=False,
+            validate_total_tokens=False,
+            _embedding_preserve_last_token_id=None,
+            model_config=SimpleNamespace(
+                joint_head_config=None,
+                pointer_head=None,
+                is_matryoshka=False,
+                matryoshka_dimensions=None,
+                model_path="google/embeddinggemma-2",
+            ),
+        )
+
+    def validate(self, request):
+        self.manager._validate_one_request(request, request.input_ids)
+
+    def test_pooling_model_rejects_generation_before_dispatch(self):
+        from sglang.srt.managers.io_struct import GenerateReqInput
+
+        for stream in (False, True):
+            for max_new_tokens in (0, 1, 16):
+                with self.subTest(stream=stream, max_new_tokens=max_new_tokens):
+                    request = GenerateReqInput(
+                        input_ids=[2] + [1000] * 18,
+                        stream=stream,
+                        sampling_params={"max_new_tokens": max_new_tokens},
+                    )
+                    with self.assertRaisesRegex(
+                        ValueError, "does not support text generation.* /encode"
+                    ):
+                        self.validate(request)
+
+    def test_pooling_model_rejects_batched_generation(self):
+        from sglang.srt.managers.io_struct import GenerateReqInput
+
+        request = GenerateReqInput(
+            input_ids=[[2, 1000], [2, 1001, 1002]],
+            sampling_params={"max_new_tokens": 16, "n": 2},
+        )
+        request.normalize_batch_and_arguments()
+        for index in range(request.batch_size):
+            with self.subTest(index=index):
+                with self.assertRaisesRegex(ValueError, "/v1/embeddings"):
+                    self.validate(request[index])
+
+    def test_pooling_model_rejects_generation_with_input_embeds(self):
+        from sglang.srt.managers.io_struct import GenerateReqInput
+
+        request = GenerateReqInput(
+            input_embeds=[[0.0, 1.0]] * 19,
+            sampling_params={"max_new_tokens": 1},
+        )
+        with self.assertRaisesRegex(ValueError, "does not support text generation"):
+            self.validate(request)
+
+    def test_invalid_generation_is_rejected_before_truncation(self):
+        from sglang.srt.managers.io_struct import GenerateReqInput
+
+        self.manager.allow_auto_truncate = True
+        request = GenerateReqInput(
+            input_ids=[1000] * 200, sampling_params={"max_new_tokens": 16}
+        )
+        with self.assertRaisesRegex(ValueError, "does not support text generation"):
+            self.validate(request)
+        self.assertEqual(len(request.input_ids), 200)
+
+    def test_pooling_model_accepts_embedding(self):
+        from sglang.srt.managers.io_struct import EmbeddingReqInput
+
+        request = EmbeddingReqInput(input_ids=[2] + [1000] * 18, sampling_params={})
+        self.validate(request)
+        self.assertEqual(len(request.input_ids), 19)
+
+    def test_generation_model_accepts_generation(self):
+        from sglang.srt.managers.io_struct import GenerateReqInput
+
+        self.manager.is_generation = True
+        request = GenerateReqInput(
+            input_ids=[2] + [1000] * 18,
+            sampling_params={"max_new_tokens": 16},
+        )
+        self.validate(request)
+        self.assertEqual(len(request.input_ids), 19)
+
+    def test_generation_model_still_rejects_embedding(self):
+        from sglang.srt.managers.io_struct import EmbeddingReqInput
+
+        self.manager.is_generation = True
+        with self.assertRaisesRegex(ValueError, "does not appear to be an embedding"):
+            self.validate(EmbeddingReqInput(input_ids=[2, 1000], sampling_params={}))
 
 
 if __name__ == "__main__":
