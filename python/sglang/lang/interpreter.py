@@ -64,7 +64,8 @@ def run_program(
     if hasattr(backend, "endpoint"):
         backend = backend.endpoint
     assert backend is not None, "Please specify a backend"
-    func_kwargs.update(program.bind_arguments)
+    if program.bind_arguments:
+        func_kwargs = {**func_kwargs, **program.bind_arguments}
     stream_executor = StreamExecutor(
         backend,
         func_kwargs,
