@@ -14,6 +14,7 @@ from mori.io import EngineDesc
 from sglang.srt.disaggregation.common import v1 as common_v1
 from sglang.srt.disaggregation.common.header import MsgType
 from sglang.srt.disaggregation.common.messages import (
+    AbortNotificationV2,
     Inbound,
     WireAuxData,
     WireError,
@@ -27,11 +28,16 @@ from sglang.srt.disaggregation.mori.peer_info import (
     TransferInfo,
 )
 
+# TV2 carries ABORT as AbortNotificationV2. Every other body is the same in
+# both, byte for byte.
 TRANSPORT_VER = 1
 
 BODIES = {
     **common_v1.shared_bodies(TRANSPORT_VER),
     (MsgType.AUX_DATA, TRANSPORT_VER): WireAuxData,
+    **common_v1.shared_bodies(2),
+    (MsgType.AUX_DATA, 2): WireAuxData,
+    (MsgType.ABORT, 2): AbortNotificationV2,
 }
 
 
