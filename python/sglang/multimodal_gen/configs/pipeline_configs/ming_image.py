@@ -116,10 +116,16 @@ def register():
     register_configs(
         sampling_param_cls=MingImageSamplingParams,
         pipeline_config_cls=MingImagePipelineConfig,
-        hf_model_paths=["inclusionAI/Ming-Image-0.1-Design"],
+        hf_model_paths=[
+            "inclusionAI/Ming-Image-0.1-Design",
+            "inclusionAI/Ming-Image-0.2-Design",
+        ],
         model_detectors=[
             lambda model: (
-                "ming-image-0.1-design" in model.lower()
+                any(
+                    f"ming-image-{version}-design" in model.lower()
+                    for version in ("0.1", "0.2")
+                )
                 and "design-layer" not in model.lower()
             )
         ],

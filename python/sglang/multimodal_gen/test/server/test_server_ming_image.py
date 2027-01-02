@@ -38,6 +38,8 @@ pytestmark = pytest.mark.skipif(
         ("0.1-Design-Layer", False, "off", True),
         ("0.2-Design-Layer", False, "off", False),
         ("0.2-Design-Layer", False, "request", False),
+        ("0.2-Design", False, "off", False),
+        ("0.2-Design", False, "request", False),
     ],
     ids=[
         "design-cold",
@@ -48,6 +50,8 @@ pytestmark = pytest.mark.skipif(
         "layer-offload",
         "layer-0.2-cold",
         "layer-0.2-warm",
+        "design-0.2-cold",
+        "design-0.2-warm",
     ],
 )
 def case(request):
