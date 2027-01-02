@@ -92,7 +92,7 @@ def is_same_type(values: list):
 
 def read_jsonl(filename: str):
     """Read a JSONL file."""
-    with open(filename) as fin:
+    with open(filename, encoding="utf-8") as fin:
         for line in fin:
             if line.startswith("#"):
                 continue
@@ -103,7 +103,7 @@ def dump_state_text(filename: str, states: list, mode: str = "w"):
     """Dump program state in a text file."""
     from sglang.lang.interpreter import ProgramState
 
-    with open(filename, mode) as fout:
+    with open(filename, mode, encoding="utf-8") as fout:
         for i, s in enumerate(states):
             if isinstance(s, str):
                 pass
