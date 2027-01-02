@@ -330,6 +330,7 @@ class TestChatCompletionRequest(CustomTestCase):
             {"reasoning_effort": 1.0},
             {"reasoning_effort": 1.1},
             {"reasoning_effort": float("nan")},
+            {"reasoning_effort": False},
             {"reasoning_effort": True},
             {"reasoning": {"effort": "invalid"}},
             {"reasoning": {"effort": 1.0}},
@@ -982,6 +983,42 @@ class TestThinkingObject(unittest.TestCase):
     def test_explicit_none_effort_survives_a_thinking_object(self):
         request = self._request(reasoning_effort="none", thinking={"keep": "all"})
         self.assertIs(request.chat_template_kwargs["thinking"], False)
+
+
+class TestTokenizeRequest(CustomTestCase):
+    """TokenizeRequest must reject boolean reasoning_effort like ChatCompletionRequest."""
+
+    def test_tokenize_request_rejects_boolean_reasoning_effort(self):
+        messages = [{"role": "user", "content": "hi"}]
+        for value in (False, True):
+            for kwargs in (
+                {"prompt": "hi", "reasoning_effort": value},
+                {"messages": messages, "reasoning_effort": value},
+            ):
+                with self.subTest(kwargs=kwargs):
+                    with self.assertRaises(ValidationError) as ctx:
+                        TokenizeRequest(**kwargs)
+                    errors = ctx.exception.errors()
+                    self.assertEqual(
+                        [err["loc"] for err in errors], [("reasoning_effort",)]
+                    )
+                    self.assertIn(
+                        "reasoning_effort must not be a boolean",
+                        str(ctx.exception),
+                    )
+
+        for raw, expected in (
+            (0.0, 0.0),
+            ("off", "none"),
+            ("high", "high"),
+            (None, None),
+        ):
+            with self.subTest(raw=raw):
+                req = TokenizeRequest(messages=messages, reasoning_effort=raw)
+                self.assertEqual(req.reasoning_effort, expected)
+                self.assertEqual(
+                    req.to_chat_completion_request().reasoning_effort, expected
+                )
 
 
 if __name__ == "__main__":

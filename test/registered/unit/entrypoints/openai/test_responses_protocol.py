@@ -1,6 +1,7 @@
 import json
 import unittest
 
+from pydantic import ValidationError
 from utils import make_serving  # noqa: F401 — bootstrap import
 
 from sglang.srt.entrypoints.openai.protocol import (
@@ -40,6 +41,31 @@ class ResponsesRequestTestCase(CustomTestCase):
                 tools=[{"type": "function", "name": ""}],
                 store=False,
             )
+
+    def test_boolean_max_output_tokens_rejected(self):
+        """Boolean max_output_tokens must be rejected rather than coerced to 0 or 1."""
+        for value in (False, True):
+            with self.subTest(value=value):
+                with self.assertRaises(ValidationError) as ctx:
+                    ResponsesRequest(
+                        model="x",
+                        input="hi",
+                        max_output_tokens=value,
+                        store=False,
+                    )
+                self.assertEqual(
+                    [err["loc"] for err in ctx.exception.errors()],
+                    [("max_output_tokens",)],
+                )
+
+        for value in (16, 0, None):
+            req = ResponsesRequest(
+                model="x",
+                input="hi",
+                max_output_tokens=value,
+                store=False,
+            )
+            self.assertEqual(req.max_output_tokens, value)
 
 
 class ResponsesSamplingParamsTestCase(CustomTestCase):
