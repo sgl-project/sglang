@@ -740,6 +740,215 @@ def test_joint_eviction_order_matches_the_python_tree_core(build):
     assert orders["python"]
 
 
+def _two_window_joint_lru_cache(backend, windows=(4, 12), total_tokens=48):
+    from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
+    from sglang.srt.mem_cache.kv.decl import (
+        MHAGeometry,
+        WindowLayers,
+        kv_layer_decls,
+    )
+    from sglang.srt.mem_cache.kv.plan import plan_kv_storage
+    from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
+
+    geom = MHAGeometry(
+        head_num=2, head_dim=4, v_head_dim=4, kv_cache_dtype=torch.float16
+    )
+    decls = kv_layer_decls(
+        full_layer_ids=(0, 1),
+        full_geometry=geom,
+        windows=[
+            WindowLayers(layer_ids=(2 + i,), geometry=geom, window=w)
+            for i, w in enumerate(windows)
+        ],
+    )
+    plan = plan_kv_storage(decls, page_size=1)
+    sized = size_plan(
+        plan,
+        KVSizingInputs(
+            full_tokens=total_tokens,
+            window_tokens=total_tokens,
+            state_slots=0,
+            max_running_requests=4,
+            context_len=total_tokens,
+            req_to_token_row_width=total_tokens,
+            alignment=1,
+        ),
+    )
+    storage = build_kv_storage(
+        plan,
+        sized,
+        UnifiedBuildContext(
+            device="cpu",
+            start_layer=0,
+            end_layer=2 + len(windows),
+            enable_memory_saver=False,
+            need_sort=False,
+            max_num_reqs=4,
+            lazy_compaction=True,
+        ),
+    )
+    allocator = storage.allocator
+    cache = UnifiedRadixCache(
+        CacheInitParams(
+            req_to_token_pool=storage.requests,
+            token_to_kv_pool_allocator=allocator,
+            page_size=1,
+            disable=False,
+            sliding_window_size=max(windows),
+            tree_slots=storage.tree_slots(),
+            tree_core_backend=backend,
+            eviction_policy="joint_lru",
+        )
+    )
+    assert cache._tree_core_backend == backend
+    victims = []
+    select = cache.tree_core.next_joint_eviction_victim
+
+    def recorded():
+        victim = select()
+        victims.append(None if victim is None else victim[0])
+        return victim
+
+    cache.tree_core.next_joint_eviction_victim = recorded
+    return cache, allocator, victims
+
+
+def _two_window_joint_lru_state(cache, allocator, seqs):
+    core = cache.tree_core
+    components = (ComponentType.FULL, *cache.window_slots())
+    return (
+        tuple(band.allocated_count() for band in allocator.bands),
+        tuple(core.component_evictable_size(ct) for ct in components),
+        tuple(core.component_protected_size(ct) for ct in components),
+        tuple(core.match_full_device_prefix(_key(s))[0] for s in seqs),
+    )
+
+
+@pytest.mark.usefixtures("published_server_args")
+@pytest.mark.parametrize("seed", range(5))
+def test_two_window_joint_eviction_matches_the_python_tree_core(seed):
+    rng = random.Random(seed)
+    sides = {
+        backend: _two_window_joint_lru_cache(backend, windows=(4, 12))
+        for backend in ("python", "rust")
+    }
+    seqs, locks = [], {backend: [] for backend in sides}
+    prefixes = [
+        list(range(1, 5)),
+        list(range(1, 9)),
+        list(range(1, 15)),
+        [20, 21, 22, 23],
+        [30, 31],
+    ]
+    for step in range(60):
+        r = rng.random()
+        if r < 0.5:
+            tail = [rng.randint(40, 80) for _ in range(rng.randint(0, 6))]
+            op = ("insert", rng.choice(prefixes) + tail)
+        elif r < 0.7 and seqs:
+            s = rng.choice(seqs)
+            op = ("match", s[: rng.randint(1, len(s))])
+        elif r < 0.8 and seqs:
+            op = ("lock", rng.choice(seqs), rng.random() < 0.5)
+        else:
+            op = (
+                "evict",
+                rng.randint(1, 20),
+                rng.randint(0, 20),
+                rng.randint(0, 20),
+            )
+        outcome = {}
+        for backend, (cache, allocator, victims) in sides.items():
+            start = len(victims)
+            if op[0] == "insert":
+                value = allocator.alloc(len(op[1]))
+                if value is None:
+                    n = len(op[1])
+                    cache.evict(
+                        EvictParams(
+                            num_tokens=n,
+                            window_num_tokens={"window_4": n, "window_12": n},
+                        )
+                    )
+                    value = allocator.alloc(n)
+                if value is not None:
+                    cache.insert(InsertParams(key=_key(op[1]), value=value))
+                outcome[backend] = (value is not None, victims[start:])
+            elif op[0] == "match":
+                outcome[backend] = cache.match_prefix(
+                    MatchPrefixParams(_key(op[1]))
+                ).device_prefix_len
+            elif op[0] == "lock":
+                if op[2] and locks[backend]:
+                    cache.unlock(locks[backend].pop(0))
+                    outcome[backend] = "unlocked"
+                else:
+                    result = cache.match_prefix(MatchPrefixParams(_key(op[1])))
+                    locks[backend].append(cache.lock(result.last_device_node))
+                    outcome[backend] = result.device_prefix_len
+            else:
+                _, full_tokens, w4_tokens, w12_tokens = op
+                window_req = {}
+                if w4_tokens:
+                    window_req["window_4"] = w4_tokens
+                if w12_tokens:
+                    window_req["window_12"] = w12_tokens
+                result = cache.evict(
+                    EvictParams(
+                        num_tokens=full_tokens,
+                        window_num_tokens=window_req,
+                    )
+                )
+                outcome[backend] = (
+                    result.num_tokens_evicted,
+                    result.window_num_tokens_evicted.get("window_4", 0),
+                    result.window_num_tokens_evicted.get("window_12", 0),
+                    victims[start:],
+                )
+        if op[0] == "insert" and all(o[0] for o in outcome.values()):
+            if op[1] not in seqs:
+                seqs.append(op[1])
+        states = {
+            b: _two_window_joint_lru_state(c, a, seqs) for b, (c, a, _) in sides.items()
+        }
+        assert outcome["python"] == outcome["rust"], (step, op)
+        assert states["python"] == states["rust"], (step, op)
+    for cache, _, _ in sides.values():
+        cache.sanity_check()
+    expected_components = {ComponentType.FULL, *sides["python"][0].window_slots()}
+    assert expected_components <= set(sides["python"][2])
+
+
+@pytest.mark.usefixtures("published_server_args")
+def test_two_window_joint_eviction_order_matches_the_python_tree_core():
+    orders = {}
+    for backend in ("python", "rust"):
+        cache, allocator, _ = _two_window_joint_lru_cache(backend, windows=(4, 12))
+        seqs = [
+            [1, 2, 3, 4],
+            list(range(1, 17)),
+            [1, 2, 3, 4, 5, 6, 7, 8, 50, 51, 52, 53],
+            [20, 21, 22, 23],
+        ]
+        for tokens in seqs:
+            cache.insert(
+                InsertParams(key=_key(tokens), value=allocator.alloc(len(tokens)))
+            )
+        cache.match_prefix(MatchPrefixParams(_key(list(range(1, 17)))))
+        core = cache.tree_core
+        paths = _joint_lru_node_paths(core, seqs)
+        core.start_joint_eviction()
+        try:
+            orders[backend] = [
+                (component, paths[node_id])
+                for component, node_id in iter(core.next_joint_eviction_victim, None)
+            ]
+        finally:
+            core.end_joint_eviction()
+    assert orders["python"] == orders["rust"]
+    assert orders["python"]
+
+
 def test_stale_handle_reads_raise_key_error_without_poisoning_the_core():
     core = _tree_core()
     stale_root = core.root_node_handle()

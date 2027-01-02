@@ -1164,7 +1164,7 @@ class TestJointLRUEviction(unittest.TestCase):
         self._insert(cache, allocator, [1, 2, 3, 4])
         self._insert(cache, allocator, list(range(1, 11)))
         self._insert(cache, allocator, [20, 21])
-        times = cache.tree_core.joint_lru.swa_access_time
+        times = cache.tree_core.joint_lru.window_access_times[self.SWA]
         outside, middle, leaf = (
             self._node(cache, tokens)
             for tokens in ([1, 2, 3, 4], [5, 6], [7, 8, 9, 10])
@@ -1201,14 +1201,16 @@ class TestJointLRUEviction(unittest.TestCase):
         swa_lru = core.lru_lists[self.SWA]
 
         def assert_times_match_device_swa():
-            self.assertEqual(set(core.joint_lru.swa_access_time), set(swa_lru.cache))
+            self.assertEqual(
+                set(core.joint_lru.window_access_times[self.SWA]), set(swa_lru.cache)
+            )
 
         self._insert(cache, allocator, list(range(1, 11)))
         # A 5-token tail fills the window, so the split prefix keeps its time.
         self._insert(cache, allocator, [1, 2, 3, 4, 5, 6, 7, 8, 50, 51, 52, 53, 54])
         top = self._node(cache, [1, 2, 3, 4, 5, 6])
         prefix, suffix = self._node(cache, [7, 8]), self._node(cache, [9, 10])
-        times = core.joint_lru.swa_access_time
+        times = core.joint_lru.window_access_times[self.SWA]
         self.assertEqual(times[prefix.id], times[suffix.id])
         assert_times_match_device_swa()
         # Equal times keep the SWA LRU order: the prefix first. Under joint_lru
@@ -1238,7 +1240,7 @@ class TestJointLRUEviction(unittest.TestCase):
         # that lost only its SWA stays.
         self.assertIsNone(self._node(cache, [9, 10]))
         self.assertIs(self._node(cache, [1, 2, 3, 4, 5, 6]), top)
-        self.assertNotIn(top.id, core.joint_lru.swa_access_time)
+        self.assertNotIn(top.id, core.joint_lru.window_access_times[self.SWA])
         assert_times_match_device_swa()
 
         # Restoring the SWA stamps a new access.
@@ -1249,7 +1251,7 @@ class TestJointLRUEviction(unittest.TestCase):
         assert_times_match_device_swa()
 
         core.reset()
-        self.assertEqual(core.joint_lru.swa_access_time, {})
+        self.assertEqual(core.joint_lru.window_access_times[self.SWA], {})
 
     def test_prefix_access_keeps_suffix_recency_only_under_joint_lru(self):
         for policy, keeps in (("joint_lru", True), ("lru", False)):
@@ -1268,6 +1270,203 @@ class TestJointLRUEviction(unittest.TestCase):
                         self.assertEqual(suffix.last_access_time, before)
                     else:
                         self.assertGreater(suffix.last_access_time, before)
+
+    def _two_window_cache(self, *, long_window=10, short_window=4):
+        from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
+        from sglang.srt.mem_cache.kv.decl import (
+            MHAGeometry,
+            WindowLayers,
+            kv_layer_decls,
+        )
+        from sglang.srt.mem_cache.kv.plan import plan_kv_storage
+        from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
+
+        geom = MHAGeometry(
+            head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
+        )
+        decls = kv_layer_decls(
+            full_layer_ids=(0, 1),
+            full_geometry=geom,
+            windows=[
+                WindowLayers(layer_ids=(2, 3), geometry=geom, window=long_window),
+                WindowLayers(
+                    layer_ids=(4, 5, 6, 7), geometry=geom, window=short_window
+                ),
+            ],
+        )
+        plan = plan_kv_storage(decls, page_size=1)
+        sized = size_plan(
+            plan,
+            KVSizingInputs(
+                full_tokens=48,
+                window_tokens=32,
+                state_slots=0,
+                max_running_requests=3,
+                context_len=64,
+                req_to_token_row_width=64,
+                alignment=1,
+            ),
+        )
+        storage = build_kv_storage(
+            plan,
+            sized,
+            UnifiedBuildContext(
+                device="cpu",
+                start_layer=0,
+                end_layer=8,
+                enable_memory_saver=False,
+                need_sort=False,
+                max_num_reqs=3,
+                lazy_compaction=True,
+            ),
+        )
+        cache = UnifiedRadixCache(
+            CacheInitParams(
+                req_to_token_pool=storage.requests,
+                token_to_kv_pool_allocator=storage.allocator,
+                page_size=1,
+                disable=False,
+                sliding_window_size=long_window,
+                tree_slots=storage.tree_slots(),
+                tree_core_backend="python",
+                eviction_policy="joint_lru",
+            )
+        )
+        return storage, cache, storage.allocator
+
+    def _populate_two_window_chain(self, cache, allocator):
+        """[1..4] -> [5, 6] -> [7..10] -> [11, 12] -> [13..16]."""
+        self._insert(cache, allocator, [1, 2, 3, 4])
+        self._insert(cache, allocator, list(range(1, 11)))
+        self._insert(cache, allocator, list(range(1, 17)))
+
+    def test_two_window_eviction_order_and_reclaim(self):
+        """With two window sub-pools, joint_lru evicts an older short-window
+        entry without cascading to a fresher long-window entry on the same node,
+        and reclaims across end and float bands without leaks."""
+        from sglang.srt.environ import envs
+
+        with envs.SGLANG_INVARIANT_CHECK.override(2):
+            storage, cache, allocator = self._two_window_cache()
+            self.assertTrue(cache.evicts_by_joint_lru)
+            w_long, w_short = cache.window_slots()
+            # Longest window takes the grow-up end; shorter window floats.
+            self.assertEqual(
+                allocator.window_allocators["window_4"].grow_direction, "float"
+            )
+            self._populate_two_window_chain(cache, allocator)
+            self._insert(cache, allocator, [20, 21])
+            # [5, 6] and [7..10] stay inside window_10 (refreshed) and outside window_4.
+            self._match(cache, list(range(1, 17)))
+
+            victims = self._record_victims(cache)
+            # Evict exact bytes for [1..4]'s windows and [5, 6], [7..10]'s short window.
+            cache.evict(EvictParams(window_num_tokens={"window_10": 4, "window_4": 10}))
+            self.assertEqual(
+                victims,
+                [
+                    (w_short, [1, 2, 3, 4]),
+                    (w_long, [1, 2, 3, 4]),
+                    (w_short, [5, 6]),
+                    (w_short, [7, 8, 9, 10]),
+                ],
+            )
+            for tokens in ([5, 6], [7, 8, 9, 10]):
+                node = self._node(cache, tokens)
+                self.assertIsNone(node.component_data[w_short].value)
+                self.assertIsNotNone(node.component_data[w_long].value)
+            # Every window still retains its full trailing window: match stays whole.
+            self.assertEqual(
+                cache.match_prefix(
+                    MatchPrefixParams(RadixKey(array("q", range(1, 17))))
+                ).device_prefix_len,
+                16,
+            )
+
+            # Allocation-time reclaim follows joint_lru across end + float bands.
+            owner = allocator.full_attn_allocator.sub_pool_name
+            pages = 1
+            while allocator.units_fit({owner: pages}):
+                pages += 1
+            self.assertTrue(cache.reclaim({owner: pages}))
+            self.assertTrue(allocator.units_fit({owner: pages}))
+
+            cache.evict(
+                EvictParams(
+                    num_tokens=64,
+                    window_num_tokens={"window_10": 64, "window_4": 64},
+                )
+            )
+            self.assertTrue(all(b.allocated_count() == 0 for b in allocator.members))
+            self.assertEqual(storage.accounting_violations(), [])
+            self.assertEqual(
+                cache.tree_core.joint_lru.window_access_times, {w_long: {}, w_short: {}}
+            )
+
+    def test_two_window_split_preserves_per_window_recency_and_frees_cleanly(self):
+        """Splitting under multi-window joint_lru inherits each live window's
+        access time independently, skips tombstoned windows, keeps suffix Full
+        recency, and frees cleanly under strict bound-page invariants."""
+        from sglang.srt.environ import envs
+
+        with envs.SGLANG_INVARIANT_CHECK.override(2):
+            storage, cache, allocator = self._two_window_cache()
+            core = cache.tree_core
+            w_long, w_short = cache.window_slots()
+
+            def assert_times_match_lrus():
+                for ct in (w_long, w_short):
+                    self.assertEqual(
+                        set(core.joint_lru.window_access_times[ct]),
+                        set(core.lru_lists[ct].cache),
+                    )
+
+            self._populate_two_window_chain(cache, allocator)
+            self._match(cache, list(range(1, 17)))
+            # Strip [1..4]'s windows and [5, 6], [7..10]'s short window only.
+            cache.evict(EvictParams(window_num_tokens={"window_10": 4, "window_4": 10}))
+            mid = self._node(cache, [7, 8, 9, 10])
+            tail = self._node(cache, [13, 14, 15, 16])
+            mid_full_before = mid.last_access_time
+            tail_full_before = tail.last_access_time
+
+            # Match splits [7..10] (w_short tombstoned, w_long live) at [7, 8]|[9, 10].
+            self._match(cache, list(range(1, 9)))
+            mid_prefix = self._node(cache, [7, 8])
+            mid_suffix = self._node(cache, [9, 10])
+            self.assertEqual(mid_suffix.last_access_time, mid_full_before)
+            self.assertIsNone(mid_prefix.component_data[w_short].value)
+            self.assertIsNone(mid_suffix.component_data[w_short].value)
+            self.assertNotIn(mid_prefix.id, core.joint_lru.window_access_times[w_short])
+            self.assertIn(mid_prefix.id, core.joint_lru.window_access_times[w_long])
+            assert_times_match_lrus()
+
+            # Insert with a 12-token new tail splits [13..16] (both windows live)
+            # without refreshing the split prefix in either window.
+            self._insert(
+                cache,
+                allocator,
+                list(range(1, 15)) + list(range(50, 62)),
+            )
+            tail_prefix = self._node(cache, [13, 14])
+            tail_suffix = self._node(cache, [15, 16])
+            self.assertEqual(tail_suffix.last_access_time, tail_full_before)
+            for ct in (w_long, w_short):
+                times = core.joint_lru.window_access_times[ct]
+                self.assertEqual(times[tail_prefix.id], times[tail_suffix.id])
+            assert_times_match_lrus()
+
+            cache.evict(
+                EvictParams(
+                    num_tokens=64,
+                    window_num_tokens={"window_10": 64, "window_4": 64},
+                )
+            )
+            self.assertTrue(all(b.allocated_count() == 0 for b in allocator.members))
+            self.assertEqual(storage.accounting_violations(), [])
+            self.assertEqual(
+                core.joint_lru.window_access_times, {w_long: {}, w_short: {}}
+            )
 
 
 class TestPagedBand(unittest.TestCase):

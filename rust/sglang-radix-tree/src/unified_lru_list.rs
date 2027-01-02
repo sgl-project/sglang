@@ -583,31 +583,46 @@ pub fn get_eviction_strategy<K: ChildKeyType>(
     }
 }
 
-/// Device SWA access ticks for joint Full/SWA eviction (the joint_lru policy),
-/// indexed by arena slot. They come from the arena counter that stamps Full's
-/// `last_access_counter`, so the two compare. A tick follows the node's place in
-/// the device SWA LRU list: stamped when a value enters it or moves to its MRU
-/// end, inherited by a split's prefix, cleared when the value leaves it.
-#[derive(Default)]
+/// Device window access ticks for joint Full/Window eviction (the joint_lru
+/// policy), indexed by (window_ordinal, arena slot). They come from the arena
+/// counter that stamps Full's `last_access_counter`, so all slots compare.
+/// Each tick follows the node's place in its window's device LRU list: stamped
+/// when a value enters it or moves to its MRU end, inherited by a split's
+/// prefix, cleared when the value leaves it.
 pub(crate) struct JointLRU {
-    swa_ticks: Vec<Option<i64>>,
+    window_ticks: Vec<Vec<Option<i64>>>,
 }
 
 impl JointLRU {
-    pub(crate) fn swa_tick(&self, idx: NodeIdx_) -> Option<i64> {
-        self.swa_ticks.get(idx.0).copied().flatten()
-    }
-
-    pub(crate) fn set_swa_tick(&mut self, idx: NodeIdx_, tick: i64) {
-        if idx.0 >= self.swa_ticks.len() {
-            self.swa_ticks.resize(idx.0 + 1, None);
+    pub(crate) fn new(num_windows: usize) -> Self {
+        Self {
+            window_ticks: vec![Vec::new(); num_windows],
         }
-        self.swa_ticks[idx.0] = Some(tick);
     }
 
-    pub(crate) fn clear_swa_tick(&mut self, idx: NodeIdx_) {
-        if let Some(tick) = self.swa_ticks.get_mut(idx.0) {
+    pub(crate) fn window_tick(&self, window_idx: usize, idx: NodeIdx_) -> Option<i64> {
+        self.window_ticks[window_idx].get(idx.0).copied().flatten()
+    }
+
+    pub(crate) fn set_window_tick(&mut self, window_idx: usize, idx: NodeIdx_, tick: i64) {
+        let ticks = &mut self.window_ticks[window_idx];
+        if idx.0 >= ticks.len() {
+            ticks.resize(idx.0 + 1, None);
+        }
+        ticks[idx.0] = Some(tick);
+    }
+
+    pub(crate) fn clear_window_tick(&mut self, window_idx: usize, idx: NodeIdx_) {
+        if let Some(tick) = self.window_ticks[window_idx].get_mut(idx.0) {
             *tick = None;
+        }
+    }
+
+    pub(crate) fn clear_node(&mut self, idx: NodeIdx_) {
+        for ticks in &mut self.window_ticks {
+            if let Some(tick) = ticks.get_mut(idx.0) {
+                *tick = None;
+            }
         }
     }
 }

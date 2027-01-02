@@ -239,11 +239,13 @@ class RustUnifiedTreeCoreInspector(
         value_chunks: list[torch.Tensor],
         best_value_len: int,
     ) -> MatchResult:
-        # The native core keeps one window: hand it that window's host hit
-        # under the field name it reads.
         core_result = SimpleNamespace(
             **{name: getattr(result, name) for name in _CORE_MATCH_FIELDS},
             swa_host_hit_length=result.window_host_hit_lengths.get(self._ids.window, 0),
+            window_host_hit_lengths={
+                self._ids.core(ct): n
+                for ct, n in result.window_host_hit_lengths.items()
+            },
         )
         binding_result = self._binding.inspect_finalize_component_match_result(
             self._ids.core(component_type),

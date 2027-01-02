@@ -302,9 +302,9 @@ class SWAComponent(TreeComponent):
                     self.sliding_window_size + self.tree_core.page_size,
                     self.node_has_component_data,
                     on_refresh=(
-                        joint_lru.window_stamper()
+                        joint_lru.window_stamper(self.component_type)
                         if joint_lru is not None
-                        and self.component_type == self.tree_core.joint_window_type
+                        and self.component_type in self.tree_core.joint_window_types
                         else None
                     ),
                 )
@@ -1554,17 +1554,20 @@ class SWAComponent(TreeComponent):
                 return
             # A later window hook may split this span before actions execute.
             # Publish every resulting fragment, including the new ancestors.
-            node = self.tree_core.node_by_id(action.node_id)
             remaining = action.source_value.numel()
-            while remaining:
-                count = len(node.key)
+            for span in reversed(self.tree_core.collect_path_info([action.node_id])[0]):
+                if not remaining:
+                    break
+                count = span.path_end - span.path_start
                 assert 0 < count <= remaining
                 source = action.source_value[remaining - count : remaining]
                 self.tree_core.set_component_device_value(
-                    node.id, self.component_type, self._translate_full_to_swa(source)
+                    span.node_id,
+                    self.component_type,
+                    self._translate_full_to_swa(source),
                 )
                 remaining -= count
-                node = node.parent
+            assert remaining == 0
             return
         raise AssertionError(
             f"SWAComponent: unhandled ComponentAction {type(action).__name__}"

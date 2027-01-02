@@ -877,6 +877,7 @@ fn insert_params_swa<'k>(
         allow_missing_mamba: false,
         prev_prefix_len,
         swa_evicted_seqlen,
+        window_evicted_seqlens: None,
         swa_branching_seqlen: None,
         inserted_len: 0,
         priority: 0,
@@ -917,6 +918,7 @@ fn insert_new_leaf_in_window_emits_one_leaf_rebuild() {
     let SwaRebuild {
         node_id,
         source_value,
+        ..
     } = expect_action::<SwaRebuild>(action.as_ref());
     assert_eq!(*node_id, tc.arena.node(leaf).id);
     assert!(source_value.equal(&Tensor::from_slice(&[10i64, 11, 12])));
@@ -951,6 +953,7 @@ fn insert_new_leaf_straddling_the_boundary_splits_and_rebuilds_the_tail() {
     let SwaRebuild {
         node_id,
         source_value,
+        ..
     } = expect_action::<SwaRebuild>(action.as_ref());
     assert_eq!(*node_id, tc.arena.node(child).id);
     assert!(source_value.equal(&Tensor::from_slice(&[12i64, 13])));
@@ -993,10 +996,12 @@ fn insert_long_leaf_caps_the_window_and_rebuilds_the_older_prefix_first() {
     let SwaRebuild {
         node_id: first_id,
         source_value: first_value,
+        ..
     } = expect_action::<SwaRebuild>(action0.as_ref());
     let SwaRebuild {
         node_id: second_id,
         source_value: second_value,
+        ..
     } = expect_action::<SwaRebuild>(action1.as_ref());
     assert_eq!(*first_id, tc.arena.node(capped).id);
     assert!(first_value.equal(&Tensor::from_slice(&[10i64, 11, 12, 13])));
@@ -1084,6 +1089,7 @@ fn insert_overlap_recovers_a_tombstone_inside_the_window() {
     let SwaRebuild {
         node_id,
         source_value,
+        ..
     } = expect_action::<SwaRebuild>(action1.as_ref());
     assert!(freed[0].equal(&Tensor::from_slice(&[10i64, 11, 12])));
     assert_eq!(*node_id, tc.arena.node(leaf).id);
@@ -1157,6 +1163,7 @@ fn insert_overlap_can_preserve_unlocked_full_ids() {
             node_id,
             kept_full,
             incoming_full,
+            ..
         } = expect_action::<RecoverSwaWithLockedFull>(action.as_ref());
         assert_eq!(*node_id, original_id);
         assert!(kept_full.equal(&Tensor::from_slice(&[10i64, 11, 12, 13][window_start..])));
@@ -1195,6 +1202,7 @@ fn insert_overlap_with_a_locked_full_emits_the_recover_action() {
         node_id,
         kept_full,
         incoming_full,
+        ..
     } = expect_action::<RecoverSwaWithLockedFull>(action.as_ref());
     assert_eq!(*node_id, tc.arena.node(leaf).id);
     assert!(kept_full.equal(&Tensor::from_slice(&[10i64, 11, 12])));
@@ -1251,6 +1259,7 @@ fn insert_overlap_straddling_the_boundary_splits_and_recovers_the_tail() {
     let SwaRebuild {
         node_id,
         source_value,
+        ..
     } = expect_action::<SwaRebuild>(action1.as_ref());
     let FreeDeviceKVFullOnly {
         indices: duplicates,
@@ -1297,6 +1306,7 @@ fn insert_overlap_straddling_with_a_locked_full_defers_the_tail() {
         node_id,
         kept_full,
         incoming_full,
+        ..
     } = expect_action::<RecoverSwaWithLockedFull>(action0.as_ref());
     let FreeDeviceKVFullOnly {
         indices: duplicates,
@@ -1396,6 +1406,7 @@ fn insert_overlap_boundary_at_the_node_start_recovers_the_whole_node() {
     let SwaRebuild {
         node_id,
         source_value,
+        ..
     } = expect_action::<SwaRebuild>(action2.as_ref());
     assert!(duplicates[0].equal(&Tensor::from_slice(&[20i64, 21, 22])));
     assert!(old_full[0].equal(&Tensor::from_slice(&[13i64, 14])));
@@ -1457,6 +1468,7 @@ fn insert_overlap_straddling_a_second_level_node_recovers_the_tail() {
     let SwaRebuild {
         node_id,
         source_value,
+        ..
     } = expect_action::<SwaRebuild>(action2.as_ref());
     let FreeDeviceKVFullOnly {
         indices: duplicates_tail,
@@ -1516,6 +1528,7 @@ fn insert_overlap_straddling_a_second_level_locked_node_defers_the_tail() {
         node_id,
         kept_full,
         incoming_full,
+        ..
     } = expect_action::<RecoverSwaWithLockedFull>(action1.as_ref());
     let FreeDeviceKVFullOnly {
         indices: duplicates_tail,
@@ -1577,6 +1590,7 @@ fn insert_overlap_prev_prefix_strictly_inside_the_node_recovers_only_beyond_it()
     let SwaRebuild {
         node_id,
         source_value,
+        ..
     } = expect_action::<SwaRebuild>(action1.as_ref());
     assert!(old_tail[0].equal(&Tensor::from_slice(&[12i64, 13])));
     assert_eq!(*node_id, tc.arena.node(node).id);
@@ -1744,6 +1758,7 @@ fn reinsert_after_full_eviction_rebuilds_swa_from_the_fresh_kv() {
     let SwaRebuild {
         node_id,
         source_value,
+        ..
     } = expect_action::<SwaRebuild>(action.as_ref());
     assert_eq!(*node_id, tc.arena.node(leaf).id);
     assert!(source_value.equal(&Tensor::from_slice(&[20i64, 21, 22])));
@@ -1783,6 +1798,7 @@ fn reinsert_straddling_the_boundary_splits_before_the_rebuild() {
     let SwaRebuild {
         node_id,
         source_value,
+        ..
     } = expect_action::<SwaRebuild>(action.as_ref());
     assert_eq!(*node_id, tc.arena.node(node).id);
     assert!(source_value.equal(&Tensor::from_slice(&[22i64, 23])));
@@ -1824,7 +1840,7 @@ fn reinsert_straddling_the_boundary_at_a_second_level_node_splits_before_the_reb
             .equal(&Tensor::from_slice(&[24i64]))
     );
     assert!(!tc.arena.has_device_value(p, SWA));
-    assert!(result.cache_actions.iter().any(|action| matches!(action.as_any().downcast_ref::<SwaRebuild>(), Some(SwaRebuild { node_id, source_value })
+    assert!(result.cache_actions.iter().any(|action| matches!(action.as_any().downcast_ref::<SwaRebuild>(), Some(SwaRebuild { node_id, source_value, .. })
             if *node_id == tc.arena.node(b).id && source_value.equal(&Tensor::from_slice(&[24i64])))));
     assert!(!result.cache_actions.iter().any(|action| matches!(action.as_any().downcast_ref::<SwaRebuild>(), Some(SwaRebuild { node_id, .. }) if *node_id == tc.arena.node(p).id)));
 }
@@ -1906,6 +1922,7 @@ fn reinsert_boundary_at_the_node_start_rebuilds_the_whole_node() {
     let SwaRebuild {
         node_id,
         source_value,
+        ..
     } = expect_action::<SwaRebuild>(action1.as_ref());
     assert!(duplicates[0].equal(&Tensor::from_slice(&[20i64, 21, 22])));
     assert_eq!(*node_id, tc.arena.node(b).id);
@@ -1956,6 +1973,7 @@ fn walk_split_redistributes_the_live_swa_value() {
     let SwaRebuild {
         node_id,
         source_value,
+        ..
     } = expect_action::<SwaRebuild>(action1.as_ref());
     assert!(duplicates[0].equal(&Tensor::from_slice(&[20i64, 21])));
     assert_eq!(*node_id, tc.arena.node(leaf).id);
@@ -4199,7 +4217,7 @@ fn new_leaf_after_a_cached_prefix_splits_at_the_leaf_relative_boundary() {
             .device_value(leaf, FULL)
             .equal(&Tensor::from_slice(&[24i64, 25]))
     );
-    assert!(result.cache_actions.iter().any(|action| matches!(action.as_any().downcast_ref::<SwaRebuild>(), Some(SwaRebuild { node_id, source_value })
+    assert!(result.cache_actions.iter().any(|action| matches!(action.as_any().downcast_ref::<SwaRebuild>(), Some(SwaRebuild { node_id, source_value, .. })
             if *node_id == tc.arena.node(leaf).id && source_value.equal(&Tensor::from_slice(&[24i64, 25])))));
     assert!(!result.cache_actions.iter().any(|action| matches!(action.as_any().downcast_ref::<SwaRebuild>(), Some(SwaRebuild { node_id, .. }) if *node_id == tc.arena.node(p).id)));
 }
@@ -4242,9 +4260,9 @@ fn new_leaf_boundary_split_and_window_cap_compose_in_one_commit() {
             rebuilds,
             vec![tc.arena.node(capped).id, tc.arena.node(leaf).id]
         );
-        assert!(result.cache_actions.iter().any(|action| matches!(action.as_any().downcast_ref::<SwaRebuild>(), Some(SwaRebuild { node_id, source_value })
+        assert!(result.cache_actions.iter().any(|action| matches!(action.as_any().downcast_ref::<SwaRebuild>(), Some(SwaRebuild { node_id, source_value, .. })
                 if *node_id == tc.arena.node(capped).id && source_value.equal(&Tensor::from_slice(&[23i64, 24])))));
-        assert!(result.cache_actions.iter().any(|action| matches!(action.as_any().downcast_ref::<SwaRebuild>(), Some(SwaRebuild { node_id, source_value })
+        assert!(result.cache_actions.iter().any(|action| matches!(action.as_any().downcast_ref::<SwaRebuild>(), Some(SwaRebuild { node_id, source_value, .. })
                 if *node_id == tc.arena.node(leaf).id && source_value.equal(&Tensor::from_slice(&[25i64, 26])))));
         let split_ids: Vec<NodeId> = result
             .cache_actions
@@ -4435,7 +4453,7 @@ fn new_leaf_with_the_boundary_above_its_start_skips_the_split() {
     // in-window and stays unsplit.
     let leaf = child_of(&tc, a, &[4]);
     assert_eq!(tc.arena.node(leaf).key, vec![4, 5]);
-    assert!(result.cache_actions.iter().any(|action| matches!(action.as_any().downcast_ref::<SwaRebuild>(), Some(SwaRebuild { node_id, source_value })
+    assert!(result.cache_actions.iter().any(|action| matches!(action.as_any().downcast_ref::<SwaRebuild>(), Some(SwaRebuild { node_id, source_value, .. })
             if *node_id == tc.arena.node(leaf).id && source_value.equal(&Tensor::from_slice(&[23i64, 24])))));
 }
 
@@ -4484,6 +4502,7 @@ fn insert_overlap_straddling_with_a_partial_prev_prefix_recovers_the_tail() {
     let SwaRebuild {
         node_id,
         source_value,
+        ..
     } = expect_action::<SwaRebuild>(action1.as_ref());
     let FreeDeviceKVFullOnly {
         indices: duplicates,
@@ -4523,7 +4542,7 @@ fn insert_overlap_straddling_recovers_across_page_two() {
             .device_value(node, FULL)
             .equal(&Tensor::from_slice(&[22i64, 23]))
     );
-    assert!(result.cache_actions.iter().any(|action| matches!(action.as_any().downcast_ref::<SwaRebuild>(), Some(SwaRebuild { node_id, source_value })
+    assert!(result.cache_actions.iter().any(|action| matches!(action.as_any().downcast_ref::<SwaRebuild>(), Some(SwaRebuild { node_id, source_value, .. })
             if *node_id == tc.arena.node(node).id && source_value.equal(&Tensor::from_slice(&[22i64, 23])))));
 }
 
@@ -4558,7 +4577,7 @@ fn reinsert_straddling_recovers_across_page_two() {
             .device_value(node, FULL)
             .equal(&Tensor::from_slice(&[22i64, 23]))
     );
-    assert!(result.cache_actions.iter().any(|action| matches!(action.as_any().downcast_ref::<SwaRebuild>(), Some(SwaRebuild { node_id, source_value })
+    assert!(result.cache_actions.iter().any(|action| matches!(action.as_any().downcast_ref::<SwaRebuild>(), Some(SwaRebuild { node_id, source_value, .. })
             if *node_id == tc.arena.node(node).id && source_value.equal(&Tensor::from_slice(&[22i64, 23])))));
     assert!(!result.cache_actions.iter().any(|action| matches!(action.as_any().downcast_ref::<SwaRebuild>(), Some(SwaRebuild { node_id, .. }) if *node_id == tc.arena.node(parent).id)));
 }
@@ -5186,6 +5205,7 @@ fn load_back_commit_attaches_chunks_and_emits_the_rebuild_action() {
     let RebuildFullToSwaMapping {
         full_indices,
         swa_indices,
+        ..
     } = expect_action::<RebuildFullToSwaMapping>(cache_actions[0].as_ref());
     assert_eq!(full_indices.len(), 2);
     assert!(full_indices[0].equal(&Tensor::from_slice(&[40i64])));
@@ -5869,6 +5889,7 @@ fn check_swa_device_restored_during_full_load_back(pin_ancestor: bool) {
         node_id,
         kept_full,
         incoming_full,
+        ..
     } = expect_action::<RecoverSwaWithLockedFull>(action.as_ref());
     assert_eq!(*node_id, a_id);
     assert!(kept_full.equal(&Tensor::from_slice(&[50i64])));
@@ -6306,6 +6327,7 @@ fn deep_request_ring_tree_survives_full_backup_evict_and_load_back_rounds() {
             if let Some(SwaRebuild {
                 node_id,
                 source_value,
+                ..
             }) = action.as_any().downcast_ref::<SwaRebuild>()
             {
                 tc.set_component_device_value(*node_id, SWA, source_value.copy())
@@ -6427,6 +6449,7 @@ fn recovered_swa_span_evicts_before_the_window_leaf() {
     let SwaRebuild {
         node_id,
         source_value,
+        ..
     } = expect_action::<SwaRebuild>(action.as_ref());
     assert_eq!(*node_id, tc.arena.node(leaf).id);
     tc.set_component_device_value(*node_id, SWA, source_value.copy())
@@ -6457,6 +6480,7 @@ fn recovered_swa_span_evicts_before_the_window_leaf() {
     let SwaRebuild {
         node_id,
         source_value,
+        ..
     } = expect_action::<SwaRebuild>(action1.as_ref());
     assert!(old_full[0].equal(&Tensor::from_slice(&[
         100i64, 101, 102, 103, 104, 105, 106, 107
@@ -6955,7 +6979,8 @@ fn joint_lru_swa_ticks_leave_with_the_device_swa_and_the_freed_slot() {
     for node in [parent, leaf, sibling] {
         store_swa_device(&mut tc, node);
     }
-    let tick = |tc: &UnifiedTreeCore<Vec<i64>>, node| tc.joint_lru.as_ref().unwrap().swa_tick(node);
+    let tick =
+        |tc: &UnifiedTreeCore<Vec<i64>>, node| tc.joint_lru.as_ref().unwrap().window_tick(0, node);
     assert!(tick(&tc, parent).is_some());
     assert!(tick(&tc, leaf).is_some());
 
@@ -7106,7 +7131,7 @@ fn joint_lru_pending_swa_backup_on_a_full_leaf_strips_only_swa() {
         tc.match_prefix(&match_params(&key));
         assert!(tc.evictable_device_leaves.contains(idx));
         assert!(
-            tc.joint_lru.as_ref().unwrap().swa_tick(idx).unwrap()
+            tc.joint_lru.as_ref().unwrap().window_tick(0, idx).unwrap()
                 < tc.arena.node(idx).last_access_counter
         );
 
@@ -7130,7 +7155,7 @@ fn joint_lru_pending_swa_backup_on_a_full_leaf_strips_only_swa() {
         );
         assert!(!tc.arena.has_device_value(idx, SWA));
         assert!(!tc.device_lru_list(SWA).in_list(Some(idx)));
-        assert_eq!(tc.joint_lru.as_ref().unwrap().swa_tick(idx), None);
+        assert_eq!(tc.joint_lru.as_ref().unwrap().window_tick(0, idx), None);
         assert_eq!(tc.arena.node(idx).has_host_value(FULL), acked);
         assert_eq!(tc.arena.node(idx).has_host_value(SWA), acked);
         assert_eq!(tc.component_state(SWA).evict_device_pending_node, None);
@@ -7297,4 +7322,193 @@ fn reset_during_ongoing_backup_does_not_spare_reused_slot() {
     let reclaimed = tc.drive_host_eviction(FULL, 1);
     assert_eq!(reclaimed.tracker[&FULL], 1);
     assert!(!tc.node_backuped(new).unwrap());
+}
+
+#[test]
+fn multi_window_joint_lru_tracks_per_window_locks_and_strips_without_peer_cascade() {
+    use crate::unified_tree_core::TreeSlotSpec;
+
+    let w_short = SWA;
+    let w_long = ComponentType::from_raw(3);
+    let specs = vec![
+        TreeSlotSpec {
+            component_type: FULL,
+            family: Family::Token,
+            window_size: None,
+            host_pool: None,
+        },
+        TreeSlotSpec {
+            component_type: w_short,
+            family: Family::Window,
+            window_size: Some(4),
+            host_pool: None,
+        },
+        TreeSlotSpec {
+            component_type: w_long,
+            family: Family::Window,
+            window_size: Some(12),
+            host_pool: None,
+        },
+    ];
+    let params = CacheInitParams {
+        eviction_policy: "joint_lru".to_owned(),
+        joint_lru: true,
+        page_size: 1,
+        ..Default::default()
+    };
+    assert!(UnifiedTreeCore::<Vec<i64>>::validate_init_params_with_specs(&params, &specs).is_ok());
+    let mut tc: UnifiedTreeCore<Vec<i64>> = UnifiedTreeCore::new_with_slot_specs(params, specs);
+
+    // Build a 4-node chain [1..4] -> [5..8] -> [9..12] -> [13..16].
+    for end in [4i64, 8, 12, 16] {
+        let key: Vec<i64> = (1..=end).collect();
+        let vals: Vec<i64> = (100..100 + end).collect();
+        let res = tc.insert(&insert_params_swa(&key, &vals, 0, 0));
+        for action in &res.cache_actions {
+            if let Some(SwaRebuild {
+                component_type,
+                node_id,
+                source_value,
+            }) = action.as_any().downcast_ref::<SwaRebuild>()
+            {
+                tc.set_component_device_value(
+                    *node_id,
+                    *component_type,
+                    source_value.shallow_clone(),
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    // Lock the leaf: short window pins 4 tokens, long window pins 12 tokens.
+    let matched = tc.match_prefix(&match_params(&(1..=16i64).collect()));
+    assert_eq!(matched.device_prefix_len, 16);
+    let leaf_id = matched.last_device_node_id;
+    let lock = tc.inc_lock_ref(leaf_id, ComponentSet::EMPTY).unwrap();
+    assert_eq!(tc.component_protected_size(w_short), 4);
+    assert_eq!(tc.component_evictable_size(w_short), 12);
+    assert_eq!(tc.component_protected_size(w_long), 12);
+    assert_eq!(tc.component_evictable_size(w_long), 4);
+    tc.dec_lock_ref(leaf_id, &lock.to_dec_params(), false)
+        .unwrap();
+
+    // Refresh [1..16]: short window refreshes 4+1=5 tokens (tail + [9..12]),
+    // long window refreshes 12+1=13 tokens ([1..4] stays oldest for both).
+    tc.match_prefix(&match_params(&(1..=16i64).collect()));
+    tc.start_joint_eviction();
+    let (victim_ct, victim_node) = tc.next_joint_eviction_victim().unwrap();
+    let peer_ct = if victim_ct == w_short {
+        w_long
+    } else {
+        w_short
+    };
+    let (_, step) = tc.evict_device_next_node(victim_ct, &HashMap::new());
+    // Stripping one window under joint_lru must NOT cascade to the peer window.
+    assert_eq!(step.tracker.get(&victim_ct).copied().unwrap_or(0), 4);
+    assert_eq!(step.tracker.get(&peer_ct).copied().unwrap_or(0), 0);
+    let victim_idx = tc.arena.resolve(victim_node).unwrap();
+    assert!(!tc.arena.has_device_value(victim_idx, victim_ct));
+    assert!(tc.arena.has_device_value(victim_idx, peer_ct));
+    tc.end_joint_eviction();
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn multi_window_overlap_recovery_emits_recover_evicted_swa_and_frees_peer_duplicates() {
+    use crate::cache_action::{FreeComponentDeviceSlot, RecoverEvictedSwa};
+    use crate::unified_tree_core::TreeSlotSpec;
+
+    let w_short = SWA;
+    let w_long = ComponentType::from_raw(3);
+    let specs = vec![
+        TreeSlotSpec {
+            component_type: FULL,
+            family: Family::Token,
+            window_size: None,
+            host_pool: None,
+        },
+        TreeSlotSpec {
+            component_type: w_short,
+            family: Family::Window,
+            window_size: Some(4),
+            host_pool: None,
+        },
+        TreeSlotSpec {
+            component_type: w_long,
+            family: Family::Window,
+            window_size: Some(8),
+            host_pool: None,
+        },
+    ];
+    let mut tc: UnifiedTreeCore<Vec<i64>> = UnifiedTreeCore::new_with_slot_specs(
+        CacheInitParams {
+            page_size: 2,
+            ..Default::default()
+        },
+        specs,
+    );
+
+    // Insert [1, 2, 3, 4], populate both windows, then tombstone only w_short.
+    let key = vec![1i64, 2, 3, 4];
+    let res = tc.insert(&insert_params_swa(&key, &[10, 11, 12, 13], 0, 0));
+    let node_id = res.last_device_node_id.unwrap();
+    for ct in [w_short, w_long] {
+        tc.set_component_device_value(node_id, ct, Tensor::from_slice(&[10i64, 11, 12, 13]))
+            .unwrap();
+    }
+    let idx = tc.arena.resolve(node_id).unwrap();
+    tc.evict_component_and_detach_lru_(
+        idx,
+        w_short,
+        &mut HashMap::new(),
+        &mut HashMap::new(),
+        &mut Vec::new(),
+        EvictLayer::Device,
+        None,
+    );
+
+    // Overlapping insert recovers w_short via RecoverEvictedSwa, frees duplicate w_long,
+    // and frees incoming Full via FreeDeviceKVFullOnly while preserving kept Full IDs.
+    let overlap = tc.insert(&InsertParams {
+        rotation_base: None,
+        key: &key,
+        namespace: Default::default(),
+        session_id: None,
+        value: Tensor::from_slice(&[20i64, 21, 22, 23]),
+        prev_prefix_len: 0,
+        swa_evicted_seqlen: 0,
+        window_evicted_seqlens: Some(HashMap::from([(w_short, 0), (w_long, 0)])),
+        swa_branching_seqlen: None,
+        mamba_value: None,
+        mamba_host_value: None,
+        allow_missing_mamba: false,
+        inserted_len: 0,
+        priority: 0,
+        track_adopted_ranges: true,
+    });
+    assert!(overlap.cache_actions.iter().any(|a| {
+        matches!(
+            a.as_any().downcast_ref::<RecoverEvictedSwa>(),
+            Some(RecoverEvictedSwa { component_type, .. }) if *component_type == w_short
+        )
+    }));
+    assert!(overlap.cache_actions.iter().any(|a| {
+        matches!(
+            a.as_any().downcast_ref::<FreeComponentDeviceSlot>(),
+            Some(FreeComponentDeviceSlot { component_type, .. }) if *component_type == w_long
+        )
+    }));
+    assert!(
+        overlap
+            .cache_actions
+            .iter()
+            .any(|a| { a.as_any().downcast_ref::<FreeDeviceKVFullOnly>().is_some() })
+    );
+    assert!(
+        tc.arena
+            .device_value(idx, FULL)
+            .equal(&Tensor::from_slice(&[10i64, 11, 12, 13]))
+    );
+    tc.sanity_check(&[], &[]);
 }

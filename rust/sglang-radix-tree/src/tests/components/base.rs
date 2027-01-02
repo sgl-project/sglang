@@ -144,6 +144,7 @@ fn insert_overlap_default_consumes_nothing() {
             allow_missing_mamba: false,
             prev_prefix_len: 0,
             swa_evicted_seqlen: 0,
+            window_evicted_seqlens: None,
             swa_branching_seqlen: None,
             inserted_len: 0,
             priority: 0,
@@ -208,9 +209,9 @@ fn drive_host_eviction_default_is_a_noop() {
 
 #[test]
 fn idx_matches_discriminants() {
-    assert_eq!(ComponentType::Full.idx(), 0);
-    assert_eq!(ComponentType::Swa.idx(), 1);
-    assert_eq!(ComponentType::Mamba.idx(), 2);
+    assert_eq!(FULL.idx(), 0);
+    assert_eq!(SWA.idx(), 1);
+    assert_eq!(MAMBA.idx(), 2);
 }
 
 fn action_core() -> UnifiedTreeCore<Vec<i64>> {

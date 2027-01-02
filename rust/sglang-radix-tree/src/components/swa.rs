@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use tch::{Kind, Tensor};
 
 use crate::cache_action::{
-    DeviceFrees, FreeComponentHostSlot, FreeDeviceKVFullOnly, RebuildFullToSwaMapping,
-    RecoverSwaWithLockedFull, SwaRebuild,
+    DeviceFrees, FreeComponentDeviceSlot, FreeComponentHostSlot, FreeDeviceKVFullOnly,
+    RebuildFullToSwaMapping, RecoverEvictedSwa, RecoverSwaWithLockedFull, SwaRebuild,
 };
 use crate::components::TreeComponent;
 use crate::components::{ComponentType, FULL, Family, SWA};
@@ -23,34 +23,54 @@ use crate::unified_tree_core::{
     UnifiedTreeCore,
 };
 
-/// SWA component driver; owns the SWA device/host value slots.
+/// SWA component driver; owns one window slot's device/host value slots.
 pub struct SwaComponent {
+    /// This window's component slot id (`SWA` for the first window, `3..` for extra windows).
+    component_type: ComponentType,
     /// Sliding window size in tokens.
     sliding_window_size: usize,
+    /// Host pool name used by HiCache transfers for this window slot.
+    pool_name: PoolName,
+    /// True when the tree keeps multiple window slots (every window stands alone).
+    independent: bool,
     /// Per-request rings are rebuilt by the request and do not gate tree reuse.
     swa_req_ring: bool,
     preserve_full_ids: bool,
 }
 
 impl SwaComponent {
-    /// The component's device value slot.
+    /// The first window component's device value slot.
     pub const DEVICE: ValueSlotIdx = ValueSlotIdx::device(SWA);
-    /// The component's host value slot.
+    /// The first window component's host value slot.
     pub const HOST: ValueSlotIdx = ValueSlotIdx::host(SWA);
 }
 
 impl SwaComponent {
-    /// Build the driver from the tree's init params.
+    /// Build the driver for the default single-window slot (`SWA`).
     pub fn new(params: &CacheInitParams) -> Self {
         let sliding_window_size = params
             .swa_sliding_window_size
             .expect("the SWA component requires swa_sliding_window_size");
+        Self::new_for_slot(SWA, sliding_window_size, PoolName::Swa, false, params)
+    }
+
+    /// Build a window driver for an explicit slot, window size, host pool, and independence mode.
+    pub fn new_for_slot(
+        component_type: ComponentType,
+        sliding_window_size: usize,
+        pool_name: PoolName,
+        independent: bool,
+        params: &CacheInitParams,
+    ) -> Self {
         assert!(
             sliding_window_size > 0,
             "swa_sliding_window_size must be positive"
         );
         SwaComponent {
+            component_type,
             sliding_window_size,
+            pool_name,
+            independent,
             swa_req_ring: params.swa_req_ring,
             preserve_full_ids: false,
         }
@@ -60,6 +80,161 @@ impl SwaComponent {
     pub fn preserving_full_ids(mut self) -> Self {
         self.preserve_full_ids = true;
         self
+    }
+
+    /// Walk fragments covering `[start, end)` ending at `node_id`, oldest first.
+    /// Earlier window components may have split the original span.
+    fn segments_<K: ChildKeyType>(
+        tree_core: &UnifiedTreeCore<K>,
+        mut node_id: NodeIdx_,
+        start: usize,
+        mut end: usize,
+    ) -> Vec<(NodeIdx_, usize, usize)> {
+        let mut segments = Vec::new();
+        while end > start {
+            let node = tree_core.arena.node(node_id);
+            let node_start = end - node.key.atom_len();
+            assert!(node_start >= start);
+            segments.push((node_id, node_start, end));
+            end = node_start;
+            if end > start {
+                node_id = node.parent();
+            }
+        }
+        segments.reverse();
+        segments
+    }
+
+    fn clip_to_window_<K: ChildKeyType>(
+        &self,
+        tree_core: &mut UnifiedTreeCore<K>,
+        node_id: NodeIdx_,
+        start: usize,
+        end: usize,
+        window_start: usize,
+        cache_actions: &mut CacheActions,
+    ) -> Option<usize> {
+        let ct = self.component_type;
+        if tree_core.arena.has_device_value(node_id, ct) {
+            return None;
+        }
+        assert_eq!(
+            window_start % tree_core.page_size,
+            0,
+            "{ct:?}: swa_evicted_seqlen must be page-aligned, window_start={window_start}"
+        );
+        let live_start = start.max(window_start);
+        if live_start >= end {
+            return None;
+        }
+        if live_start > start {
+            let (_, action) = tree_core.split_node_(node_id, live_start - start);
+            if let Some(action) = action {
+                cache_actions.push(Box::new(action));
+            }
+        }
+        Some(live_start)
+    }
+
+    fn publish_window_<K: ChildKeyType>(
+        &self,
+        tree_core: &UnifiedTreeCore<K>,
+        node_id: NodeIdx_,
+        cache_actions: &mut CacheActions,
+    ) {
+        cache_actions.push(Box::new(SwaRebuild {
+            component_type: self.component_type,
+            node_id: tree_core.arena.node(node_id).id,
+            source_value: tree_core.arena.device_value(node_id, FULL).shallow_clone(),
+        }));
+    }
+
+    fn recover_from_incoming_<K: ChildKeyType>(
+        &self,
+        tree_core: &mut UnifiedTreeCore<K>,
+        node_id: NodeIdx_,
+        incoming_full: Tensor,
+        start: usize,
+        end: usize,
+        result: &mut InsertResult,
+        cache_actions: &mut CacheActions,
+    ) {
+        let ct = self.component_type;
+        let node = tree_core.arena.node_mut(node_id);
+        let old_full = node.device_value(FULL).shallow_clone();
+        if self.independent {
+            cache_actions.push(Box::new(RecoverEvictedSwa {
+                component_type: ct,
+                kept_full: old_full.shallow_clone(),
+                incoming_full,
+            }));
+            cache_actions.push(Box::new(SwaRebuild {
+                component_type: ct,
+                node_id: node.id,
+                source_value: old_full,
+            }));
+            return;
+        }
+        // A locked SWA tombstone also has Full locked, so only an unlocked
+        // Full value can be replaced by the incoming ids.
+        if node.device_lock_ref(FULL) > 0 || self.preserve_full_ids {
+            cache_actions.push(Box::new(RecoverSwaWithLockedFull {
+                component_type: ct,
+                node_id: node.id,
+                kept_full: old_full,
+                incoming_full,
+            }));
+            return;
+        }
+        result.record_adopted_range(FULL, start, end);
+        let _ = node.take_device_value(FULL);
+        node.set_device_value(FULL, incoming_full.copy());
+        cache_actions.push(Box::new(FreeDeviceKVFullOnly {
+            indices: vec![old_full],
+            tree_owned: true,
+        }));
+        cache_actions.push(Box::new(SwaRebuild {
+            component_type: ct,
+            node_id: node.id,
+            source_value: incoming_full,
+        }));
+    }
+
+    fn populate_range_<K: ChildKeyType>(
+        &self,
+        tree_core: &mut UnifiedTreeCore<K>,
+        node_id: NodeIdx_,
+        start: usize,
+        end: usize,
+        window_evicted_seqlen: usize,
+        result: &mut InsertResult,
+        cap_leaf: bool,
+        cache_actions: &mut CacheActions,
+    ) {
+        let segments = Self::segments_(tree_core, node_id, start, end);
+        for (fragment, seg_start, seg_end) in segments {
+            let Some(live_start) = self.clip_to_window_(
+                tree_core,
+                fragment,
+                seg_start,
+                seg_end,
+                window_evicted_seqlen,
+                cache_actions,
+            ) else {
+                continue;
+            };
+            let parent = if cap_leaf {
+                self.maybe_split_leaf_for_swa_lock_(tree_core, fragment, cache_actions)
+            } else {
+                None
+            };
+            // Older fragments publish first so the tail remains more-MRU.
+            if let Some(parent) = parent {
+                self.publish_window_(tree_core, parent, cache_actions);
+            }
+            self.publish_window_(tree_core, fragment, cache_actions);
+            result.record_adopted_range(self.component_type, live_start, seg_end);
+        }
     }
 
     /// Cap a fresh in-window SWA leaf at one page-aligned window so locking it pins
@@ -73,7 +248,7 @@ impl SwaComponent {
         cache_actions: &mut CacheActions,
     ) -> Option<NodeIdx_> {
         let leaf = tree_core.arena.node(leaf_id);
-        if leaf.is_root() || leaf.device_lock_ref(SWA) > 0 {
+        if leaf.is_root() || leaf.device_lock_ref(self.component_type) > 0 {
             return None;
         }
 
@@ -102,45 +277,41 @@ impl SwaComponent {
         Some(new_parent)
     }
 
-    // Tier-selected SWA slot reads for the lock walks; `host` picks the host slot.
-    fn has_value<K: ChildKeyType>(node: &Node<K>, host: bool) -> bool {
+    // Tier-selected window slot reads for the lock walks; `host` picks the host slot.
+    fn has_value<K: ChildKeyType>(&self, node: &Node<K>, host: bool) -> bool {
         if host {
-            node.has_host_value(SWA)
+            node.has_host_value(self.component_type)
         } else {
-            node.has_device_value(SWA)
+            node.has_device_value(self.component_type)
         }
     }
 
-    fn lock_ref<K: ChildKeyType>(node: &Node<K>, host: bool) -> u32 {
+    fn lock_ref<K: ChildKeyType>(&self, node: &Node<K>, host: bool) -> u32 {
         if host {
-            node.host_lock_ref(SWA)
+            node.host_lock_ref(self.component_type)
         } else {
-            node.device_lock_ref(SWA)
+            node.device_lock_ref(self.component_type)
         }
     }
 
-    fn inc_lock_ref<K: ChildKeyType>(node: &mut Node<K>, host: bool) {
+    fn inc_lock_ref<K: ChildKeyType>(&self, node: &mut Node<K>, host: bool) {
         if host {
-            node.inc_host_lock_ref(SWA);
+            node.inc_host_lock_ref(self.component_type);
         } else {
-            node.inc_device_lock_ref(SWA);
+            node.inc_device_lock_ref(self.component_type);
         }
     }
 
-    fn dec_lock_ref<K: ChildKeyType>(node: &mut Node<K>, host: bool) {
+    fn dec_lock_ref<K: ChildKeyType>(&self, node: &mut Node<K>, host: bool) {
         if host {
-            node.dec_host_lock_ref(SWA);
+            node.dec_host_lock_ref(self.component_type);
         } else {
-            node.dec_device_lock_ref(SWA);
+            node.dec_device_lock_ref(self.component_type);
         }
     }
 
-    fn swa_uuid<K: ChildKeyType>(node: &Node<K>, host: bool) -> Option<i64> {
-        if host {
-            node.swa_host_uuid
-        } else {
-            node.swa_uuid
-        }
+    fn swa_uuid<K: ChildKeyType>(&self, node: &Node<K>, host: bool) -> Option<i64> {
+        node.window_uuid(self.component_type, host)
     }
 
     /// Nodes whose SWA data needs a host backup, deepest first. Buffer mode
@@ -155,7 +326,11 @@ impl SwaComponent {
             return Vec::new();
         }
         if tree_core.is_host_memory_buffer_only {
-            return if tree_core.arena.node(node_id).has_device_value(SWA) {
+            return if tree_core
+                .arena
+                .node(node_id)
+                .has_device_value(self.component_type)
+            {
                 vec![node_id]
             } else {
                 Vec::new()
@@ -173,6 +348,7 @@ impl SwaComponent {
         tree_core: &UnifiedTreeCore<K>,
         node_id: NodeIdx_,
     ) -> Vec<NodeIdx_> {
+        let ct = self.component_type;
         let mut covered_tokens = 0;
         let mut unbacked: Vec<NodeIdx_> = Vec::new();
         let mut cur_id = node_id;
@@ -186,11 +362,11 @@ impl SwaComponent {
             {
                 break;
             }
-            let (on_device, on_host) = (cur.has_device_value(SWA), cur.has_host_value(SWA));
+            let (on_device, on_host) = (cur.has_device_value(ct), cur.has_host_value(ct));
             covered_tokens += if on_device {
-                cur.device_value_len(SWA)
+                cur.device_value_len(ct)
             } else if on_host {
-                cur.host_value_len(SWA)
+                cur.host_value_len(ct)
             } else {
                 break;
             };
@@ -208,7 +384,7 @@ impl SwaComponent {
     fn release_swa_host_(&self, host_indices: Tensor, cache_actions: &mut CacheActions) {
         if host_indices.numel() > 0 {
             cache_actions.push(Box::new(FreeComponentHostSlot {
-                component_type: SWA,
+                component_type: self.component_type,
                 host_indices: vec![host_indices],
             }));
         }
@@ -221,10 +397,11 @@ impl SwaComponent {
         node_id: NodeIdx_,
         host_indices: Tensor,
     ) {
+        let ct = self.component_type;
         let node = tree_core.arena.node_mut(node_id);
-        let device_on = node.has_device_value(SWA);
-        node.set_host_value(SWA, host_indices.copy());
-        let host_lru = tree_core.host_lru_list_mut(SWA);
+        let device_on = node.has_device_value(ct);
+        node.set_host_value(ct, host_indices.copy());
+        let host_lru = tree_core.host_lru_list_mut(ct);
         if !device_on && !host_lru.in_list(Some(node_id)) {
             host_lru.insert_mru(node_id);
         }
@@ -253,6 +430,7 @@ impl SwaComponent {
         if transfers.is_empty() {
             return;
         }
+        let ct = self.component_type;
         let page_size = tree_core.page_size;
         let transfer = &transfers[0];
         let window_require_pages = transfer
@@ -262,7 +440,7 @@ impl SwaComponent {
         let loaded_pages = pool_storage_result.map_or(0, |result| {
             result
                 .extra_pool_hit_pages
-                .get(&PoolName::Swa)
+                .get(&self.pool_name)
                 .copied()
                 .unwrap_or(0)
         });
@@ -305,7 +483,7 @@ impl SwaComponent {
                 .try_parent()
                 .expect("prefetch walk reached a root before the anchor");
 
-            if !cur_node.has_host_value(SWA) && fill_len > 0 {
+            if !cur_node.has_host_value(ct) && fill_len > 0 {
                 // Tombstone: split off the in-buffer tail if needed, then fill.
                 if fill_start > node_start {
                     let (_, action) = tree_core.split_node_(cur, fill_start - node_start);
@@ -341,7 +519,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
     }
 
     fn component_type(&self) -> ComponentType {
-        SWA
+        self.component_type
     }
 
     fn family(&self) -> Family {
@@ -354,6 +532,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         phase: LRURefreshPhase,
         node_id: NodeIdx_,
     ) {
+        let ct = self.component_type;
         match phase {
             // Walk-down would refresh every visited ancestor to MRU, but most
             // are outside the active sliding window and must stay evictable.
@@ -361,25 +540,31 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
             LRURefreshPhase::Walkdown => {}
             LRURefreshPhase::MatchEnd | LRURefreshPhase::InsertEnd => {
                 let window = self.sliding_window_size + tree_core.page_size;
-                let stamps_joint_lru = tree_core.joint_lru.is_some();
+                let window_ordinal = tree_core
+                    .joint_lru
+                    .is_some()
+                    .then(|| tree_core.joint_window_ordinal(ct))
+                    .flatten();
                 let mut refreshed = Vec::new();
-                let (lru, arena) = tree_core.device_lru_list_mut_with_arena(SWA);
+                let (lru, arena) = tree_core.device_lru_list_mut_with_arena(ct);
                 lru.reset_node_and_window_ancestors_mru(node_id, window, arena, |node| {
-                    let included = node.has_device_value(SWA);
-                    if included && stamps_joint_lru {
+                    let included = node.has_device_value(ct);
+                    if included && window_ordinal.is_some() {
                         refreshed.push(node.idx);
                     }
                     included
                 });
-                if !refreshed.is_empty() {
+                if let Some(window_idx) = window_ordinal
+                    && !refreshed.is_empty()
+                {
                     // The first refreshed (deepest) node is the newest, as in the
-                    // refreshed SWA LRU order.
+                    // refreshed window LRU order.
                     let newest_tick = tree_core
                         .arena
                         .get_and_batch_bump_access_counter(refreshed.len() as i64);
                     let joint_lru = tree_core.joint_lru.as_mut().expect("checked above");
                     for (i, idx) in refreshed.into_iter().enumerate() {
-                        joint_lru.set_swa_tick(idx, newest_tick - i as i64);
+                        joint_lru.set_window_tick(window_idx, idx, newest_tick - i as i64);
                     }
                 }
             }
@@ -391,6 +576,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         _tree_core: &UnifiedTreeCore<K>,
         match_device_only: bool,
     ) -> Box<dyn FnMut(&UnifiedTreeCore<K>, NodeIdx_) -> bool> {
+        let ct = self.component_type;
         let sliding_window_size = self.sliding_window_size;
         // A per-request SWA ring is not stored in tree nodes. Its layout, not
         // the presence of a host tier, determines whether tombstones gate reuse.
@@ -400,7 +586,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
             let node = tree_core.arena.node(node_id);
             // HiCache: a host-only tombstone is a valid match boundary too
             // — load_back will restore SWA from host before use.
-            if !node.has_device_value(SWA) && (match_device_only || !node.has_host_value(SWA)) {
+            if !node.has_device_value(ct) && (match_device_only || !node.has_host_value(ct)) {
                 contiguous_len = 0;
                 return swa_req_ring && (node.backuped() || !node.evicted());
             }
@@ -415,10 +601,11 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         mut result: MatchResult,
         _last_device_node_idx: NodeIdx_,
         best_match_node_idx: NodeIdx_,
-        params: &MatchPrefixParams<'_, K>,
-        value_chunks: &[Tensor],
-        best_value_len: usize,
+        _params: &MatchPrefixParams<'_, K>,
+        _value_chunks: &[Tensor],
+        _best_value_len: usize,
     ) -> MatchResult {
+        let ct = self.component_type;
         let swa_boundary_len = result.device_prefix_len + result.host_hit_length;
 
         // Branch at the last page-aligned Full-KV position past the SWA boundary.
@@ -434,14 +621,14 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         let mut swa_host_hit = 0;
         let mut node = tree_core.arena.node(best_match_node_idx);
         while !node.is_root() && n_swa < self.sliding_window_size {
-            if node.has_device_value(SWA) {
-                n_swa += node.device_value_len(SWA);
-            } else if node.has_host_value(SWA) {
+            if node.has_device_value(ct) {
+                n_swa += node.device_value_len(ct);
+            } else if node.has_host_value(ct) {
                 // TODO(hzh): once load_back is constrained to fetch only one
                 // sliding window worth of pages, cap swa_host_hit at
                 // sliding_window_size so the scheduler budget matches the
                 // actual device-pool consumption.
-                let host_len = node.host_value_len(SWA);
+                let host_len = node.host_value_len(ct);
                 swa_host_hit += host_len;
                 n_swa += host_len;
             } else {
@@ -449,6 +636,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
             }
             node = tree_core.arena.node(node.parent());
         }
+        result.window_host_hit_lengths.insert(ct, swa_host_hit);
         if swa_host_hit > 0 {
             result.swa_host_hit_length = result.swa_host_hit_length.max(swa_host_hit);
         }
@@ -470,86 +658,58 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
             return prefix_len;
         }
 
-        let node = tree_core.arena.node_mut(node_id);
-        let is_tombstone = !node.has_device_value(SWA);
-        if !is_tombstone {
-            return prefix_len;
-        }
-
         // Never recover below the request's protected prefix: its incoming ids are the node's own.
-        let swa_evicted_seqlen = params.swa_evicted_seqlen.max(params.prev_prefix_len);
-        // A locked tombstone is legal (segment locks count every node); the
-        // full-value swap below is safe because full lock_ref >= swa
-        // lock_ref, so a locked-SWA node always takes the Recover branch.
-        assert_eq!(
-            swa_evicted_seqlen % tree_core.page_size,
-            0,
-            "Swa: swa_evicted_seqlen must be page-aligned, swa_evicted_seqlen={swa_evicted_seqlen}"
+        let window_start = params
+            .get_window_evicted_seqlen(self.component_type)
+            .max(params.prev_prefix_len);
+        let mut consumed_from = prefix_len;
+        let mut duplicate_windows: Vec<Tensor> = Vec::new();
+        let segments = Self::segments_(
+            tree_core,
+            node_id,
+            total_prefix_len,
+            total_prefix_len + prefix_len,
         );
-
-        if swa_evicted_seqlen <= total_prefix_len {
-            // Branch 1: entire value_slice is within SWA window — recover
-            result.record_adopted_range(SWA, total_prefix_len, total_prefix_len + prefix_len);
-            if node.device_lock_ref(FULL) > 0 || self.preserve_full_ids {
-                cache_actions.push(Box::new(RecoverSwaWithLockedFull {
-                    node_id: node.id,
-                    kept_full: node.device_value(FULL).shallow_clone(),
-                    incoming_full: value_slice,
-                }));
-                return 0;
+        for (fragment, start, end) in segments {
+            let Some(live_start) =
+                self.clip_to_window_(tree_core, fragment, start, end, window_start, cache_actions)
+            else {
+                let duplicate_start = start.max(window_start);
+                if self.independent && duplicate_start < end {
+                    duplicate_windows.push(value_slice.narrow(
+                        0,
+                        (duplicate_start - total_prefix_len) as i64,
+                        (end - duplicate_start) as i64,
+                    ));
+                }
+                continue;
+            };
+            result.record_adopted_range(self.component_type, live_start, end);
+            let incoming_full = value_slice.narrow(
+                0,
+                (live_start - total_prefix_len) as i64,
+                (end - live_start) as i64,
+            );
+            self.recover_from_incoming_(
+                tree_core,
+                fragment,
+                incoming_full,
+                live_start,
+                end,
+                result,
+                cache_actions,
+            );
+            if !self.independent {
+                consumed_from = consumed_from.min(live_start - total_prefix_len);
             }
-            result.record_adopted_range(FULL, total_prefix_len, total_prefix_len + prefix_len);
-            let old_full = node.take_device_value(FULL);
-            node.set_device_value(FULL, value_slice.copy());
-            cache_actions.push(Box::new(FreeDeviceKVFullOnly {
-                indices: vec![old_full],
-                tree_owned: true,
-            }));
-            cache_actions.push(Box::new(SwaRebuild {
-                node_id: node.id,
-                source_value: value_slice,
-            }));
-            0
-        } else if swa_evicted_seqlen < total_prefix_len + prefix_len {
-            // Branch 2: value_slice[start_idx:] is within SWA window — partial recover
-            let start_idx = swa_evicted_seqlen - total_prefix_len;
-            result.record_adopted_range(SWA, swa_evicted_seqlen, total_prefix_len + prefix_len);
-            let node_ext_id = node.id;
-            let preserve_full = node.device_lock_ref(FULL) > 0 || self.preserve_full_ids;
-            let full_len = node.device_value_len(FULL);
-            let old_full =
-                node.device_value(FULL)
-                    .narrow(0, start_idx as i64, (full_len - start_idx) as i64);
-            let (_, action) = tree_core.split_node_(node_id, start_idx);
-            if let Some(action) = action {
-                cache_actions.push(Box::new(action));
-            }
-            let new_full = value_slice.narrow(0, start_idx as i64, (prefix_len - start_idx) as i64);
-            if preserve_full {
-                cache_actions.push(Box::new(RecoverSwaWithLockedFull {
-                    node_id: node_ext_id,
-                    kept_full: old_full,
-                    incoming_full: new_full,
-                }));
-                return start_idx;
-            }
-            result.record_adopted_range(FULL, swa_evicted_seqlen, total_prefix_len + prefix_len);
-            let node = tree_core.arena.node_mut(node_id);
-            let _ = node.take_device_value(FULL);
-            node.set_device_value(FULL, new_full.copy());
-            cache_actions.push(Box::new(FreeDeviceKVFullOnly {
-                indices: vec![old_full],
-                tree_owned: true,
-            }));
-            cache_actions.push(Box::new(SwaRebuild {
-                node_id: node_ext_id,
-                source_value: new_full,
-            }));
-            start_idx
-        } else {
-            // Branch 3: entire value_slice is outside SWA window — not consumed
-            prefix_len
         }
+        if !duplicate_windows.is_empty() {
+            cache_actions.push(Box::new(FreeComponentDeviceSlot {
+                component_type: self.component_type,
+                indices: duplicate_windows,
+            }));
+        }
+        consumed_from
     }
 
     fn recover_after_unevict(
@@ -565,37 +725,16 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         // _unevict_node_on_insert already wrote the request's fresh KV slice
         // into the base value. We just need to rebuild SWA from that slice for
         // the in-window portion. There is no old SWA slot to free here.
-        let node = tree_core.arena.node(node_id);
-        if node.has_device_value(SWA) {
-            return;
-        }
-        let swa_evicted_seqlen = params.swa_evicted_seqlen;
-        assert_eq!(
-            swa_evicted_seqlen % tree_core.page_size,
-            0,
-            "Swa: swa_evicted_seqlen must be page-aligned, swa_evicted_seqlen={swa_evicted_seqlen}"
-        );
-
-        if swa_evicted_seqlen <= total_prefix_len {
-            // entire node is within the SWA window
-        } else if swa_evicted_seqlen < total_prefix_len + prefix_len {
-            let start_idx = swa_evicted_seqlen - total_prefix_len;
-            let (_, action) = tree_core.split_node_(node_id, start_idx);
-            if let Some(action) = action {
-                cache_actions.push(Box::new(action));
-            }
-        } else {
-            return;
-        }
-        result.record_adopted_range(
-            SWA,
-            total_prefix_len.max(swa_evicted_seqlen),
+        self.populate_range_(
+            tree_core,
+            node_id,
+            total_prefix_len,
             total_prefix_len + prefix_len,
+            params.get_window_evicted_seqlen(self.component_type),
+            result,
+            self.independent,
+            cache_actions,
         );
-        cache_actions.push(Box::new(SwaRebuild {
-            node_id: tree_core.arena.node(node_id).id,
-            source_value: tree_core.arena.device_value(node_id, FULL).shallow_clone(),
-        }));
     }
 
     fn commit_insert_component_data(
@@ -615,42 +754,22 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
             return;
         }
 
-        let node_start = result.prefix_len;
-        let node_end = node_start + tree_core.arena.node(node_id).key.atom_len();
-        // A boundary above the leaf skips the split (Python's negative split_pos).
-        if params.swa_evicted_seqlen >= node_start {
-            let split_pos = params.swa_evicted_seqlen - node_start;
-            if split_pos >= tree_core.arena.node(node_id).key.atom_len() {
-                // Entire leaf is outside the SWA window — left as a tombstone.
-                return;
-            }
-            if split_pos > 0 {
-                // Node straddles the boundary: split into an out-of-window parent
-                // (tombstone) and an in-window child; `node` becomes the child.
-                let (_, action) = tree_core.split_node_(node_id, split_pos);
-                if let Some(action) = action {
-                    cache_actions.push(Box::new(action));
-                }
-            }
-        }
-        result.record_adopted_range(SWA, node_start.max(params.swa_evicted_seqlen), node_end);
-        // Cap the in-window leaf at one window for lock granularity, then rebuild SWA
-        // onto the in-window node(s) at apply time; rebuild the older prefix first so
-        // the in-window tail lands more-MRU.
-        let capped_parent = self.maybe_split_leaf_for_swa_lock_(tree_core, node_id, cache_actions);
-        if let Some(capped_parent) = capped_parent {
-            cache_actions.push(Box::new(SwaRebuild {
-                node_id: tree_core.arena.node(capped_parent).id,
-                source_value: tree_core
-                    .arena
-                    .device_value(capped_parent, FULL)
-                    .shallow_clone(),
-            }));
-        }
-        cache_actions.push(Box::new(SwaRebuild {
-            node_id: tree_core.arena.node(node_id).id,
-            source_value: tree_core.arena.device_value(node_id, FULL).shallow_clone(),
-        }));
+        // Another window may have split this leaf; use the full aligned insert span.
+        let end = if self.independent {
+            params.aligned_key_len
+        } else {
+            result.prefix_len + tree_core.arena.node(node_id).key.atom_len()
+        };
+        self.populate_range_(
+            tree_core,
+            node_id,
+            result.prefix_len,
+            end,
+            params.get_window_evicted_seqlen(self.component_type),
+            result,
+            true,
+            cache_actions,
+        );
     }
 
     fn redistribute_on_node_split(
@@ -659,17 +778,18 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         new_parent_id: NodeIdx_,
         child_id: NodeIdx_,
     ) {
+        let ct = self.component_type;
         let (new_parent, child) = tree_core.arena.node_pair_mut(new_parent_id, child_id);
         let split_len = new_parent.key.atom_len() as i64;
-        Node::split_path_slots(new_parent, child, SWA, split_len);
-        if child.has_host_value(SWA) {
+        Node::split_path_slots(new_parent, child, ct, split_len);
+        if child.has_host_value(ct) {
             // Device-tombstoned sides park in the host LRU. Host-locked
             // halves stay out of it: in-flight IO holds them, and host
             // acquire removed the node at 0->1.
             let parent_parks =
-                !new_parent.has_device_value(SWA) && new_parent.host_lock_ref(SWA) == 0;
-            let child_parks = !child.has_device_value(SWA) && child.host_lock_ref(SWA) == 0;
-            let host_lru = tree_core.host_lru_list_mut(SWA);
+                !new_parent.has_device_value(ct) && new_parent.host_lock_ref(ct) == 0;
+            let child_parks = !child.has_device_value(ct) && child.host_lock_ref(ct) == 0;
+            let host_lru = tree_core.host_lru_list_mut(ct);
             if parent_parks {
                 if host_lru.in_list(Some(child_id)) {
                     host_lru.insert_after(child_id, new_parent_id);
@@ -685,8 +805,8 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         // The window-boundary uuids mark the node's older edge, which the
         // split moves to the parent — both tiers migrate with it.
         let (new_parent, child) = tree_core.arena.node_pair_mut(new_parent_id, child_id);
-        new_parent.swa_uuid = child.swa_uuid.take();
-        new_parent.swa_host_uuid = child.swa_host_uuid.take();
+        *new_parent.window_uuid_mut(ct, false) = child.window_uuid_mut(ct, false).take();
+        *new_parent.window_uuid_mut(ct, true) = child.window_uuid_mut(ct, true).take();
     }
 
     fn evict_component(
@@ -698,13 +818,13 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         cache_actions: &mut CacheActions,
         target: EvictLayer,
     ) -> (usize, usize) {
-        let ct = SWA;
+        let ct = self.component_type;
         let node = tree_core.arena.node(node_id);
         let mut freed = 0;
         let mut host_freed = 0;
 
         // Device layer
-        if target.contains(EvictLayer::Device) && node.has_device_value(SWA) {
+        if target.contains(EvictLayer::Device) && node.has_device_value(ct) {
             // Pass full indices to free_swa so slots with no SWA pair are
             // skipped. Freeing swa_value directly would double free those
             // entries since they all map to the same sentinel slot.
@@ -712,20 +832,20 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
                 .entry(ct)
                 .or_default()
                 .push(node.device_value(FULL).shallow_clone().into());
-            freed = tree_core.component_reclaimable_value_len_(node_id, SWA);
-            let _ = tree_core.arena.node_mut(node_id).take_device_value(SWA);
-            tree_core.dec_evictable_size(SWA, freed);
+            freed = tree_core.component_reclaimable_value_len_(node_id, ct);
+            let _ = tree_core.arena.node_mut(node_id).take_device_value(ct);
+            tree_core.dec_evictable_size(ct, freed);
         }
 
         // Host layer
         let node = tree_core.arena.node_mut(node_id);
-        if target.contains(EvictLayer::Host) && node.has_host_value(SWA) {
-            host_freed = node.host_value_len(SWA);
+        if target.contains(EvictLayer::Host) && node.has_host_value(ct) {
+            host_freed = node.host_value_len(ct);
             host_frees
                 .entry(ct)
                 .or_default()
-                .push(node.take_host_value(SWA));
-            let host_lru = tree_core.host_lru_list_mut(SWA);
+                .push(node.take_host_value(ct));
+            let host_lru = tree_core.host_lru_list_mut(ct);
             if host_lru.in_list(Some(node_id)) {
                 host_lru.remove_node(node_id);
             }
@@ -733,8 +853,8 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
 
         // After device tombstone: if host_value remains, move into host LRU
         let node = tree_core.arena.node(node_id);
-        if target == EvictLayer::Device && !node.has_device_value(SWA) && node.has_host_value(SWA) {
-            let host_lru = tree_core.host_lru_list_mut(SWA);
+        if target == EvictLayer::Device && !node.has_device_value(ct) && node.has_host_value(ct) {
+            let host_lru = tree_core.host_lru_list_mut(ct);
             if !host_lru.in_list(Some(node_id)) {
                 host_lru.insert_mru(node_id);
             }
@@ -748,11 +868,12 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
     }
 
     fn evict_device_start(&self, tree_core: &mut UnifiedTreeCore<K>, request_cnt: usize) {
-        tree_core.set_evict_device_start(SWA, request_cnt);
+        let ct = self.component_type;
+        tree_core.set_evict_device_start(ct, request_cnt);
         let cursor = tree_core
-            .device_lru_list(SWA)
+            .device_lru_list(ct)
             .get_lru_no_lock(&tree_core.arena);
-        tree_core.component_state_mut(SWA).evict_device_cursor = cursor;
+        tree_core.component_state_mut(ct).evict_device_cursor = cursor;
     }
 
     /// Advance one device-eviction step and return a leaf, if selected.
@@ -767,47 +888,47 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) -> Option<NodeIdx_> {
-        let ct = SWA;
+        let ct = self.component_type;
         assert!(
-            tree_core.component_state(SWA).is_evict_device_ongoing,
-            "Swa device eviction not started"
+            tree_core.component_state(ct).is_evict_device_ongoing,
+            "{ct:?} device eviction not started"
         );
         assert!(
             tree_core
-                .component_state(SWA)
+                .component_state(ct)
                 .evict_device_pending_node
                 .is_none(),
-            "finish the pending internal SWA eviction before advancing"
+            "finish the pending internal {ct:?} eviction before advancing"
         );
-        let mut cursor = tree_core.component_state(SWA).evict_device_cursor;
+        let mut cursor = tree_core.component_state(ct).evict_device_cursor;
         // The cursor is re-validated (reset to LRU head) if the previous
         // node's eviction removed it.
-        if cursor.is_some_and(|c| !tree_core.device_lru_list(SWA).in_list(Some(c))) {
+        if cursor.is_some_and(|c| !tree_core.device_lru_list(ct).in_list(Some(c))) {
             cursor = tree_core
-                .device_lru_list(SWA)
+                .device_lru_list(ct)
                 .get_lru_no_lock(&tree_core.arena);
         }
         let next = 'step: {
-            if tracker[&ct] >= tree_core.component_state(SWA).evict_device_request_cnt {
+            if tracker[&ct] >= tree_core.component_state(ct).evict_device_request_cnt {
                 break 'step None;
             }
             let Some(x) = cursor else {
                 break 'step None;
             };
-            if !tree_core.device_lru_list(SWA).in_list(Some(x)) {
+            if !tree_core.device_lru_list(ct).in_list(Some(x)) {
                 break 'step None;
             }
             assert!(
-                tree_core.arena.has_device_value(x, SWA),
-                "Swa eviction cursor on a valueless node {x}"
+                tree_core.arena.has_device_value(x, ct),
+                "{ct:?} eviction cursor on a valueless node {x}"
             );
             cursor = tree_core
-                .device_lru_list(SWA)
+                .device_lru_list(ct)
                 .get_prev_no_lock(x, &tree_core.arena);
             // The SWA LRU filters its own transfer/request locks. A Full load
             // pin can also cover an ancestor outside the loaded SWA window,
             // whose separately restored SWA rows remain independently evictable.
-            if !tree_core.component_state(SWA).evict_device_strip_only
+            if !tree_core.component_state(ct).evict_device_strip_only
                 && tree_core.evictable_device_leaves.contains(x)
             {
                 break 'step Some(x);
@@ -816,7 +937,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
             if tree_core.enable_hicache
                 && tree_core.is_write_back
                 && tree_core.has_swa_host_pool
-                && !node.has_host_value(SWA)
+                && !node.has_host_value(ct)
                 && !node.has_host_value(FULL)
                 && node.has_device_value(FULL)
             {
@@ -825,11 +946,11 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
                 let needed = self
                     .collect_unbacked_swa_nodes_(tree_core, x)
                     .iter()
-                    .map(|&idx| tree_core.arena.device_value(idx, SWA).numel())
+                    .map(|&idx| tree_core.arena.device_value(idx, ct).numel())
                     .sum();
                 if needed > 0 {
                     let node_id = node.id;
-                    let state = tree_core.component_state_mut(SWA);
+                    let state = tree_core.component_state_mut(ct);
                     state.evict_device_pending_node = Some(node_id);
                     state.evict_device_pending_num_tokens = needed;
                     break 'step None;
@@ -856,12 +977,12 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
             );
             None
         };
-        tree_core.component_state_mut(SWA).evict_device_cursor = cursor;
+        tree_core.component_state_mut(ct).evict_device_cursor = cursor;
         next
     }
 
     fn evict_device_end(&self, tree_core: &mut UnifiedTreeCore<K>) {
-        tree_core.set_evict_device_end(SWA);
+        tree_core.set_evict_device_end(self.component_type);
     }
 
     /// Evict SWA host resources.
@@ -876,9 +997,9 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {
-        let ct = SWA;
+        let ct = self.component_type;
         let mut x = tree_core
-            .host_lru_list(SWA)
+            .host_lru_list(ct)
             .get_lru_no_lock(&tree_core.arena);
         loop {
             if tracker[&ct] >= num_tokens {
@@ -887,11 +1008,11 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
             let Some(cur) = x else {
                 break;
             };
-            if !tree_core.host_lru_list(SWA).in_list(Some(cur)) {
+            if !tree_core.host_lru_list(ct).in_list(Some(cur)) {
                 break;
             }
             let x_next = tree_core
-                .host_lru_list(SWA)
+                .host_lru_list(ct)
                 .get_prev_no_lock(cur, &tree_core.arena);
             // The host LRU filters SWA's own locks. A Full load-back pin may
             // cover an ancestor outside the SWA transfer window.
@@ -899,8 +1020,8 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
                 tree_core.evict_host_leaf_(cur, tracker, device_frees, host_frees, cache_actions);
             } else {
                 assert!(
-                    tree_core.arena.has_host_value(cur, SWA),
-                    "SWA host LRU member {cur} has no host value"
+                    tree_core.arena.has_host_value(cur, ct),
+                    "{ct:?} host LRU member {cur} has no host value"
                 );
                 tree_core.evict_component_and_detach_lru_(
                     cur,
@@ -937,6 +1058,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         staging_tokens: usize,
         _last_hash: Option<&str>,
     ) -> Result<Option<Vec<PoolTransfer>>, TreeCoreRuntimeError> {
+        let ct = self.component_type;
         // unified_kv keeps SWA as a device-only ring.
         if !tree_core.has_swa_host_pool && tree_core.enable_hicache {
             return Ok(None);
@@ -957,11 +1079,11 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
                         .rev()
                         .map(|&idx| {
                             let node = tree_core.arena.node(idx);
-                            (node.device_value(SWA).to_kind(Kind::Int64), node.id)
+                            (node.device_value(ct).to_kind(Kind::Int64), node.id)
                         })
                         .unzip();
                 Some(vec![PoolTransfer {
-                    name: PoolName::Swa,
+                    name: self.pool_name.clone(),
                     device_indices: Some(Tensor::cat(&device_indices, 0)),
                     nodes_to_load: Some(backup_node_ids),
                     ..Default::default()
@@ -975,10 +1097,10 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
                 let mut nodes_to_load: Vec<NodeId> = Vec::new();
                 let mut cur = tree_core.arena.node(node_id);
                 while !cur.is_root() && n_swa < self.sliding_window_size {
-                    if let Some(value) = cur.try_device_value(SWA) {
+                    if let Some(value) = cur.try_device_value(ct) {
                         // Device exists, skip it.
                         n_swa += value.size()[0] as usize;
-                    } else if let Some(host_value) = cur.try_host_value(SWA) {
+                    } else if let Some(host_value) = cur.try_host_value(ct) {
                         // Host only, collect it.
                         backed_up.push(host_value.shallow_clone());
                         nodes_to_load.push(cur.id);
@@ -996,7 +1118,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
                 backed_up.reverse();
                 nodes_to_load.reverse();
                 Some(vec![PoolTransfer {
-                    name: PoolName::Swa,
+                    name: self.pool_name.clone(),
                     host_indices: Some(Tensor::cat(&backed_up, 0)),
                     nodes_to_load: Some(nodes_to_load),
                     ..Default::default()
@@ -1004,7 +1126,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
             }
             CacheTransferPhase::BackupStorage => {
                 let node = tree_core.arena.node(node_id);
-                let Some(host_value) = node.try_host_value(SWA) else {
+                let Some(host_value) = node.try_host_value(ct) else {
                     return Ok(None);
                 };
                 let Some(hash_value) = node.hash_value.as_ref().filter(|h| !h.is_empty()) else {
@@ -1017,7 +1139,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
                 }
                 let host_len = host_value.size()[0];
                 Some(vec![PoolTransfer {
-                    name: PoolName::Swa,
+                    name: self.pool_name.clone(),
                     host_indices: Some(host_value.narrow(
                         0,
                         host_len - num_pages * page_size,
@@ -1039,7 +1161,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
                     return Ok(None);
                 }
                 Some(vec![PoolTransfer {
-                    name: PoolName::Swa,
+                    name: self.pool_name.clone(),
                     keys: Some(vec!["__placeholder__".to_string(); num_pages]),
                     hit_policy: PoolHitPolicy::TrailingPages,
                     ..Default::default()
@@ -1058,14 +1180,14 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
             .hash_value
             .as_ref()
             .filter(|hashes| !hashes.is_empty())?;
-        let value = node.try_device_value(SWA)?;
+        let value = node.try_device_value(self.component_type)?;
         let num_pages = value.size()[0] as usize / tree_core.page_size;
         if num_pages == 0 {
             return None;
         }
         let num_tokens = num_pages * tree_core.page_size;
         Some(PoolTransfer {
-            name: PoolName::Swa,
+            name: self.pool_name.clone(),
             device_indices: Some(
                 value
                     .narrow(0, value.size()[0] - num_tokens as i64, num_tokens as i64)
@@ -1087,6 +1209,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         insert_result: Option<&mut InsertResult>,
         pool_storage_result: Option<&PoolTransferResult>,
     ) {
+        let ct = self.component_type;
         match phase {
             CacheTransferPhase::BackupHost => {
                 let Some(transfer) = transfers.first() else {
@@ -1102,8 +1225,8 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
                     .filter(|ids| !ids.is_empty());
                 let Some(target_ids) = target_ids else {
                     let node = tree_core.arena.node_mut(node_id);
-                    if !node.has_host_value(SWA) {
-                        node.set_host_value(SWA, host_indices.copy());
+                    if !node.has_host_value(ct) {
+                        node.set_host_value(ct, host_indices.copy());
                     }
                     return;
                 };
@@ -1115,14 +1238,14 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
                         .expect("backup transfers must reference live nodes");
                     let target = tree_core.arena.node(target_idx);
                     assert!(
-                        target.has_device_value(SWA) && !target.has_host_value(SWA),
-                        "SWA backup target {} is not device-only",
+                        target.has_device_value(ct) && !target.has_host_value(ct),
+                        "{ct:?} backup target {} is not device-only",
                         target.id
                     );
-                    let size = target.device_value_len(SWA) as i64;
+                    let size = target.device_value_len(ct) as i64;
                     tree_core.arena.set_host_value(
                         target_idx,
-                        SWA,
+                        ct,
                         host_indices.narrow(0, offset, size).copy(),
                     );
                     offset += size;
@@ -1145,11 +1268,11 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
                         .arena
                         .resolve(loaded_id)
                         .expect("load-back transfers must reference live nodes");
-                    let n_tokens = tree_core.arena.host_value_len(loaded_idx, SWA) as i64;
+                    let n_tokens = tree_core.arena.host_value_len(loaded_idx, ct) as i64;
                     let swa_chunk = device_indices.narrow(0, offset, n_tokens).copy();
                     tree_core.set_component_device_value_(
                         loaded_idx,
-                        SWA,
+                        ct,
                         swa_chunk.shallow_clone(),
                     );
                     let full_value = tree_core
@@ -1169,6 +1292,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
                 // Rebuild the full->swa mapping for the loaded chunks at the orchestration layer.
                 if !full_chunks.is_empty() {
                     cache_actions.push(Box::new(RebuildFullToSwaMapping {
+                        component_type: ct,
                         full_indices: full_chunks,
                         swa_indices: swa_chunks,
                     }));
@@ -1204,6 +1328,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         // means the segment reached the root. Ledger/LRU transitions track
         // only data-bearing nodes; a value materialized later under lock is
         // credited to protected by set_component_device_value.
+        let ct = self.component_type;
         let sliding_window_size = self.sliding_window_size;
         let mut covered = 0;
         let mut swa_uuid = None;
@@ -1216,19 +1341,19 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
             }
             let parent = node.parent();
             let key_len = node.key.atom_len();
-            let has_value = Self::has_value(node, lock_host);
-            let value_len = tree_core.component_reclaimable_value_len_(cur, SWA);
-            let newly_locked = Self::lock_ref(node, lock_host) == 0;
-            Self::inc_lock_ref(tree_core.arena.node_mut(cur), lock_host);
+            let has_value = self.has_value(node, lock_host);
+            let value_len = tree_core.component_reclaimable_value_len_(cur, ct);
+            let newly_locked = self.lock_ref(node, lock_host) == 0;
+            self.inc_lock_ref(tree_core.arena.node_mut(cur), lock_host);
             if newly_locked && has_value {
                 if lock_host {
-                    let host_lru = tree_core.host_lru_list_mut(SWA);
+                    let host_lru = tree_core.host_lru_list_mut(ct);
                     if host_lru.in_list(Some(cur)) {
                         host_lru.remove_node(cur);
                     }
                 } else {
-                    tree_core.dec_evictable_size(SWA, value_len);
-                    tree_core.inc_protected_size(SWA, value_len);
+                    tree_core.dec_evictable_size(ct, value_len);
+                    tree_core.inc_protected_size(ct, value_len);
                 }
             }
             covered += key_len;
@@ -1238,7 +1363,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
             cur = parent;
         }
 
-        result.set_lock_uuid(SWA.idx() as u8, swa_uuid, lock_host);
+        result.set_lock_uuid(ct.as_u8(), swa_uuid, lock_host);
         result
     }
 
@@ -1252,7 +1377,8 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         if tree_core.arena.node(node_id).is_root() {
             return;
         }
-        let swa_uuid_for_lock = params.get_lock_uuid(SWA.idx() as u8, lock_host);
+        let ct = self.component_type;
+        let swa_uuid_for_lock = params.get_lock_uuid(ct.as_u8(), lock_host);
 
         let mut cur = node_id;
         loop {
@@ -1261,7 +1387,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
                 break;
             }
             let parent = node.parent();
-            let lock_ref = Self::lock_ref(node, lock_host);
+            let lock_ref = self.lock_ref(node, lock_host);
             // Acquire counted every segment node and splits copy refs, so a
             // zero here means the release does not mirror its acquire.
             assert!(
@@ -1269,22 +1395,22 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
                 "SWA segment release hit {}lock_ref=0 on node {cur}",
                 if lock_host { "host_" } else { "" }
             );
-            let has_value = Self::has_value(node, lock_host);
-            let value_len = tree_core.component_reclaimable_value_len_(cur, SWA);
+            let has_value = self.has_value(node, lock_host);
+            let value_len = tree_core.component_reclaimable_value_len_(cur, ct);
             if lock_ref == 1 && has_value {
                 if lock_host {
-                    if !node.has_device_value(SWA) {
-                        let host_lru = tree_core.host_lru_list_mut(SWA);
+                    if !node.has_device_value(ct) {
+                        let host_lru = tree_core.host_lru_list_mut(ct);
                         if !host_lru.in_list(Some(cur)) {
                             host_lru.insert_mru(cur);
                         }
                     }
                 } else {
-                    tree_core.inc_evictable_size(SWA, value_len);
-                    tree_core.dec_protected_size(SWA, value_len);
+                    tree_core.inc_evictable_size(ct, value_len);
+                    tree_core.dec_protected_size(ct, value_len);
                 }
             }
-            Self::dec_lock_ref(tree_core.arena.node_mut(cur), lock_host);
+            self.dec_lock_ref(tree_core.arena.node_mut(cur), lock_host);
             if lock_ref == 1 {
                 // This may have been the last lock holding the node out of
                 // the evictable-leaf sets; refresh it here rather than rely
@@ -1292,7 +1418,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
                 tree_core.update_evictable_leaf_sets_(cur);
             }
             if swa_uuid_for_lock.is_some()
-                && Self::swa_uuid(tree_core.arena.node(cur), lock_host) == swa_uuid_for_lock
+                && self.swa_uuid(tree_core.arena.node(cur), lock_host) == swa_uuid_for_lock
             {
                 break;
             }
@@ -1300,14 +1426,8 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         }
     }
 
-    /// Early-release the SWA lock along [node, swa_uuid_for_lock]; this
-    /// method touches only SWA state. The wrapping `dec_swa_lock_only` also
-    /// drops strictly-lower-priority co-located locks (e.g. Mamba) per the
-    /// receipt; the Full lock stays so the request's prefix is protected.
-    ///
-    /// Called when a request's decode position has advanced past the sliding
-    /// window. The caller must invoke this at most once per
-    /// (node, swa_uuid_for_lock) pair.
+    /// Early-release the window lock along [node, swa_uuid_for_lock]; this
+    /// method touches only this window's state.
     fn release_window_lock(
         &self,
         tree_core: &mut UnifiedTreeCore<K>,
@@ -1320,8 +1440,8 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         if tree_core.arena.node(node_id).is_root() {
             return;
         }
-        let swa_uuid_for_lock = params.get_lock_uuid(SWA.idx() as u8, false);
-        let ct = SWA;
+        let ct = self.component_type;
+        let swa_uuid_for_lock = params.get_lock_uuid(ct.as_u8(), false);
         let mut cur = node_id;
         loop {
             let node = tree_core.arena.node(cur);
@@ -1330,19 +1450,19 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
             }
             let parent = node.parent();
             assert!(
-                node.device_lock_ref(SWA) > 0,
+                node.device_lock_ref(ct) > 0,
                 "SWA window release hit lock_ref=0 on node {cur}"
             );
-            let has_value = node.has_device_value(SWA);
-            let value_len = tree_core.component_reclaimable_value_len_(cur, SWA);
-            let now_unlocked = node.device_lock_ref(SWA) == 1;
-            tree_core.arena.node_mut(cur).dec_device_lock_ref(SWA);
+            let has_value = node.has_device_value(ct);
+            let value_len = tree_core.component_reclaimable_value_len_(cur, ct);
+            let now_unlocked = node.device_lock_ref(ct) == 1;
+            tree_core.arena.node_mut(cur).dec_device_lock_ref(ct);
             if now_unlocked {
                 tree_core.update_evictable_leaf_sets_(cur);
             }
             if now_unlocked && has_value {
-                tree_core.dec_protected_size(SWA, value_len);
-                tree_core.inc_evictable_size(SWA, value_len);
+                tree_core.dec_protected_size(ct, value_len);
+                tree_core.inc_evictable_size(ct, value_len);
                 if tree_core.is_evictable_device_leaf_(tree_core.arena.node(cur)) {
                     tree_core.evict_component_and_detach_lru_(
                         cur,
@@ -1357,7 +1477,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
             }
 
             if swa_uuid_for_lock.is_some()
-                && tree_core.arena.node(cur).swa_uuid == swa_uuid_for_lock
+                && self.swa_uuid(tree_core.arena.node(cur), false) == swa_uuid_for_lock
             {
                 break;
             }

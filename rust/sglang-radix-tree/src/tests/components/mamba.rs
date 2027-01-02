@@ -70,6 +70,7 @@ fn insert_params_mamba<'k>(
         allow_missing_mamba: false,
         prev_prefix_len: 0,
         swa_evicted_seqlen: 0,
+        window_evicted_seqlens: None,
         swa_branching_seqlen: None,
         inserted_len: 0,
         priority: 0,
@@ -630,6 +631,7 @@ fn tombstone_refill_moves_the_node_from_host_to_device_lru() {
         &InsertCommitParams {
             aligned_key_len: 1,
             swa_evicted_seqlen: 0,
+            window_evicted_seqlens: None,
             swa_branching_seqlen: None,
             mamba_value: Some(&mamba_value),
             mamba_host_value: None,

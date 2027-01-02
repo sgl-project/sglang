@@ -182,14 +182,25 @@ pub struct FreeComponentHostSlot {
 /// Rebuild the SWA allocator's full->swa index mapping for loaded chunks.
 #[derive(Debug)]
 pub struct RebuildFullToSwaMapping {
+    pub component_type: ComponentType,
     pub full_indices: Vec<Tensor>,
     pub swa_indices: Vec<Tensor>,
+}
+
+/// Rehome incoming SWA pages onto an existing node's kept Full IDs (used when
+/// multiple window slots manage their values independently of Full).
+#[derive(Debug)]
+pub struct RecoverEvictedSwa {
+    pub component_type: ComponentType,
+    pub kept_full: Tensor,
+    pub incoming_full: Tensor,
 }
 
 /// Recover an SWA tombstone whose full is locked: keep the locked full, remap
 /// it onto the incoming full's SWA translation, and free only the incoming full.
 #[derive(Debug)]
 pub struct RecoverSwaWithLockedFull {
+    pub component_type: ComponentType,
     pub node_id: NodeId,
     pub kept_full: Tensor,
     pub incoming_full: Tensor,
@@ -198,6 +209,7 @@ pub struct RecoverSwaWithLockedFull {
 /// Rebuild a node's SWA value by translating its source full value, then store it.
 #[derive(Debug)]
 pub struct SwaRebuild {
+    pub component_type: ComponentType,
     pub node_id: NodeId,
     pub source_value: Tensor,
 }
@@ -227,5 +239,6 @@ self::impl_cache_action!(MambaEvictExcessPathStates, "mamba_evict_excess_path_st
 self::impl_cache_action!(FreeComponentDeviceSlot, "free_component_device_slot");
 self::impl_cache_action!(FreeComponentHostSlot, "free_component_host_slot");
 self::impl_cache_action!(RebuildFullToSwaMapping, "rebuild_full_to_swa_mapping");
+self::impl_cache_action!(RecoverEvictedSwa, "recover_evicted_swa");
 self::impl_cache_action!(RecoverSwaWithLockedFull, "recover_swa_with_locked_full");
 self::impl_cache_action!(SwaRebuild, "swa_rebuild");
