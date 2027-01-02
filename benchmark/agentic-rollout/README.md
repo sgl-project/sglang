@@ -100,3 +100,15 @@ uv run --no-project --with aiohttp --with transformers --with prometheus-client 
 ```
 
 See [the spec](spec/feature-00-session-hicache-latency.md) and [validation evidence](spec/evidence/feature-00-session-hicache-latency.md).
+
+## Output token goodput and cost
+
+For a completed recording, pass the hourly price of the entire serving fleet in USD and at least one latency target in milliseconds. For example, using a hypothetical $32/hour fleet:
+
+```bash
+python benchmark/agentic-rollout/cost.py results/page1-a --hourly-cost 32 --ttft-ms 500 --tpot-ms 50 --e2e-ms 10000
+```
+
+A request contributes all its output tokens to goodput if it meets every supplied target, including equality. Goodput divides those tokens by the full recorded duration, including tool waits and setup. The adjusted USD per million output tokens divides the same full-run cost by qualifying tokens in millions. It is `null` if none qualify. This estimates fleet cost, not API charges.
+
+TTFT and end-to-end latency use client HTTP timings, excluding local queueing. TPOT uses the simulator's `avg_token_time_s` after the first chunk. A single-token reply has no decode interval and passes that target. If a multi-token reply arrives in one chunk, omit the TPOT target or collect finer streaming events. The script rejects unmeasurable targets and failed or incomplete runs.
