@@ -11,11 +11,20 @@ import re
 from typing import List
 
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 
+from sglang.kernels.ops.activation.activation import (
+    silu_and_mul_with_activation_rounding,
+)
+from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
+    RESIDENT,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
@@ -178,6 +187,452 @@ def _get_prompt_language(prompt):
     return "zh" if bool(pattern.search(prompt)) else "en"
 
 
+_REWRITE_EOS_CHECK_STRIDE = 8
+
+
+def _normalize_device(device: torch.device) -> torch.device:
+    if device.type == "cuda":
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+        return torch.device("cuda", idx)
+    return device
+
+
+def _gcfg_get(gcfg, key: str, default):
+    if isinstance(gcfg, dict):
+        return gcfg.get(key, default)
+    return getattr(gcfg, key, default)
+
+
+def _can_use_qwen25vl_rewrite_cuda_graph(
+    text_encoder: nn.Module, device: torch.device
+) -> bool:
+    """Strictly Hopper SM90-only (sgl_fa3 ships sm_90a binaries)."""
+    if (
+        torch.version.hip is not None
+        or device.type != "cuda"
+        or not torch.cuda.is_available()
+        or torch.cuda.get_device_capability(device)[0] != 9
+    ):
+        return False
+    resolved_dev = _normalize_device(device)
+    model = getattr(text_encoder, "model", None)
+    lm = getattr(model, "language_model", None)
+    head = getattr(text_encoder, "lm_head", None)
+    if lm is None or head is None:
+        return False
+    if lm.config.hidden_act != "silu" or lm.config.use_sliding_window:
+        return False
+    gcfg = getattr(text_encoder, "generation_config", None)
+    if (_gcfg_get(gcfg, "num_beams", 1) or 1) != 1:
+        return False
+    if _gcfg_get(gcfg, "do_sample", False) and _gcfg_get(gcfg, "top_k", 0) != 1:
+        return False
+    try:
+        import sgl_fa3  # noqa: F401
+        import sgl_kernel  # noqa: F401
+    except (ImportError, OSError, RuntimeError):
+        return False
+    if (
+        head.weight.device != resolved_dev
+        or head.weight.dtype is not torch.bfloat16
+        or head.bias is not None
+    ):
+        return False
+    for layer in lm.layers:
+        sa, mlp = layer.self_attn, layer.mlp
+        if getattr(sa, "use_tensor_parallel", False) or sa.sliding_window is not None:
+            return False
+        for lin in (
+            sa.q_proj,
+            sa.k_proj,
+            sa.v_proj,
+            sa.o_proj,
+            mlp.gate_proj,
+            mlp.up_proj,
+            mlp.down_proj,
+        ):
+            if (
+                getattr(lin, "quant_config", None) is not None
+                or lin.weight.device != resolved_dev
+                or lin.weight.dtype is not torch.bfloat16
+            ):
+                return False
+        if len({p.bias is None for p in (sa.q_proj, sa.k_proj, sa.v_proj)}) != 1:
+            return False
+        if any(
+            proj.bias is not None
+            for proj in (sa.o_proj, mlp.down_proj, mlp.gate_proj, mlp.up_proj)
+        ):
+            return False
+    return True
+
+
+class _Qwen25VLRewriteCUDAGraphDecoder:
+    """SM90 FA3 static KV-cache + prefix-cache + 1-token CUDA Graph decoder
+    for Qwen2.5-VL prompt rewriting with merged weight views."""
+
+    def __init__(
+        self,
+        text_encoder: nn.Module,
+        device: torch.device,
+        max_cache_len: int = 3072,
+    ):
+        import sgl_fa3
+        import sgl_kernel
+
+        self._sgl_fa3 = sgl_fa3
+        self._sgl_kernel = sgl_kernel
+        self.text_encoder = text_encoder
+        self.lm = text_encoder.model.language_model
+        self.device = _normalize_device(device)
+        self.max_cache_len = max_cache_len
+
+        cfg = self.lm.config
+        self.num_layers = len(self.lm.layers)
+        self.num_heads = cfg.num_attention_heads
+        self.num_kv_heads = cfg.num_key_value_heads
+        self.head_dim = cfg.hidden_size // self.num_heads
+        self.eps = cfg.rms_norm_eps
+        self.q_dim = self.num_heads * self.head_dim
+        self.kv_dim = self.num_kv_heads * self.head_dim
+        self.vocab_size = self.text_encoder.lm_head.weight.shape[0]
+
+        # Leave eager parameters untouched until capture succeeds.
+        views = []
+
+        def pack(*params: nn.Parameter) -> torch.Tensor:
+            packed = torch.cat([p.detach() for p in params])
+            views.extend(zip(params, packed.split([p.shape[0] for p in params])))
+            return packed
+
+        self.qkv_weights: list[torch.Tensor] = []
+        self.qkv_biases: list[torch.Tensor | None] = []
+        self.gu_weights: list[torch.Tensor] = []
+        for layer in self.lm.layers:
+            sa, mlp = layer.self_attn, layer.mlp
+            q, k, v = sa.q_proj, sa.k_proj, sa.v_proj
+            self.qkv_weights.append(pack(q.weight, k.weight, v.weight))
+            self.qkv_biases.append(
+                pack(q.bias, k.bias, v.bias) if q.bias is not None else None
+            )
+            self.gu_weights.append(pack(mlp.gate_proj.weight, mlp.up_proj.weight))
+
+        # Static FA3 KV cache [1, max_cache_len, num_kv_heads, head_dim].
+        self.k_caches = [
+            torch.empty(
+                (1, max_cache_len, self.num_kv_heads, self.head_dim),
+                dtype=torch.bfloat16,
+                device=self.device,
+            )
+            for _ in range(self.num_layers)
+        ]
+        self.v_caches = [
+            torch.empty(
+                (1, max_cache_len, self.num_kv_heads, self.head_dim),
+                dtype=torch.bfloat16,
+                device=self.device,
+            )
+            for _ in range(self.num_layers)
+        ]
+
+        # Extract exact 1D text RoPE cos/sin tables from the model's MRotaryEmbedding.
+        rot_emb = self.lm.layers[0].self_attn.rotary_emb
+        cache = rot_emb.cos_sin_cache[:max_cache_len].to(
+            device=self.device, dtype=torch.bfloat16
+        )
+        half = self.head_dim // 2
+        self.cos_tbl = cache[:, :half].contiguous()
+        self.sin_tbl = cache[:, half:].contiguous()
+
+        # Constant system-prompt prefix KV cache keyed by language ("en" / "zh").
+        self._prefix_cache: dict[
+            str, tuple[list[int], list[torch.Tensor], list[torch.Tensor]]
+        ] = {}
+
+        self.static_tok = torch.zeros((1, 1), dtype=torch.long, device=self.device)
+        self.static_pos = torch.zeros((1,), dtype=torch.long, device=self.device)
+        self.static_seqlens = torch.zeros((1,), dtype=torch.int32, device=self.device)
+        self.static_step = torch.zeros((1,), dtype=torch.long, device=self.device)
+        self.static_rep_pen = torch.ones((1,), dtype=torch.float32, device=self.device)
+        self.seen_mask = torch.zeros(
+            (1, self.vocab_size), dtype=torch.bool, device=self.device
+        )
+        self.out_buf = torch.empty(
+            (max_cache_len,), dtype=torch.long, device=self.device
+        )
+
+        self.graph: torch.cuda.CUDAGraph | None = None
+        self.static_logits: torch.Tensor | None = None
+        self._capture_graph()
+        for param, view in views:
+            param.data = view
+
+    def _decode_step_eager(self) -> torch.Tensor:
+        sgl_fa3 = self._sgl_fa3
+        sgl_kernel = self._sgl_kernel
+        layers = self.lm.layers
+        hd = self.head_dim
+        half = hd // 2
+
+        h = self.lm.embed_tokens(self.static_tok).view(1, -1)
+        cos = self.cos_tbl.index_select(0, self.static_pos).view(1, 1, 1, half)
+        sin = self.sin_tbl.index_select(0, self.static_pos).view(1, 1, 1, half)
+
+        res = h
+        h_n = sgl_kernel.rmsnorm(h, layers[0].input_layernorm.weight, self.eps)
+        for i, layer in enumerate(layers):
+            sa = layer.self_attn
+            qkv = F.linear(h_n, self.qkv_weights[i], self.qkv_biases[i])
+            q = qkv[:, : self.q_dim].view(1, 1, self.num_heads, hd)
+            k = qkv[:, self.q_dim : self.q_dim + self.kv_dim].view(
+                1, 1, self.num_kv_heads, hd
+            )
+            v = qkv[:, self.q_dim + self.kv_dim :].view(1, 1, self.num_kv_heads, hd)
+
+            q1, q2 = q[..., :half], q[..., half:]
+            k1, k2 = k[..., :half], k[..., half:]
+            q = torch.cat((q1 * cos - q2 * sin, q2 * cos + q1 * sin), dim=-1)
+            k = torch.cat((k1 * cos - k2 * sin, k2 * cos + k1 * sin), dim=-1)
+
+            self.k_caches[i].index_copy_(1, self.static_pos, k)
+            self.v_caches[i].index_copy_(1, self.static_pos, v)
+            attn_out = sgl_fa3.flash_attn_with_kvcache(
+                q,
+                self.k_caches[i],
+                self.v_caches[i],
+                cache_seqlens=self.static_seqlens,
+                softmax_scale=sa.scaling,
+                causal=True,
+            ).view(1, -1)
+
+            o_out = F.linear(attn_out, sa.o_proj.weight)
+            sgl_kernel.fused_add_rmsnorm(
+                o_out, res, layer.post_attention_layernorm.weight, self.eps
+            )
+            m_out = F.linear(
+                silu_and_mul_with_activation_rounding(
+                    F.linear(o_out, self.gu_weights[i])
+                ),
+                layer.mlp.down_proj.weight,
+            )
+            next_w = (
+                layers[i + 1].input_layernorm.weight
+                if i + 1 < self.num_layers
+                else self.lm.norm.weight
+            )
+            sgl_kernel.fused_add_rmsnorm(m_out, res, next_w, self.eps)
+            h_n = m_out
+
+        return self.text_encoder.lm_head(h_n)
+
+    def _decode_and_select_eager(self) -> torch.Tensor:
+        logits = self._decode_step_eager()
+        scores = logits.float()
+        penalized = torch.where(
+            scores < 0, scores * self.static_rep_pen, scores / self.static_rep_pen
+        )
+        scores = torch.where(self.seen_mask, penalized, scores)
+        next_tok = scores.argmax(dim=-1, keepdim=True)
+        self.seen_mask[0].index_fill_(0, next_tok.view(-1), True)
+        self.out_buf.index_copy_(0, self.static_step, next_tok.view(1))
+        self.static_tok.copy_(next_tok)
+        self.static_pos.add_(1)
+        self.static_seqlens.add_(1)
+        self.static_step.add_(1)
+        return logits
+
+    def _capture_graph(self) -> None:
+        for _ in range(3):
+            self.static_tok.zero_()
+            self.static_pos.zero_()
+            self.static_seqlens.fill_(1)
+            self.static_step.zero_()
+            self.static_rep_pen.fill_(1.0)
+            self.seen_mask.zero_()
+            _ = self._decode_and_select_eager()
+        self.static_tok.zero_()
+        self.static_pos.zero_()
+        self.static_seqlens.fill_(1)
+        self.static_step.zero_()
+        self.static_rep_pen.fill_(1.0)
+        self.seen_mask.zero_()
+        torch.cuda.synchronize(self.device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            self.static_logits = self._decode_and_select_eager()
+        torch.cuda.synchronize(self.device)
+        self.graph = graph
+
+    def _prefill_into_static_cache(
+        self,
+        input_ids: torch.Tensor,
+        prefix_key: str | None = None,
+    ) -> torch.Tensor:
+        """Prefill prompt into static KV cache, reusing constant system-prompt prefix KV."""
+        p_len = int(input_ids.shape[1])
+        id_list = input_ids[0].tolist()
+        matched_len = 0
+        if prefix_key is not None and prefix_key in self._prefix_cache:
+            cached_ids, cached_ks, cached_vs = self._prefix_cache[prefix_key]
+            limit = min(len(cached_ids), p_len - 1)
+            while (
+                matched_len < limit and cached_ids[matched_len] == id_list[matched_len]
+            ):
+                matched_len += 1
+            if matched_len >= 64:
+                for i in range(self.num_layers):
+                    self.k_caches[i][:, :matched_len].copy_(
+                        cached_ks[i][:, :matched_len]
+                    )
+                    self.v_caches[i][:, :matched_len].copy_(
+                        cached_vs[i][:, :matched_len]
+                    )
+            else:
+                matched_len = 0
+
+        # Run prefill on [matched_len : p_len] directly into static k_caches/v_caches.
+        suffix_ids = input_ids[:, matched_len:]
+        s_len = int(suffix_ids.shape[1])
+        pos = torch.arange(matched_len, p_len, device=self.device, dtype=torch.long)
+        half = self.head_dim // 2
+        cos = self.cos_tbl.index_select(0, pos).view(1, s_len, 1, half)
+        sin = self.sin_tbl.index_select(0, pos).view(1, s_len, 1, half)
+        seqlens = torch.tensor([p_len], dtype=torch.int32, device=self.device)
+
+        h = self.lm.embed_tokens(suffix_ids)  # [1, s_len, D]
+        for i, layer in enumerate(self.lm.layers):
+            res = h
+            h_n = self._sgl_kernel.rmsnorm(
+                h.view(s_len, -1), layer.input_layernorm.weight, self.eps
+            ).view(1, s_len, -1)
+            sa = layer.self_attn
+            qkv = F.linear(h_n, self.qkv_weights[i], self.qkv_biases[i])
+            q = qkv[..., : self.q_dim].view(1, s_len, self.num_heads, self.head_dim)
+            k = qkv[..., self.q_dim : self.q_dim + self.kv_dim].view(
+                1, s_len, self.num_kv_heads, self.head_dim
+            )
+            v = qkv[..., self.q_dim + self.kv_dim :].view(
+                1, s_len, self.num_kv_heads, self.head_dim
+            )
+            q1, q2 = q[..., :half], q[..., half:]
+            k1, k2 = k[..., :half], k[..., half:]
+            q = torch.cat((q1 * cos - q2 * sin, q2 * cos + q1 * sin), dim=-1)
+            k = torch.cat((k1 * cos - k2 * sin, k2 * cos + k1 * sin), dim=-1)
+
+            self.k_caches[i][:, matched_len:p_len].copy_(k)
+            self.v_caches[i][:, matched_len:p_len].copy_(v)
+            attn_out = self._sgl_fa3.flash_attn_with_kvcache(
+                q,
+                self.k_caches[i],
+                self.v_caches[i],
+                cache_seqlens=seqlens,
+                softmax_scale=sa.scaling,
+                causal=True,
+            ).view(1, s_len, -1)
+            h = res + F.linear(attn_out, sa.o_proj.weight)
+            res = h
+            h_n = self._sgl_kernel.rmsnorm(
+                h.view(s_len, -1), layer.post_attention_layernorm.weight, self.eps
+            ).view(1, s_len, -1)
+            m_out = F.linear(
+                silu_and_mul_with_activation_rounding(
+                    F.linear(h_n.view(s_len, -1), self.gu_weights[i])
+                ).view(1, s_len, -1),
+                layer.mlp.down_proj.weight,
+            )
+            h = res + m_out
+
+        # Cache the constant prefix KV on first full prefill for this language.
+        if (
+            prefix_key is not None
+            and prefix_key not in self._prefix_cache
+            and p_len > 128
+        ):
+            # Keep the leading prompt tokens (the shared system prompt sits at the front).
+            save_len = p_len - 1
+            self._prefix_cache[prefix_key] = (
+                id_list[:save_len],
+                [
+                    self.k_caches[i][:, :save_len].clone()
+                    for i in range(self.num_layers)
+                ],
+                [
+                    self.v_caches[i][:, :save_len].clone()
+                    for i in range(self.num_layers)
+                ],
+            )
+
+        last_h = self._sgl_kernel.rmsnorm(
+            h[:, -1:, :].reshape(1, -1), self.lm.norm.weight, self.eps
+        )
+        return self.text_encoder.lm_head(last_h)
+
+    def _select_next_token(
+        self, logits: torch.Tensor, repetition_penalty: float
+    ) -> torch.Tensor:
+        if repetition_penalty != 1.0:
+            scores = logits.float()
+            penalized = torch.where(
+                scores < 0, scores * repetition_penalty, scores / repetition_penalty
+            )
+            scores = torch.where(self.seen_mask, penalized, scores)
+            return scores.argmax(dim=-1, keepdim=True)
+        return logits.argmax(dim=-1, keepdim=True)
+
+    def generate(
+        self,
+        input_ids: torch.Tensor,
+        *,
+        max_new_tokens: int,
+        repetition_penalty: float = 1.0,
+        eos_token_ids: set[int] | None = None,
+        prefix_key: str | None = None,
+    ) -> list[int]:
+        p_len = int(input_ids.shape[1])
+        max_steps = min(max_new_tokens, self.max_cache_len - p_len)
+        if max_steps <= 0:
+            return []
+
+        self.seen_mask.zero_()
+        self.seen_mask[0].index_fill_(0, input_ids[0], True)
+
+        first_logits = self._prefill_into_static_cache(input_ids, prefix_key=prefix_key)
+        next_tok = self._select_next_token(first_logits, repetition_penalty)
+        self.seen_mask[0].index_fill_(0, next_tok.view(-1), True)
+        self.out_buf[0].copy_(next_tok[0, 0])
+        if max_steps == 1:
+            return [int(self.out_buf[0].item())]
+
+        eos_set = eos_token_ids or set()
+        if eos_set and int(self.out_buf[0].item()) in eos_set:
+            return [int(self.out_buf[0].item())]
+
+        self.static_tok.copy_(next_tok)
+        self.static_pos.fill_(p_len)
+        self.static_seqlens.fill_(p_len + 1)
+        self.static_step.fill_(1)
+        self.static_rep_pen.fill_(repetition_penalty)
+
+        produced = 1
+        last_checked = 1
+        for step in range(1, max_steps):
+            self.graph.replay()
+            produced = step + 1
+            if eos_set and (produced - last_checked) >= _REWRITE_EOS_CHECK_STRIDE:
+                chunk = self.out_buf[last_checked:produced].tolist()
+                for offset, tid in enumerate(chunk):
+                    if tid in eos_set:
+                        return self.out_buf[: last_checked + offset + 1].tolist()
+                last_checked = produced
+
+        toks = self.out_buf[:produced].tolist()
+        if eos_set:
+            for idx in range(last_checked, len(toks)):
+                if toks[idx] in eos_set:
+                    return toks[: idx + 1]
+        return toks
+
+
 class LongCatPromptRewriteStage(PipelineStage):
     """Optional prompt rewriting + request-level setup for LongCat-Image.
 
@@ -203,6 +658,8 @@ class LongCatPromptRewriteStage(PipelineStage):
         self.text_encoder_dtype = text_encoder_dtype
         self.text_encoder = text_encoder
         self.text_processor = text_processor
+        self._cg_decoder: _Qwen25VLRewriteCUDAGraphDecoder | None = None
+        self._cg_disabled: bool = False
 
     def component_uses(
         self, server_args: ServerArgs, stage_name: str | None = None
@@ -217,7 +674,43 @@ class LongCatPromptRewriteStage(PipelineStage):
             ),
         ]
 
-    def _rewire_prompt(self, prompt: List[str], device: torch.device) -> List[str]:
+    def _get_or_init_cg_decoder(
+        self, device: torch.device, required_len: int
+    ) -> _Qwen25VLRewriteCUDAGraphDecoder | None:
+        if self._cg_disabled:
+            return None
+        resolved = _normalize_device(device)
+        decoder = self._cg_decoder
+        if decoder is not None:
+            if decoder.text_encoder is self.text_encoder and decoder.device == resolved:
+                return decoder if required_len <= decoder.max_cache_len else None
+            self._cg_decoder = None
+        if not _can_use_qwen25vl_rewrite_cuda_graph(self.text_encoder, resolved):
+            self._cg_disabled = True
+            return None
+        max_cache_len = max(3072, required_len)
+        if max_cache_len > 4096:
+            return None
+        try:
+            self._cg_decoder = _Qwen25VLRewriteCUDAGraphDecoder(
+                self.text_encoder, resolved, max_cache_len=max_cache_len
+            )
+            logger.info(
+                "LongCatPromptRewriteStage: enabled SM90 FA3 + prefix-cache CUDA Graph decode (max_cache_len=%d).",
+                max_cache_len,
+            )
+        except (ImportError, OSError, RuntimeError) as exc:
+            logger.warning(
+                "LongCatPromptRewriteStage: CUDA Graph decode unavailable (%s); falling back to eager.",
+                exc,
+            )
+            self._cg_disabled = True
+            return None
+        return self._cg_decoder
+
+    def _rewire_prompt(
+        self, prompt: List[str], device: torch.device, *, use_graph: bool = False
+    ) -> List[str]:
         """Rewrite prompts via `.generate()` on the Qwen2.5-VL encoder.
 
         Mirrors diffusers LongCatImagePipeline.rewire_prompt(): only
@@ -254,6 +747,46 @@ class LongCatPromptRewriteStage(PipelineStage):
         ).to(device)
 
         with set_forward_context(current_timestep=0, attn_metadata=None):
+            if use_graph and inputs["input_ids"].shape[0] == 1:
+                decoder = self._get_or_init_cg_decoder(
+                    device,
+                    int(inputs["input_ids"].shape[1]) + REWRITE_MAX_NEW_TOKENS,
+                )
+                if decoder is not None:
+                    gcfg = getattr(self.text_encoder, "generation_config", None)
+                    rep_pen = float(_gcfg_get(gcfg, "repetition_penalty", 1.0) or 1.0)
+                    eos_raw = _gcfg_get(gcfg, "eos_token_id", None)
+                    if eos_raw is None:
+                        eos_raw = getattr(
+                            getattr(self.text_encoder, "config", None),
+                            "eos_token_id",
+                            None,
+                        )
+                    if eos_raw is None:
+                        eos_raw = getattr(
+                            self.text_processor.tokenizer, "eos_token_id", None
+                        )
+                    if eos_raw is None:
+                        eos_set: set[int] = set()
+                    elif isinstance(eos_raw, (list, tuple, set)):
+                        eos_set = {int(x) for x in eos_raw}
+                    else:
+                        eos_set = {int(eos_raw)}
+                    prefix_key = _get_prompt_language(prompt[0])
+                    new_ids = decoder.generate(
+                        inputs["input_ids"],
+                        max_new_tokens=REWRITE_MAX_NEW_TOKENS,
+                        repetition_penalty=rep_pen,
+                        eos_token_ids=eos_set,
+                        prefix_key=prefix_key,
+                    )
+                    rewritten_one = self.text_processor.tokenizer.decode(
+                        new_ids,
+                        skip_special_tokens=True,
+                        clean_up_tokenization_spaces=False,
+                    )
+                    return [rewritten_one]
+
             # Match the reference: only max_new_tokens is passed; the checkpoint's
             # generation_config.json supplies the sampling params.
             generated_ids = self.text_encoder.generate(
@@ -282,6 +815,9 @@ class LongCatPromptRewriteStage(PipelineStage):
         ) as text_encoder:
             assert text_encoder is not None
             self.text_encoder = text_encoder
+            resident = server_args.residency_mode("text_encoder") == RESIDENT
+            if not resident:
+                self._cg_decoder = None
 
             if enable_prompt_rewrite:
                 logger.debug(
@@ -294,7 +830,10 @@ class LongCatPromptRewriteStage(PipelineStage):
                 prompt = batch.prompt
                 if isinstance(prompt, str):
                     prompt = [prompt]
-                batch.prompt = self._rewire_prompt(prompt, device)
+                # BF16 ties can change greedy tokens. Graph addresses also require
+                # the encoder to stay resident between requests.
+                use_graph = resident and quality_allows(batch.quality, "high")
+                batch.prompt = self._rewire_prompt(prompt, device, use_graph=use_graph)
 
         # Always set: the CPU generator governs latent noise for seed
         # reproducibility (diffusers randn_tensor generates on CPU then moves
