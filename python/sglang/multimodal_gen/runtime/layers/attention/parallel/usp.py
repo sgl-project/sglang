@@ -13,6 +13,7 @@ from sglang.kernels.ops.diffusion import (
     pack_qkv_destination_major_cpu,
     usp_merge_heads,
 )
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.distributed.device_communicators import (
     flashinfer_ulysses,
 )
@@ -24,7 +25,6 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ulysses_parallel_rank,
     get_ulysses_parallel_world_size,
 )
-from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 

@@ -2780,7 +2780,9 @@ class _Attention(nn.Module):
         )[0]
         if self.size > 1:
             gathered = out_local.new_empty((self.size * tokens, h_q_local, self.dim))
-            npu_safe_all_gather_into_tensor(gathered, out_local.contiguous(), group=group)
+            npu_safe_all_gather_into_tensor(
+                gathered, out_local.contiguous(), group=group
+            )
             out_full = (
                 gathered.view(self.size, tokens, h_q_local, self.dim)
                 .transpose(0, 1)
