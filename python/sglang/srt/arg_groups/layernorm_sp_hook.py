@@ -232,10 +232,15 @@ def validate_layernorm_sp(
                 "Muse Spark --enable-layernorm-sp requires "
                 "--moe-a2a-backend flashinfer_nvlink_one_sided."
             )
-        if moe_runner_backend != "flashinfer_trtllm":
+        # Without MegaMoE, SP prefill dispatches to the TRT-LLM routed MoE.
+        if moe_runner_backend != "flashinfer_trtllm" and not (
+            moe_runner_backend == "flashinfer_prims_ts"
+            and enable_megamoe_for_layernorm_sp
+        ):
             raise ValueError(
-                "Muse Spark --enable-layernorm-sp requires "
-                "--moe-runner-backend flashinfer_trtllm."
+                "Muse Spark --enable-layernorm-sp requires --moe-runner-backend "
+                "flashinfer_trtllm, or flashinfer_prims_ts with "
+                "--enable-megamoe-for-layernorm-sp."
             )
     if attn_dp_enabled:
         raise ValueError(
