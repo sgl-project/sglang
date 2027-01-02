@@ -61,6 +61,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin impo
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.utils.common import get_bool_env_var
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
@@ -76,6 +77,7 @@ logger = init_logger(__name__)
 _is_cuda = current_platform.is_cuda()
 _is_rocm = current_platform.is_rocm()
 _is_xpu = current_platform.is_xpu()
+_is_npu = current_platform.is_npu()
 
 ADALN_EMBED_DIM = 256
 SEQ_MULTI_OF = 32
@@ -217,6 +219,60 @@ def zimage_native_qk_rmsnorm_rope(
         k,
         norm_q.weight.data,
         norm_k.weight.data,
+        norm_q.variance_epsilon,
+        cos_sin_cache,
+        positions,
+    )
+
+
+def _zimage_npu_lossless_fusions_enabled() -> bool:
+    return request_allows_lossless() and not get_bool_env_var(
+        "SGLANG_ENABLE_DETERMINISTIC_INFERENCE"
+    )
+
+
+def zimage_npu_qk_rmsnorm_rope(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    norm_q: ZImageRMSNorm,
+    norm_k: ZImageRMSNorm,
+    head_dim: int,
+    cos_sin_cache: Optional[torch.Tensor],
+    positions: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Single-launch Ascend NPU Q/K ZImageRMSNorm + interleaved RoPE."""
+    if (
+        cos_sin_cache is None
+        or type(norm_q) is not ZImageRMSNorm
+        or type(norm_k) is not ZImageRMSNorm
+        or norm_q._forward_pre_hooks
+        or norm_q._forward_hooks
+        or norm_k._forward_pre_hooks
+        or norm_k._forward_hooks
+        or norm_q.variance_epsilon != norm_k.variance_epsilon
+    ):
+        return None
+    from sglang.kernels.ops.diffusion import (
+        can_use_zimage_qk_rmsnorm_rope_npu,
+        zimage_qk_rmsnorm_rope_npu,
+    )
+
+    if not can_use_zimage_qk_rmsnorm_rope_npu(
+        q,
+        k,
+        norm_q.weight,
+        norm_k.weight,
+        head_dim,
+        cos_sin_cache,
+        positions,
+        eps=norm_q.variance_epsilon,
+    ):
+        return None
+    return zimage_qk_rmsnorm_rope_npu(
+        q,
+        k,
+        norm_q.weight,
+        norm_k.weight,
         norm_q.variance_epsilon,
         cos_sin_cache,
         positions,
@@ -439,12 +495,21 @@ class ZImageAttention(nn.Module):
     ):
         # The fused native qk-norm kernel reads the strided fused-qkv slices
         # directly and writes contiguous outputs, so q/k materialization is
-        # deferred to it on CUDA.
+        # deferred to it on CUDA and (for fused QK+RoPE) on Ascend NPU.
         try_native_qk_norm = (
             self.qk_norm
             and _is_cuda
             and self.enable_zimage_qk_fusion
             and not torch.compiler.is_compiling()
+        )
+        try_npu_qk_rope = (
+            self.qk_norm
+            and _is_npu
+            and self.enable_zimage_qk_fusion
+            and not torch.compiler.is_compiling()
+            and not self.rotary_emb.use_precomputed_cache
+            and rope_cos_sin_cache is not None
+            and _zimage_npu_lossless_fusions_enabled()
         )
         keep_strided_v = (
             _is_cuda
@@ -469,7 +534,7 @@ class ZImageAttention(nn.Module):
                 ],
                 dim=-1,
             )
-            if not try_native_qk_norm:
+            if not (try_native_qk_norm or try_npu_qk_rope):
                 q = contiguous_strided_rows(q)
                 k = contiguous_strided_rows(k)
             if not keep_strided_v:
@@ -502,6 +567,19 @@ class ZImageAttention(nn.Module):
                 fused_qk = zimage_native_qk_rmsnorm(
                     q, k, self.norm_q, self.norm_k, self.head_dim
                 )
+        elif try_npu_qk_rope:
+            fused_qk_rope = zimage_npu_qk_rmsnorm_rope(
+                q,
+                k,
+                self.norm_q,
+                self.norm_k,
+                self.head_dim,
+                rope_cos_sin_cache,
+                rope_positions,
+            )
+            if fused_qk_rope is None and self.use_fused_qkv:
+                q = q.contiguous()
+                k = k.contiguous()
 
         if fused_qk_rope is not None:
             q, k = fused_qk_rope
