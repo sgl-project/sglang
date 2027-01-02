@@ -1,31 +1,27 @@
 //! SGLang's tool-call detectors ported from Python (`function_call/`) plus
-//! shared synchronous `dynamo-parsers-v2` adapters for `parser` and `openai`.
+//! shared synchronous `dynamo-parsers-v2` adapters for `output`, `parser`,
+//! and `openai`.
 
 mod models;
 pub(crate) mod v2;
 
-#[cfg(feature = "openai")]
-use serde_json::Value;
+pub(crate) use self::models::{
+    supports_tool_parser as supports_native_tool_parser, tool_detector as native_tool_detector,
+};
 
-#[cfg(feature = "parser")]
-pub(crate) use self::models::tool_detector as native_tool_detector;
-
-/// Whether [`tool_detector`] handles `tool_parser` on the `openai` path.
+/// Whether `tool_parser` is qualified for `/generate` lowering on `openai`.
 #[cfg(feature = "openai")]
-pub(crate) fn supports_tool_parser(tool_parser: &str) -> bool {
+pub(crate) fn supports_openai_tool_parser(tool_parser: &str) -> bool {
     models::supports_tool_parser(tool_parser) || v2::supports_openai_tool_parser(tool_parser)
 }
 
-/// Select the SGLang native port or a qualified `dynamo-parsers-v2` detector.
-#[cfg(feature = "openai")]
-pub(crate) fn tool_detector(tool_parser: &str, tools: &[Value]) -> Option<Box<dyn ToolDetector>> {
-    models::tool_detector(tool_parser, tools).or_else(|| v2::v2_tool_detector(tool_parser, tools))
-}
-
-/// One parsed call: `ToolCallItem`.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ToolCallItem {
+/// One parsed tool call or streaming tool-call delta piece (`ToolCallItem`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallItem {
     pub tool_index: i64,
+    /// Parser-provided call id when the wire format carries one (e.g.,
+    /// Kimi-K2); `None` lets the host assign its own id.
+    pub id: Option<String>,
     pub name: String,
     pub parameters: String,
 }
@@ -40,12 +36,6 @@ pub(crate) trait ToolDetector: Send + Sync {
     fn parse_non_stream(&self, text: &str) -> Parsed;
     /// `parse_stream_chunk`, plus `parse_stream_end` when `flush`.
     fn parse_stream(&mut self, text: &str, flush: bool) -> Parsed;
-    /// Ordered `(normal, calls)` segments for one stream chunk when prose can
-    /// surround tool calls within the same chunk.
-    #[cfg(feature = "openai")]
-    fn parse_stream_segments(&mut self, text: &str, flush: bool) -> Vec<Parsed> {
-        vec![self.parse_stream(text, flush)]
-    }
 }
 
 /// Python's `call_` id: 24 hex digits of a UUID4.

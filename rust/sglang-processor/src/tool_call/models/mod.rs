@@ -4,23 +4,27 @@
 mod kimi_k3;
 mod qwen3_coder;
 
+use std::sync::Arc;
+
 use serde_json::Value;
 
 use super::ToolDetector;
 
 /// Whether a `--tool-call-parser` name uses one of SGLang's native ports.
-#[cfg(feature = "openai")]
 pub(crate) fn supports_tool_parser(tool_parser: &str) -> bool {
     matches!(tool_parser, "kimi_k3" | "qwen3_coder")
 }
 
 /// The detector a `--tool-call-parser` name selects, over the request's tools.
-pub(crate) fn tool_detector(tool_parser: &str, tools: &[Value]) -> Option<Box<dyn ToolDetector>> {
+pub(crate) fn tool_detector(
+    tool_parser: &str,
+    tools: &Arc<[Value]>,
+) -> Option<Box<dyn ToolDetector>> {
     Some(match tool_parser {
         // `KimiK3Detector` keeps calls to tools the request does not list.
         "kimi_k3" => Box::new(kimi_k3::KimiK3Detector::default()),
         // Typed argument values follow the tool schemas.
-        "qwen3_coder" => Box::new(qwen3_coder::Qwen3CoderDetector::new(tools.to_vec())),
+        "qwen3_coder" => Box::new(qwen3_coder::Qwen3CoderDetector::new(Arc::clone(tools))),
         _ => return None,
     })
 }
@@ -41,8 +45,8 @@ mod tests {
                 serde_json::from_str(&std::fs::read_to_string(entry.unwrap().path()).unwrap())
                     .unwrap();
             let parser = fixture["parser"].as_str().unwrap();
-            let tools = fixture["tools"].as_array().unwrap();
-            let detector = || tool_detector(parser, tools).unwrap();
+            let tools: Arc<[Value]> = fixture["tools"].as_array().unwrap().clone().into();
+            let detector = || tool_detector(parser, &tools).unwrap();
             // An argument delta has no name: `None` in Python, empty here.
             let calls = |calls: Vec<ToolCallItem>| -> Value {
                 calls

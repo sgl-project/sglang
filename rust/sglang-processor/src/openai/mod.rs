@@ -135,7 +135,9 @@ pub struct OpenAiHeaders<'a> {
 
 /// The tokenizer queries Python's OpenAI layer makes.
 pub trait OpenAiTokenizer: Send + Sync {
-    /// `tokenizer.decode(ids, skip_special_tokens=True)`.
+    /// `tokenizer.decode(ids, skip_special_tokens=True)` for `/v1/completions`
+    /// `echo=true` prompt decoding (`serving_completions.py`). Logprob token
+    /// texts come from the engine with `skip_special_tokens=False`.
     fn decode(&self, ids: &[u32]) -> Option<String>;
     /// The bytes of `tokenizer.convert_ids_to_tokens(id)` for a byte-level
     /// BPE tokenizer, else `None`.

@@ -47,6 +47,7 @@ impl KimiK3Detector {
             .enumerate()
             .map(|(i, (name, parameters))| ToolCallItem {
                 tool_index: i as i64,
+                id: None,
                 name,
                 parameters,
             });
@@ -65,6 +66,7 @@ impl KimiK3Detector {
         for (name, parameters) in parsed.into_iter().skip(self.streamed_calls) {
             calls.push(ToolCallItem {
                 tool_index: self.streamed_calls as i64,
+                id: None,
                 name,
                 parameters,
             });

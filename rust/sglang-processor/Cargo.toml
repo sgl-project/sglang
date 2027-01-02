@@ -7,9 +7,10 @@ license.workspace = true
 publish = false
 
 [features]
-default = ["mm", "parser", "render", "tokenizer"]
+default = ["mm", "output", "parser", "render", "tokenizer"]
 mm = ["dep:dynamo-multimodal"]
-parser = ["dep:dynamo-parsers", "dep:dynamo-parsers-v2", "dep:dynamo-protocols", "dep:regex", "dep:uuid"]
+output = ["dep:dynamo-parsers-v2", "dep:regex", "dep:uuid"]
+parser = ["output", "dep:dynamo-parsers", "dep:dynamo-protocols", "dep:futures"]
 render = [
     "dep:anyhow",
     "dep:dynamo-protocols",
@@ -23,11 +24,11 @@ render = [
 ]
 tokenizer = ["dep:dynamo-tokenizers", "dep:fastokens"]
 # OpenAI endpoints served through `/generate`.
-openai = ["dep:dynamo-parsers-v2", "dep:regex", "dep:uuid", "dep:sglang-api-types"]
+openai = ["output", "dep:futures", "dep:sglang-api-types"]
 
 [dependencies]
 sglang-api-types = { version = "0.2.0", path = "../sglang-api-types", optional = true }
-futures = { workspace = true }
+futures = { workspace = true, optional = true }
 serde = { workspace = true }
 # Prompt parity: SGLang serializes tool schemas in their request order, and
 # parses floats correctly rounded, as Python's `json.loads` does.

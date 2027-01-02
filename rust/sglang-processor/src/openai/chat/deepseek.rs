@@ -8,7 +8,7 @@ use sglang_api_types::api::v1::{FinishReason, GenerateMetaInfo, GenerateResponse
 
 use super::{ChatModel, OpenAiSettings, Unsupported};
 use crate::deepseek_output::select_new_output_ids;
-use crate::tool_call::ToolCallItem;
+use crate::output::ToolCallItem;
 use crate::{DeepSeekFinish, DeepSeekOutputOptions, DeepSeekOutputParser, DeepSeekStopMatch};
 
 /// One request's parse: its options, and a parser per streamed choice.
@@ -66,6 +66,7 @@ impl DeepSeekParsing {
             .into_iter()
             .map(|call| ToolCallItem {
                 tool_index: call.index as i64,
+                id: None,
                 name: call.name,
                 parameters: call.arguments,
             });
@@ -98,6 +99,7 @@ impl DeepSeekParsing {
         let delta = parser.step(ids, finish);
         let pieces = delta.tool_calls.into_iter().map(|piece| ToolCallItem {
             tool_index: piece.index as i64,
+            id: None,
             name: piece.name.unwrap_or_default(),
             parameters: piece.arguments,
         });

@@ -9,8 +9,6 @@ use dynamo_parsers::reasoning::{
 use crate::ProcessorError;
 use crate::think::{ReasoningOptions, ThinkConfig, ThinkDetector, think_config};
 
-pub use crate::think::GEMMA4_REASONING_START;
-
 /// Fail-closed allowlist of verified Dynamo-backed parsers for canonical Python
 /// `DetectorMap` names not natively implemented in `crate::think`.
 fn dynamo_reasoning_parser_type(name: &str) -> Option<ReasoningParserType> {

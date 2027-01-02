@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
+use std::sync::Arc;
 
 use dynamo_parsers::parsers::get_tool_parser_map;
 use dynamo_parsers::tool_calling::jail::{Annotated, apply_tool_calling_jail};
@@ -13,19 +14,22 @@ use dynamo_parsers::{
 use dynamo_parsers_v2::{Tool, ToolParseResult};
 use dynamo_protocols::types::{
     ChatChoiceStream, ChatCompletionMessageContent, ChatCompletionMessageToolCallChunk,
-    ChatCompletionRequestMessage, ChatCompletionTool, ChatCompletionToolChoiceOption,
-    CreateChatCompletionStreamResponse, FinishReason, FunctionCallStream, FunctionObject,
-    FunctionType,
+    ChatCompletionRequestMessage, ChatCompletionStreamResponseDelta, ChatCompletionTool,
+    ChatCompletionToolChoiceOption, CreateChatCompletionStreamResponse, FinishReason,
+    FunctionCallStream, FunctionObject, FunctionType, Role,
 };
 use futures::{Stream, StreamExt};
 use serde_json::Value;
 
-use super::ChatToolCallDelta;
 use crate::ProcessorError;
-pub use crate::tool_call::v2::dynamo_tool_parser_name;
-pub(super) use crate::tool_call::v2::post_tool_terminal_markers;
-use crate::tool_call::v2::{V2CallStream, V2Parser, filters_undeclared_tools, v2_family};
-use crate::tool_call::{ToolDetector, native_tool_detector, tool_call_id};
+use crate::output::{ToolConstraint, tool_call_array_schema, tool_call_item_schema};
+use crate::tool_call::v2::{
+    V2CallStream, V2Parser, dynamo_tool_parser_name, filters_undeclared_tools,
+    post_tool_terminal_markers, v2_family,
+};
+use crate::tool_call::{
+    ToolDetector, native_tool_detector, supports_native_tool_parser, tool_call_id,
+};
 
 /// Collect top-level and dynamic system-message tools without moving their
 /// declarations in the prompt. Dynamic tools accept wrapped OpenAI declarations
@@ -64,13 +68,6 @@ fn definition(function: FunctionObject) -> ToolDefinition {
         parameters: function.parameters,
         strict: function.strict,
     }
-}
-
-/// The sampling constraint a `tool_choice` turns into.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ToolConstraint {
-    StructuralTag(String),
-    JsonSchema(String),
 }
 
 /// Map the OpenAI `tool_choice` onto Dynamo's; a missing choice is `auto`.
@@ -157,15 +154,11 @@ pub fn tool_constraint(
     let schemas = selected
         .into_iter()
         .map(|tool| {
-            serde_json::json!({
-                "properties": {
-                    "name": {"type": "string", "enum": [tool.name]},
-                    "parameters": tool.parameters.clone().unwrap_or_else(|| {
-                        serde_json::json!({"type": "object", "properties": {}})
-                    }),
-                },
-                "required": ["name", "parameters"],
-            })
+            let parameters = tool
+                .parameters
+                .clone()
+                .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}}));
+            tool_call_item_schema(&tool.name, parameters)
         })
         .collect::<Vec<_>>();
     let items = if schemas.len() == 1 {
@@ -173,10 +166,7 @@ pub fn tool_constraint(
     } else {
         serde_json::json!({"type": "object", "anyOf": schemas})
     };
-    let mut schema = serde_json::json!({"type": "array", "minItems": 1, "items": items});
-    if parallel_tool_calls == Some(false) {
-        schema["maxItems"] = serde_json::json!(1);
-    }
+    let schema = tool_call_array_schema(items, parallel_tool_calls);
     Ok(Some(ToolConstraint::JsonSchema(schema.to_string())))
 }
 
@@ -184,7 +174,7 @@ type ChunkStream =
     Pin<Box<dyn Stream<Item = Annotated<CreateChatCompletionStreamResponse>> + Send>>;
 
 /// The tools as the request lists them, which SGLang's detectors read.
-fn tool_values(tools: Option<&[ToolDefinition]>) -> Vec<Value> {
+fn tool_values(tools: Option<&[ToolDefinition]>) -> Arc<[Value]> {
     tools
         .into_iter()
         .flatten()
@@ -285,8 +275,7 @@ impl ToolStream {
         let start = out.len();
         // The first frame owns the input chunk's metadata, even when a call splits it.
         let mut emit = |content, calls| {
-            let mut delta =
-                std::mem::replace(&mut choice.delta, super::chat_delta(None, None, None));
+            let mut delta = std::mem::replace(&mut choice.delta, chat_delta(None, None, None));
             delta.content = Some(ChatCompletionMessageContent::Text(content));
             delta.tool_calls = calls;
             out.push(ChatChoiceStream {
@@ -308,7 +297,7 @@ impl ToolStream {
                 }
                 let chunk = ChatCompletionMessageToolCallChunk {
                     index: call.index,
-                    id: Some(call.id),
+                    id: Some(call.id.unwrap_or_else(tool_call_id)),
                     r#type: Some(FunctionType::Function),
                     function: Some(FunctionCallStream {
                         name: Some(call.name),
@@ -413,8 +402,7 @@ where
             futures::stream::iter(frames)
         }));
     }
-    let tool_values = tool_values(tools.as_deref());
-    let Some(_) = native_tool_detector(parser, &tool_values) else {
+    if !supports_native_tool_parser(parser) {
         let parser = dynamo_tool_parser_name(parser).to_owned();
         return Box::pin(apply_tool_calling_jail(
             Some(parser),
@@ -423,6 +411,11 @@ where
             uses_tool_call_structural_tag,
             stream,
         ));
+    }
+    let tool_values = if parser == "kimi_k3" {
+        Arc::from([])
+    } else {
+        tool_values(tools.as_deref())
     };
     let parser = parser.to_owned();
 
@@ -521,12 +514,18 @@ impl ToolCallOptions {
                 .collect();
             return Ok((calls, Some(result.normal_text)));
         }
-        let Some(detector) = native_tool_detector(parser, &tool_values(tools)) else {
+        if !supports_native_tool_parser(parser) {
             let parser = dynamo_tool_parser_name(parser);
             return try_tool_call_parse_aggregate_finalize(text, Some(parser), tools)
                 .await
                 .map_err(|error| error.to_string());
+        }
+        let values = if parser == "kimi_k3" {
+            Arc::from([])
+        } else {
+            tool_values(tools)
         };
+        let detector = native_tool_detector(parser, &values).expect("checked");
         if !detector.has_tool_call(text) {
             return Ok((Vec::new(), Some(text.to_owned())));
         }
@@ -543,21 +542,46 @@ impl ToolCallOptions {
     }
 }
 
-pub(super) fn tool_call_delta(call: ChatCompletionMessageToolCallChunk) -> ChatToolCallDelta {
-    ChatToolCallDelta {
-        index: call.index,
-        id: call.id,
-        name: call
-            .function
-            .as_ref()
-            .and_then(|function| function.name.clone()),
-        arguments: call.function.and_then(|function| function.arguments),
+#[allow(deprecated)]
+fn chat_delta(
+    content: Option<String>,
+    role: Option<Role>,
+    reasoning_content: Option<String>,
+) -> ChatCompletionStreamResponseDelta {
+    ChatCompletionStreamResponseDelta {
+        content: content.map(ChatCompletionMessageContent::Text),
+        function_call: None,
+        tool_calls: None,
+        role,
+        refusal: None,
+        reasoning_content,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn annotated_choices(
+        choices: Vec<ChatChoiceStream>,
+    ) -> Annotated<CreateChatCompletionStreamResponse> {
+        Annotated {
+            data: Some(CreateChatCompletionStreamResponse {
+                id: String::new(),
+                choices,
+                created: 0,
+                model: String::new(),
+                service_tier: None,
+                system_fingerprint: None,
+                object: String::new(),
+                usage: None,
+            }),
+            id: None,
+            event: None,
+            comment: None,
+            error: None,
+        }
+    }
 
     fn tool(name: &str, strict: bool) -> ToolDefinition {
         ToolDefinition {
@@ -611,9 +635,13 @@ mod tests {
         assert_eq!(dynamo_tool_parser_name("deepseekv4"), "deepseekv4");
     }
 
-    fn stream_weather(parser: &str, chunks: &[&str]) -> Vec<ChatChoiceStream> {
-        use crate::parser::{annotated_choices, chat_delta};
-
+    fn stream_chunks(
+        parser: &str,
+        choice: Option<ChatCompletionToolChoiceOption>,
+        tools: Vec<ToolDefinition>,
+        uses_structural_tag: bool,
+        chunks: &[&str],
+    ) -> Vec<ChatChoiceStream> {
         let input = chunks
             .iter()
             .enumerate()
@@ -627,12 +655,11 @@ mod tests {
                 }])
             })
             .collect::<Vec<_>>();
-        let tools = vec![tool("get_weather", false)];
         let stream = tool_call_stream(
             parser,
-            None,
+            choice,
             Some(tools),
-            false,
+            uses_structural_tag,
             futures::stream::iter(input),
         );
         futures::executor::block_on(
@@ -640,6 +667,66 @@ mod tests {
                 .map(|item| item.data.unwrap().choices.remove(0))
                 .collect(),
         )
+    }
+
+    fn stream_weather(parser: &str, chunks: &[&str]) -> Vec<ChatChoiceStream> {
+        stream_chunks(
+            parser,
+            None,
+            vec![tool("get_weather", false)],
+            false,
+            chunks,
+        )
+    }
+
+    #[test]
+    fn forced_tools_use_the_sampled_format_in_both_modes() {
+        use serde_json::json;
+        let tools = [tool("weather", false)];
+        let array = r#"[{"name":"weather","parameters":{"city":"Paris"}}]"#;
+        let native = "<tool_call>weather\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n</tool_call>";
+        let named = json!({"type":"function","function":{"name":"weather"}});
+        for (parser, text) in [("minimax-m2", array), ("glm47", native)] {
+            for choice in [json!("required"), named.clone()] {
+                let choice: Option<ChatCompletionToolChoiceOption> =
+                    Some(serde_json::from_value(choice).unwrap());
+                let options = ToolCallOptions {
+                    choice: choice.clone(),
+                    uses_structural_tag: parser == "glm47",
+                };
+                let (calls, normal) = futures::executor::block_on(options.parse_tool_calls(
+                    parser,
+                    text,
+                    Some(&tools),
+                ))
+                .unwrap();
+                assert_eq!(normal.unwrap_or_default(), "");
+                let call = &calls[0].function;
+                assert_eq!(
+                    (calls.len(), call.name.as_str(), call.arguments.as_str()),
+                    (1, "weather", r#"{"city":"Paris"}"#)
+                );
+                let (a, b) = text.split_at(text.len() / 2);
+                let frames = stream_chunks(
+                    parser,
+                    choice,
+                    tools.to_vec(),
+                    options.uses_structural_tag,
+                    &[a, b],
+                );
+                assert_eq!(
+                    (frames.len(), frames[0].finish_reason),
+                    (1, Some(FinishReason::ToolCalls))
+                );
+                let delta = &frames[0].delta.tool_calls.as_ref().unwrap()[0];
+                let function = delta.function.as_ref().unwrap();
+                assert!(delta.id.is_some());
+                assert_eq!(
+                    (function.name.as_ref(), function.arguments.as_ref()),
+                    (Some(&call.name), Some(&call.arguments))
+                );
+            }
+        }
     }
 
     #[test]

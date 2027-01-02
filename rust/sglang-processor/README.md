@@ -465,9 +465,9 @@ RMS `2e-6`). Token IDs, feature shape, mask, positions and offsets stay exact.
 ## parser
 
 ```rust
-ChatResponseProcessor::new(tool_parser, reasoning_parser, tools, tool_choice, uses_tool_call_structural_tag, parallel_tool_calls, choices)
-    .with_reasoning_state(thinking)
-    .process_stream(Stream<DecodedChatEvent>) -> Stream<ChatEvent>
+OutputPipeline::new(config) -> Result<OutputPipeline, ProcessorError>
+pipeline.parse_unary(text) -> ParsedOutput
+pipeline.stream() -> OutputStream  // .push(text) / .push_final(text) / .finish() -> OutputDelta
 split_reasoning(reasoning_parser, &options, text, token_ids) -> (reasoning, normal)
 ReasoningStreamSplitter::new(reasoning_parser, options).split(text, token_ids)
 prompt_starts_in_reasoning(reasoning_parser, prompt) -> bool  // Dynamo-backed parsers (gemma4, qwen4, deepseek-v4, deepseek-v41, minimax-m3)
@@ -479,8 +479,10 @@ parse_tool_calls(tool_parser, text, tools).await -> Result<(calls, normal), Stri
 dynamo_tool_parser_name(sglang_name) -> &str
 ```
 
-`mod.rs` holds the events and the stream processor, `reasoning.rs` the
-reasoning split, and `tools.rs` tool schemas, constraints and call deltas.
+`output/mod.rs` holds the synchronous `OutputPipeline`/`OutputStream` and
+unified `ToolConstraint`; `parser/reasoning.rs` holds the V1 reasoning split,
+and `parser/tools.rs` holds V1 tool schemas, constraints, and async stream
+adapters.
 `src/think/models/` and `src/tool_call/models/` list the parser names SGLang
 ports from Python because Dynamo's parsers split them differently; `src/think/`
 is the port of SGLang's `BaseReasoningFormatDetector` they configure, and
@@ -503,9 +505,9 @@ Pass-through for parsing:
   (`glm47`, `qwen25`/`hermes`, `deepseekv4`, `kimi_k2`, `minimax-m2`,
   `minimax-m3`, `gemma4`, and the guided JSON tool arrays that `required`/named
   choices constrain); the legacy formats (`llama3`, `pythonic`, `mistral`,
-  `harmony`) still go through v1's `apply_tool_calling_jail`. Decoded output is
-  wrapped as OpenAI stream chunks only to feed the parser, then unwrapped into
-  `ChatEvent`.
+  `harmony`) still go through v1's `apply_tool_calling_jail`. Native and V2
+  parsers run synchronously through `OutputPipeline`/`OutputStream`; only
+  legacy V1 formats wrap chunks through `tool_call_stream`.
 
 SGLang additions:
 - **Parser names** from SGLang are mapped onto Dynamo's before construction,
@@ -592,17 +594,15 @@ let prepared = formatter
     .prepare_chat(&request_body, &default_kwargs)
     .map_err(HostError::Template)?;
 let prompt_ids: Vec<i32> = prepared.encode(&tokenizer).map_err(HostError::Tokenizer)?;
-let events = ChatResponseProcessor::new(
-    tool_parser,
+let pipeline = OutputPipeline::new(OutputPipelineConfig {
     reasoning_parser,
+    tool_parser,
     tools,
-    tool_choice,
-    uses_tool_call_structural_tag,
     parallel_tool_calls,
-    choice_count,
-)
-.with_reasoning_state(reasoning_state)
-.process_stream(decoded);
+    ..Default::default()
+})?;
+let mut stream = pipeline.stream();
+let delta = stream.push_final(decoded_text);
 ```
 
 ```sh

@@ -23,18 +23,18 @@ use super::wire::{
     logprobs_length, now, unary_reply,
 };
 use super::{OPENAI_MAX_N, OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, Unsupported};
+use crate::output::{
+    OutputPipeline, OutputPipelineConfig, OutputStream, ToolCallItem, ToolChoiceMode,
+    ToolConstraint, ToolSpec, tool_call_id,
+};
 use crate::py::python_json;
 use crate::think::{
-    ReasoningDefault, ReasoningOptions, ThinkConfig, ThinkDetector, openai_think_config,
-    request_thinking_config,
+    ReasoningDefault, ReasoningOptions, openai_think_config, request_thinking_config,
 };
-
-use crate::tool_call::{
-    ToolCallItem, ToolDetector, supports_tool_parser, tool_call_id, tool_detector,
-};
+use crate::tool_call::supports_openai_tool_parser;
 mod tools;
 
-use tools::{Parsers, RequestTools, ToolConstraint};
+use tools::{Parsers, RequestTools};
 
 #[cfg(feature = "render")]
 mod deepseek;
@@ -524,17 +524,17 @@ pub fn lower_chat_value(
     {
         return Err(Unsupported("tool_grammar"));
     }
-    let tool_definitions = raw.get("tools").and_then(Value::as_array).cloned();
+    let tool_definitions = raw.get("tools").and_then(Value::as_array);
     let parallel_tool_calls = raw.get("parallel_tool_calls") != Some(&Value::Bool(false));
-    let tool_parsing = match (tool_call_parser, &tools, &tool_definitions) {
+    let tool_parsing = match (tool_call_parser, &tools, tool_definitions) {
         (Some(parser), Some(_), Some(definitions)) if deepseek.is_none() => {
-            if !supports_tool_parser(parser) {
+            if !supports_openai_tool_parser(parser) {
                 return Err(Unsupported("tool_parser"));
             }
             if !parallel_tool_calls && crate::tool_call::v2::supports_openai_tool_parser(parser) {
                 return Err(Unsupported("parallel_tool_calls"));
             }
-            Some((parser.to_owned(), definitions.clone()))
+            Some((parser, definitions.as_slice()))
         }
         _ => None,
     };
@@ -588,8 +588,8 @@ pub fn lower_chat_value(
         request.skip_special_tokens = false;
     }
     // K3 also stops on its tool parser's `eot_token`.
-    let tool_call_stop = match &tool_parsing {
-        Some((parser, _)) if model.is_kimi_k3() => match parser.as_str() {
+    let tool_call_stop = match tool_parsing {
+        Some((parser, _)) if model.is_kimi_k3() => match parser {
             "kimi_k3" => Some(KIMI_K3_TOOLS_CLOSE),
             _ => return Err(Unsupported("tool_parser")),
         },
@@ -672,7 +672,7 @@ pub fn lower_chat_value(
     // `get_structure_constraint`: K3's tool parser constrains `auto` calls by
     // its structural tag, unless the request is already constrained; Python
     // tests the constraints by truthiness, so empty strings are unset.
-    if let (Some((tool_parser, _)), Some(definitions)) = (&tool_parsing, &tool_definitions)
+    if let Some((tool_parser, definitions)) = tool_parsing
         && tool_parser == "kimi_k3"
         && [&sampling.regex, &sampling.ebnf, &sampling.json_schema]
             .iter()
@@ -698,10 +698,10 @@ pub fn lower_chat_value(
         .any(|value| value.as_deref().is_some_and(|value| !value.is_empty()));
         match tools.constraint(&parsers, parallel_tool_calls, constrained)? {
             Some(ToolConstraint::JsonSchema(schema)) => {
-                sampling.json_schema = Some(python_json(&schema, true));
+                sampling.json_schema = Some(schema);
             }
             Some(ToolConstraint::StructuralTag(tag)) => {
-                sampling.structural_tag = Some(python_json(&tag, true));
+                sampling.structural_tag = Some(tag);
             }
             None => {}
         }
@@ -726,18 +726,50 @@ pub fn lower_chat_value(
     });
     let (include_usage, continuous_usage_stats) =
         usage_flags(request.stream_options.as_ref(), settings);
-    let reasoning = parser
-        .filter(|_| request.separate_reasoning)
-        .map(|config| ReasoningConfig {
-            think: config,
-            options: ReasoningOptions {
-                force_reasoning: Some(thinking),
-                stream_reasoning: request.stream_reasoning,
-                previous_content,
-                force_nonempty_content: kwargs.get("force_nonempty_content")
-                    == Some(&Value::Bool(true)),
-            },
-        });
+    let parsing = match deepseek {
+        Some(deepseek) => OutputParsing::DeepSeek(deepseek),
+        None => {
+            let active_reasoning = parser
+                .filter(|_| request.separate_reasoning)
+                .and_then(|_| reasoning_parser.map(str::to_owned));
+            if active_reasoning.is_none() && tool_parsing.is_none() {
+                OutputParsing::Plain
+            } else {
+                let is_kimi_k3_tools = tool_parsing.is_some_and(|(parser, _)| parser == "kimi_k3");
+                let (tool_parser, tools) = match tool_parsing {
+                    Some((parser, defs)) => (
+                        Some(parser.to_owned()),
+                        defs.iter()
+                            .filter_map(ToolSpec::from_openai_value)
+                            .collect(),
+                    ),
+                    None => (None, Vec::new()),
+                };
+                let pipeline = OutputPipeline::new(OutputPipelineConfig {
+                    reasoning_parser: active_reasoning,
+                    reasoning_options: ReasoningOptions {
+                        force_reasoning: Some(thinking),
+                        stream_reasoning: request.stream_reasoning,
+                        previous_content,
+                        force_nonempty_content: kwargs.get("force_nonempty_content")
+                            == Some(&Value::Bool(true)),
+                    },
+                    tool_parser,
+                    tools,
+                    tool_choice: ToolChoiceMode::Auto,
+                    uses_structural_tag: false,
+                    // Python does not post-hoc truncate native parsers; V2 parsers
+                    // with `parallel_tool_calls=false` already declined above.
+                    parallel_tool_calls: true,
+                })
+                .expect("parsers validated when lowering");
+                OutputParsing::Text {
+                    pipeline: Box::new(pipeline),
+                    is_kimi_k3_tools,
+                }
+            }
+        }
+    };
     let history_tool_calls = request
         .messages
         .iter()
@@ -755,13 +787,7 @@ pub fn lower_chat_value(
         history_tool_calls,
         n: request.n as usize,
         logprobs: request.logprobs,
-        parsing: match deepseek {
-            Some(deepseek) => OutputParsing::DeepSeek(deepseek),
-            None => OutputParsing::Text {
-                reasoning,
-                tools: tool_parsing,
-            },
-        },
+        parsing,
         include_usage,
         continuous_usage_stats,
         kimi_messages_stream: false,
@@ -770,9 +796,8 @@ pub fn lower_chat_value(
         created: now(),
         stream: StreamState::default(),
         roles_sent: HashSet::new(),
-        detectors: HashMap::new(),
+        output_streams: HashMap::new(),
         finish_reasons: Vec::new(),
-        tool_detectors: HashMap::new(),
         has_tool_calls: HashSet::new(),
     };
     Ok((lowered, responder))
@@ -1036,32 +1061,17 @@ fn generate_body(
     })
 }
 
-struct ReasoningConfig {
-    think: ThinkConfig,
-    options: ReasoningOptions,
-}
-
 /// How the responder parses the output.
 enum OutputParsing {
-    /// The reasoning parser, and the tool parser with the request's tools,
-    /// over the output text.
+    /// Pass-through text with neither reasoning nor tool-call parser active.
+    Plain,
+    /// Synchronous reasoning + tool-call pipeline over output text.
     Text {
-        reasoning: Option<ReasoningConfig>,
-        tools: Option<(String, Vec<Value>)>,
+        pipeline: Box<OutputPipeline>,
+        is_kimi_k3_tools: bool,
     },
     /// recipe over the output token ids, in place of both parsers.
     DeepSeek(deepseek::DeepSeekParsing),
-}
-
-impl OutputParsing {
-    /// The reasoning config and the tool parser with its tools; none when
-    /// recipe parses.
-    fn text_parsers(&self) -> (Option<&ReasoningConfig>, Option<&(String, Vec<Value>)>) {
-        match self {
-            OutputParsing::Text { reasoning, tools } => (reasoning.as_ref(), tools.as_ref()),
-            OutputParsing::DeepSeek(_) => (None, None),
-        }
-    }
 }
 
 /// Builds the OpenAI chat response from the engine's `/generate` output.
@@ -1083,8 +1093,7 @@ pub struct ChatResponder {
     created: u64,
     stream: StreamState,
     roles_sent: HashSet<u64>,
-    detectors: HashMap<u64, ThinkDetector>,
-    tool_detectors: HashMap<u64, Box<dyn ToolDetector>>,
+    output_streams: HashMap<u64, OutputStream>,
     has_tool_calls: HashSet<u64>,
     finish_reasons: Vec<(u64, String, Value)>,
 }
@@ -1154,23 +1163,14 @@ impl ChatResponder {
     /// One choice's whole output as `(reasoning, content, tool calls)`; the
     /// text parsers' calls as `_process_tool_calls` parses them.
     fn parse_output(&self, item: &GenerateResponse) -> (String, String, Vec<ToolCallItem>) {
-        if let OutputParsing::DeepSeek(deepseek) = &self.parsing {
-            return deepseek.unary(item);
+        match &self.parsing {
+            OutputParsing::Plain => (String::new(), item.text.clone(), Vec::new()),
+            OutputParsing::DeepSeek(deepseek) => deepseek.unary(item),
+            OutputParsing::Text { pipeline, .. } => {
+                let parsed = pipeline.parse_unary(&item.text);
+                (parsed.reasoning, parsed.content, parsed.tool_calls)
+            }
         }
-        let (reasoning_config, tools) = self.parsing.text_parsers();
-        let mut text = item.text.clone();
-        let mut reasoning = String::new();
-        if let Some(config) = reasoning_config {
-            (reasoning, text) = ThinkDetector::new(config.think, &config.options).parse(&text);
-        }
-        let mut calls = Vec::new();
-        if let Some((parser, tools)) = tools
-            && let Some(detector) = tool_detector(parser, tools)
-            && detector.has_tool_call(&text)
-        {
-            (text, calls) = detector.parse_non_stream(&text);
-        }
-        (reasoning, text, calls)
     }
 
     /// One decoded `/generate` stream item, as `_generate_chat_stream` handles
@@ -1275,85 +1275,104 @@ impl ChatResponder {
             events.extend(self.token_output_chunks(index, delta, logprobs));
             return events;
         }
-        let (reasoning_config, tools) = self.parsing.text_parsers();
         // `_generate_stream_content`.
         let text = content.text.as_str();
-        let mut delta = match self.settings.incremental_streaming_output {
-            true => text.to_owned(),
-            false => {
-                let offset = self
-                    .stream
-                    .text_offsets
-                    .insert(index, text.chars().count())
-                    .unwrap_or(0);
-                text.chars().skip(offset).collect()
-            }
+        let delta: &str = if self.settings.incremental_streaming_output {
+            text
+        } else {
+            let offset = self
+                .stream
+                .text_offsets
+                .insert(index, text.chars().count())
+                .unwrap_or(0);
+            text.char_indices()
+                .nth(offset)
+                .map_or("", |(byte_idx, _)| &text[byte_idx..])
         };
         let mut remaining_logprobs = logprobs;
-        if let Some(config) = reasoning_config {
-            let detector = self
-                .detectors
-                .entry(index)
-                .or_insert_with(|| ThinkDetector::new(config.think, &config.options));
-            let (mut reasoning, mut normal) = detector.push(&delta);
-            if finish_type.as_deref().is_some_and(|t| t != "abort") {
-                let (end_reasoning, end_normal) = detector.finish();
-                reasoning.push_str(&end_reasoning);
-                normal.push_str(&end_normal);
-            }
-            delta = normal;
-            if !reasoning.is_empty() {
-                let usage = self.chunk_usage(index);
-                events.push(self.chunk(
-                    index,
-                    json!({"reasoning_content": reasoning}),
-                    remaining_logprobs.take(),
-                    usage,
-                ));
-            }
-        }
-        if let Some(tools) = tools {
-            // `_process_tool_call_stream`, whose chunks are Pydantic models.
-            let flush = finish_type.as_deref().is_some_and(|t| t != "abort");
-            let detector = self.tool_detectors.entry(index).or_insert_with(|| {
-                tool_detector(&tools.0, &tools.1).expect("checked when lowering")
-            });
-            let segments = detector.parse_stream_segments(&delta, flush);
-            let usage = self.chunk_usage(index).unwrap_or(Value::Null);
-            for (normal, calls) in segments {
-                if !normal.is_empty() {
-                    let mut chunk =
-                        self.chunk_json(index, self.tool_delta(normal.into(), None), None, None);
-                    chunk["usage"] = usage.clone();
-                    events.push(format!("data: {chunk}\n\n"));
-                }
-                for call in calls {
-                    self.has_tool_calls.insert(index);
-                    let mut tool_call = self.tool_call(call.tool_index, &call);
-                    // Python streams an id and name only for a non-empty name.
-                    if call.name.is_empty() {
-                        tool_call["id"] = Value::Null;
-                        tool_call["function"]["name"] = Value::Null;
-                    }
-                    let calls = json!([tool_call]);
-                    let mut chunk = self.chunk_json(
+        match &self.parsing {
+            OutputParsing::Plain => {
+                if !delta.is_empty() {
+                    let usage = self.chunk_usage(index);
+                    events.push(self.chunk(
                         index,
-                        self.tool_delta(Value::Null, Some(calls)),
-                        None,
-                        None,
-                    );
-                    chunk["usage"] = usage.clone();
-                    events.push(format!("data: {chunk}\n\n"));
+                        self.delta_without_reasoning(json!({"content": delta})),
+                        remaining_logprobs.take(),
+                        usage,
+                    ));
                 }
             }
-        } else if !delta.is_empty() {
-            let usage = self.chunk_usage(index);
-            events.push(self.chunk(
-                index,
-                self.delta_without_reasoning(json!({"content": delta})),
-                remaining_logprobs.take(),
-                usage,
-            ));
+            OutputParsing::Text { pipeline, .. } => {
+                let flush = finish_type.as_deref().is_some_and(|t| t != "abort");
+                let has_tool_parser = pipeline.has_tool_parser();
+                let stream = self
+                    .output_streams
+                    .entry(index)
+                    .or_insert_with(|| pipeline.stream());
+                let output = if flush {
+                    stream.push_final(delta)
+                } else {
+                    stream.push(delta)
+                };
+                if stream.has_tool_calls() {
+                    self.has_tool_calls.insert(index);
+                }
+                if !output.reasoning.is_empty() {
+                    let usage = self.chunk_usage(index);
+                    events.push(self.chunk(
+                        index,
+                        json!({"reasoning_content": output.reasoning}),
+                        remaining_logprobs.take(),
+                        usage,
+                    ));
+                }
+                if has_tool_parser {
+                    // `_process_tool_call_stream`, whose chunks are Pydantic models.
+                    let usage = self.chunk_usage(index).unwrap_or(Value::Null);
+                    for segment in output.segments {
+                        if !segment.content.is_empty() {
+                            let mut chunk = self.chunk_json(
+                                index,
+                                self.tool_delta(segment.content.into(), None),
+                                None,
+                                None,
+                            );
+                            chunk["usage"] = usage.clone();
+                            events.push(format!("data: {chunk}\n\n"));
+                        }
+                        for call in segment.tool_calls {
+                            let mut tool_call = self.tool_call(call.tool_index, &call);
+                            // Python streams an id and name only for a non-empty name.
+                            if call.name.is_empty() {
+                                tool_call["id"] = Value::Null;
+                                tool_call["function"]["name"] = Value::Null;
+                            }
+                            let calls = json!([tool_call]);
+                            let mut chunk = self.chunk_json(
+                                index,
+                                self.tool_delta(Value::Null, Some(calls)),
+                                None,
+                                None,
+                            );
+                            chunk["usage"] = usage.clone();
+                            events.push(format!("data: {chunk}\n\n"));
+                        }
+                    }
+                } else {
+                    for segment in output.segments {
+                        if !segment.content.is_empty() {
+                            let usage = self.chunk_usage(index);
+                            events.push(self.chunk(
+                                index,
+                                self.delta_without_reasoning(json!({"content": segment.content})),
+                                remaining_logprobs.take(),
+                                usage,
+                            ));
+                        }
+                    }
+                }
+            }
+            OutputParsing::DeepSeek(_) => unreachable!("DeepSeek handled above"),
         }
         let has_parser =
             self.settings.reasoning_parser.is_some() || self.settings.tool_call_parser.is_some();
@@ -1463,18 +1482,16 @@ impl ChatResponder {
 
     /// A `ToolCall` as Pydantic dumps it, with `_process_tool_call_id`'s id.
     fn tool_call(&self, index: i64, call: &ToolCallItem) -> Value {
-        let id = match self
-            .parsing
-            .text_parsers()
-            .1
-            .map(|(parser, _)| parser.as_str())
-        {
-            Some("kimi_k3") => format!(
+        let id = match &self.parsing {
+            OutputParsing::Text {
+                is_kimi_k3_tools: true,
+                ..
+            } => format!(
                 "{}:{}",
                 call.name,
                 self.history_tool_calls + call.tool_index
             ),
-            _ => tool_call_id(),
+            _ => call.id.clone().unwrap_or_else(tool_call_id),
         };
         json!({
             "id": id,
