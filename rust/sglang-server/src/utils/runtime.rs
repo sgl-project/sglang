@@ -771,6 +771,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                             api_server::grpc::app::serve(
                                 listener,
                                 service,
+                                &cfg.server_args.api_keys,
                                 node_peer_ranks,
                                 kv_event_relay,
                                 core,
@@ -912,6 +913,14 @@ mod tests {
             .unwrap()
             .connect_timeout(std::time::Duration::from_secs(2));
         SglangServiceClient::new(endpoint.connect().await.expect("connect gRPC client"))
+    }
+
+    fn with_authorization<T>(message: T, value: &str) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(message);
+        request
+            .metadata_mut()
+            .insert("authorization", value.parse().unwrap());
+        request
     }
 
     fn grpc_ids_request(ids: &[i64], rid: &str) -> proto::GenerateRequest {
@@ -2673,7 +2682,10 @@ mod tests {
         use std::time::Duration;
 
         let (http_addr, grpc_addr) = free_loopback_addrs();
-        let rt = start(test_config(http_addr, Some(grpc_addr)), None).expect("start runtime");
+        let mut cfg = test_config(http_addr, Some(grpc_addr));
+        Arc::make_mut(&mut cfg.server_args).api_keys =
+            crate::message::config::ApiKeys::new(Some("user".into()), Some("admin".into()));
+        let rt = start(cfg, None).expect("start runtime");
         take_startup_freeze_gc(&rt);
         assert!(std::net::TcpStream::connect(http_addr).is_ok());
 
@@ -2683,9 +2695,36 @@ mod tests {
             .unwrap();
         let mut stream = client_runtime.block_on(async {
             let mut client = connect_grpc(grpc_addr).await;
+            let generate = || grpc_ids_request(&[1, 2, 3], "network-generation");
+            for request in [
+                tonic::Request::new(generate()),
+                with_authorization(generate(), "Basic user"),
+                with_authorization(generate(), "Bearer admin"),
+            ] {
+                assert_eq!(
+                    client.generate(request).await.unwrap_err().code(),
+                    tonic::Code::Unauthenticated
+                );
+            }
+            let abort = proto::AbortRequest {
+                abort_all: true,
+                ..Default::default()
+            };
+            assert_eq!(
+                client
+                    .abort(with_authorization(abort.clone(), "Bearer user"))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::Unauthenticated
+            );
+            client
+                .abort(with_authorization(abort, "Bearer admin"))
+                .await
+                .unwrap();
             tokio::time::timeout(
                 Duration::from_secs(5),
-                client.generate(grpc_ids_request(&[1, 2, 3], "network-generation")),
+                client.generate(with_authorization(generate(), "Bearer user")),
             )
             .await
             .expect("timed out starting Generate RPC")
@@ -2845,9 +2884,22 @@ mod tests {
             .unwrap();
         let status = client_runtime.block_on(async {
             let mut client = connect_grpc(grpc_addr).await;
+            client
+                .list_models(proto::ListModelsRequest {})
+                .await
+                .unwrap();
+            let status = proto::GetHiCacheStorageRequest {};
+            assert_eq!(
+                client
+                    .get_hi_cache_storage(status)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::Unauthenticated
+            );
             tokio::time::timeout(
                 Duration::from_secs(5),
-                client.get_hi_cache_storage(proto::GetHiCacheStorageRequest {}),
+                client.get_hi_cache_storage(with_authorization(status, "Bearer sk-admin")),
             )
             .await
             .unwrap()

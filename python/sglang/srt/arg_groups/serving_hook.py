@@ -397,12 +397,6 @@ def handle_grpc_args(server_args: Any):
                 "--grpc-port is not supported with --encoder-only: "
                 "encoder disaggregation uses its own server."
             )
-        if cfg.api_key or cfg.admin_api_key:
-            raise ValueError(
-                "--grpc-port is incompatible with --api-key/--admin-api-key "
-                "(or SGLANG_ADMIN_API_KEY): "
-                "the native gRPC listener bypasses HTTP auth middleware."
-            )
         # Here rather than in `_validate_ssl_port`, which runs before
         # SGLANG_GRPC_PORT resolves into grpc_port above.
         if cfg.plaintext_listener_routes == "probe":

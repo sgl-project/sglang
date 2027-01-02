@@ -5606,10 +5606,10 @@ class TestGrpcServerArgs(CustomTestCase):
         with envs.SGLANG_RUST_SERVER.override(True):
             handle_grpc_args(sa)
 
-    def test_native_grpc_rejects_http_auth(self):
-        sa = self._args(grpc_port=40000, api_key="secret")
-        with self.assertRaises(ValueError):
-            handle_grpc_args(sa)
+    def test_native_grpc_accepts_api_keys(self):
+        for keys in ({"api_key": "user"}, {"admin_api_key": "admin"}):
+            with self.subTest(keys=keys), envs.SGLANG_RUST_SERVER.override(True):
+                handle_grpc_args(self._args(grpc_port=40000, **keys))
 
     def test_native_grpc_rejects_a_probe_only_plaintext_listener(self):
         # The gRPC listener has no TLS; SGLANG_GRPC_PORT counts as --grpc-port.
@@ -5621,12 +5621,15 @@ class TestGrpcServerArgs(CustomTestCase):
         ):
             handle_grpc_args(sa)
 
-    def test_native_grpc_rejects_admin_key_from_env(self):
-        sa = self._args(grpc_port=40000)
-        with envs.SGLANG_ADMIN_API_KEY.override("secret"):
+    def test_native_grpc_accepts_admin_key_from_env(self):
+        sa = self._args(grpc_port=40000, api_key="user")
+        with (
+            envs.SGLANG_RUST_SERVER.override(True),
+            envs.SGLANG_ADMIN_API_KEY.override("admin"),
+        ):
             handle_admin_api_key_env(sa)
-        with self.assertRaisesRegex(ValueError, "SGLANG_ADMIN_API_KEY"):
             handle_grpc_args(sa)
+        self.assertEqual(resolution_result(sa, "admin_api_key"), "admin")
 
     def test_grpc_response_timeout(self):
         parser = self._sidecar_parser()

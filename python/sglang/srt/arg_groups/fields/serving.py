@@ -90,7 +90,8 @@ class Serving(msgspec.Struct):
         Optional[int],
         "Port for the native gRPC server (sglang.api.v1), served by the Rust "
         "server alongside HTTP; requires SGLANG_RUST_SERVER=1. Setting this "
-        "(or SGLANG_GRPC_PORT) enables it; it is off by default.",
+        "(or SGLANG_GRPC_PORT) enables it. Send API keys in the authorization "
+        "metadata as Bearer <key>. The listener uses plaintext.",
     ] = None
     grpc_response_timeout_secs: A[
         int,

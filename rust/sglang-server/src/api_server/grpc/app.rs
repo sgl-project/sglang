@@ -5,15 +5,19 @@
 //! mounts the `api.v1` adapter on the transport-neutral
 //! [`crate::api_server::handlers::CoreHandle`] contract.
 
+use std::sync::Arc;
+
 use sglang_api_types::api::v1::kv_events_server::KvEventsServer;
 use sglang_api_types::api::v1::sglang_service_server::SglangServiceServer;
 use tokio_stream::wrappers::TcpListenerStream;
 
+use super::auth;
 use super::health;
 use super::kv_events::{KvEventRelay, KvEventsService};
 use super::service::GrpcService;
 use crate::api_server::core::fanout::RankId;
 use crate::api_server::handlers::{CoreHandle, health_check_timeout};
+use crate::message::config::ApiKeys;
 
 /// Tonic's 4 MiB default is too small for large token or multimodal request
 /// bodies; keep the limit the Python-backed gRPC server established.
@@ -56,6 +60,7 @@ fn max_message_size() -> usize {
 pub(crate) async fn serve(
     listener: std::net::TcpListener,
     service: GrpcService,
+    keys: &ApiKeys,
     // The node's other DP ranks, set on the node's first listener, which then
     // serves `grpc.health.v1`.
     node_peer_ranks: Option<Vec<RankId>>,
@@ -92,9 +97,15 @@ pub(crate) async fn serve(
     let kv_events = KvEventsServer::new(KvEventsService::new(kv_event_relay, kv_events_stopped))
         .max_decoding_message_size(max_message_size)
         .max_encoding_message_size(max_message_size);
-    let serve = tonic::transport::Server::builder()
-        .add_service(service)
+    let routes = tonic::service::Routes::new(service)
         .add_service(kv_events)
+        .into_axum_router()
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::new(keys.clone()),
+            auth::check,
+        ));
+    let serve = tonic::transport::Server::builder()
+        .add_routes(routes.into())
         .add_optional_service(health)
         .serve_with_incoming_shutdown(incoming, {
             let core = core.clone();

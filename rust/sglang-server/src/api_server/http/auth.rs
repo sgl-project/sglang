@@ -32,16 +32,20 @@ static ROUTE_LEVELS: LazyLock<HashMap<String, AuthLevel>> = LazyLock::new(|| {
 /// template it matches (`{name}` takes one segment, `{name:path}` the rest),
 /// as FastAPI's route match gives Python; `NORMAL` when nothing declares it.
 fn level(path: &str, keys: &ApiKeys) -> AuthLevel {
-    if let Some(level) = keys.declared_levels.get(path) {
-        return *level;
-    }
-    if let Some(level) = ROUTE_LEVELS.get(path) {
-        return *level;
+    if let Some(level) = exact_level(path, keys) {
+        return level;
     }
     ROUTE_LEVELS
         .iter()
         .find(|(route, _)| route.contains('{') && template_matches(route, path))
         .map_or(AuthLevel::Normal, |(_, level)| *level)
+}
+
+pub(in crate::api_server) fn exact_level(path: &str, keys: &ApiKeys) -> Option<AuthLevel> {
+    keys.declared_levels
+        .get(path)
+        .or_else(|| ROUTE_LEVELS.get(path))
+        .copied()
 }
 
 /// Whether the declared `template` serves `path`.
@@ -179,7 +183,7 @@ async fn check_at(level: AuthLevel, keys: &ApiKeys, request: Request, next: Next
 }
 
 #[derive(Debug, PartialEq)]
-enum Decision {
+pub(in crate::api_server) enum Decision {
     Allowed,
     Unauthorized,
     AdminKeyMissing,
@@ -211,6 +215,14 @@ fn decide(
     if method == Method::OPTIONS || is_probe_path(path) {
         return Decision::Allowed;
     }
+    authorize(level, authorization, keys)
+}
+
+pub(in crate::api_server) fn authorize(
+    level: AuthLevel,
+    authorization: Option<&str>,
+    keys: &ApiKeys,
+) -> Decision {
     let required = match level {
         AuthLevel::AdminForce => match keys.admin_api_key.as_deref() {
             Some(key) => Some(key),

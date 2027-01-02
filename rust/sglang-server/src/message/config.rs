@@ -177,8 +177,7 @@ pub struct ServerArgs {
     /// next response event before ending with DEADLINE_EXCEEDED. `0` keeps
     /// the default, as the legacy gRPC bridge does.
     pub grpc_response_timeout_secs: u64,
-    /// `--api-key` / `--admin-api-key`, enforced on the HTTP routes as
-    /// Python's `add_api_key_middleware` enforces them.
+    /// Shared by the HTTP and native gRPC listeners.
     pub api_keys: ApiKeys,
     /// Log levels driving the access log — uvicorn runs at
     /// `log_level_http or log_level` (see [`Self::http_access_log_enabled`]).

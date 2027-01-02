@@ -1007,8 +1007,7 @@ impl SglangService for GrpcService {
         &self,
         _request: Request<api::GetHiCacheStorageRequest>,
     ) -> Result<Response<api::HiCacheStatus>, Status> {
-        // Unlike the admin-only HTTP route, this RPC takes no key, so the
-        // backend config (it can carry S3 keys) is not returned.
+        // The backend config can contain S3 credentials.
         let mut status = self.hicache_manager.status().await;
         if status.hicache_storage_backend_extra_config.is_some() {
             status.hicache_storage_backend_extra_config = Some("<redacted>".into());
@@ -1325,15 +1324,9 @@ impl SglangService for GrpcService {
     }
 }
 
-/// `--grpc-port` refuses `--admin-api-key` at startup, so a gRPC server never
-/// has the admin key attach and detach require; HTTP's Python message, which
-/// says to restart with one, would point gRPC callers at a refused flag.
-const HICACHE_GRPC_UNAVAILABLE: &str =
-    "HiCache attach/detach is not available over gRPC; use the HTTP endpoint with --admin-api-key.";
-
 fn hicache_status(error: HiCacheError) -> Status {
     match error {
-        HiCacheError::AdminKeyMissing => Status::failed_precondition(HICACHE_GRPC_UNAVAILABLE),
+        HiCacheError::AdminKeyMissing => Status::failed_precondition(error.to_string()),
         HiCacheError::Core(error) => native_api::status(error),
     }
 }
@@ -2178,7 +2171,10 @@ mod tests {
             .unwrap_err();
         for error in [attach, detach] {
             assert_eq!(error.code(), Code::FailedPrecondition);
-            assert_eq!(error.message(), super::HICACHE_GRPC_UNAVAILABLE);
+            assert_eq!(
+                error.message(),
+                crate::api_server::handlers::ADMIN_KEY_MISSING
+            );
         }
         assert!(h.intake_rx.is_empty());
 
