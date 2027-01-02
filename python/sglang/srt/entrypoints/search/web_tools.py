@@ -648,6 +648,10 @@ def append_web_tool_turn(
 def _truncate(text: str, max_chars: int) -> str:
     if len(text) <= max_chars:
         return text
+    # A negative slice end counts back from the end of the string, so caps
+    # below the ellipsis length would return almost the whole text instead.
+    if max_chars <= 3:
+        return text[:max_chars] if max_chars > 0 else ""
     return text[: max_chars - 3].rstrip() + "..."
 
 
