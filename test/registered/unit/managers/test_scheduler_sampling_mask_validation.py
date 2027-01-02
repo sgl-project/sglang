@@ -43,6 +43,7 @@ def _make_scheduler(
         vocab_size=128,
         token_id_vocab_size=token_id_vocab_size,
         hf_config=SimpleNamespace(architectures=None),
+        hf_text_config=SimpleNamespace(),
     )
     scheduler.transfer_backend = TransferBackend.MOONCAKE
     scheduler.server_args = SimpleNamespace(sampling_mask_max_tokens=64)
@@ -223,6 +224,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                     rid="r",
                     input_ids=array("q", [5, 6, 7]),
                     input_text="",
+                    input_embeds=None,
                     mm_inputs=None,
                     session_id=None,
                     session_params=SimpleNamespace(
