@@ -2334,7 +2334,16 @@ def maybe_remap_kv_scale_name(name: str, params_dict: dict) -> Optional[str]:
     }
     for quark_scale_name, sglang_scale_name in quark_scale_names.items():
         if name.endswith(quark_scale_name):
-            return name.replace(quark_scale_name, sglang_scale_name)
+            remapped_name = name.replace(quark_scale_name, sglang_scale_name)
+            if remapped_name not in params_dict:
+                print_warning_once(
+                    f"Found {quark_scale_name} in the checkpoint (e.g. {name}), "
+                    "but not found the expected name in the model "
+                    f"(e.g. {remapped_name}). {quark_scale_name} is "
+                    "not loaded."
+                )
+                return None
+            return remapped_name
 
     # If there were no matches, return the untouched param name
     return name
