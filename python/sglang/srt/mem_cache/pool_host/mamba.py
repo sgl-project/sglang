@@ -1168,17 +1168,22 @@ class MambaPoolHost(HostKVCache):
             restored = tensor_bytes.view(dtype=tensor.dtype).reshape(tensor.shape)
             tensor.copy_(restored)
 
+    def page_component_names(self) -> list[str]:
+        """Names of one page's storage objects, in get_page_buffer_meta() order.
+
+        Conv-only models have no temporal state, and stores reject empty objects.
+        """
+        names = ["temporal"] if self.temporal_state_elem_size > 0 else []
+        names += [f"conv_{i}" for i in range(len(self.conv_buffer))]
+        names += [f"side_{i}" for i in range(len(self.slot_state_buffers))]
+        return names
+
     def get_page_buffer_meta(self, indices):
         """Meta data for zero-copy storage I/O.
 
         Only page-first layouts are supported for mamba storage zero-copy because
         each page slot in temporal/conv buffers is directly addressable.
         """
-        if self.slot_state_device_tensors:
-            raise NotImplementedError(
-                "Mamba storage zero-copy does not carry registered slot side "
-                "states; use a whole-page storage backend."
-            )
         assert len(indices) % self.page_size == 0
         if self.layout not in ["page_first", "page_first_direct"]:
             raise ValueError(
@@ -1205,11 +1210,13 @@ class MambaPoolHost(HostKVCache):
             for i in range(len(self.conv_state_shapes))
         ]
 
+        side_rows = [
+            (buf.data_ptr(), buf[0].numel() * buf.element_size())
+            for buf in self.slot_state_buffers
+        ]
+
         for i in range(0, len(indices), self.page_size):
-            # Emit component pointers in stable order: temporal first (dropped
-            # for conv-only models with no ssm state), then conv_0..conv_n.
-            # _get_hybrid_page_component_keys drops the temporal key under the
-            # same condition, keeping keys and buffers aligned.
+            # Same components and order as page_component_names().
             if self.temporal_state_elem_size > 0:
                 temporal_ptr = (
                     temporal_base_ptr
@@ -1227,6 +1234,9 @@ class MambaPoolHost(HostKVCache):
                 )
                 ptr_list.append(conv_ptr)
                 element_size_list.append(conv_element_sizes[j])
+            for base_ptr, row_bytes in side_rows:
+                ptr_list.append(base_ptr + indices[i] * row_bytes)
+                element_size_list.append(self.page_size * row_bytes)
         return ptr_list, element_size_list
 
     def is_stride_page_aligned(self, page_size_bytes: int = 4096) -> bool:
