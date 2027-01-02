@@ -17,7 +17,8 @@ from __future__ import annotations
 import json
 import logging
 import random
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from dataclasses import field as dc_field
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterable, List, Optional
 
@@ -92,7 +93,7 @@ class ExpertLocationMetadata:
     # (layers, num_logical_experts)
     logical_to_rank_dispatch_physical_map: Optional[torch.Tensor]
     # dispatch algorithm -> int32 (map, replica count), built on first use by mega_gate_maps
-    _mega_gate_maps: dict = field(default_factory=dict, init=False, repr=False)
+    _mega_gate_maps: dict = dc_field(default_factory=dict, init=False, repr=False)
 
     # -------------------------------- properties ------------------------------------
 
@@ -203,6 +204,7 @@ class ExpertLocationMetadata:
         logical_count: torch.Tensor,
         *,
         use_flat_topology: bool = False,
+        prev_physical_to_logical_map: torch.Tensor | None = None,
     ):
         if not isinstance(logical_count, torch.Tensor):
             logical_count = torch.tensor(logical_count)
@@ -225,6 +227,7 @@ class ExpertLocationMetadata:
         physical_to_logical_map, logical_to_all_physical_map, expert_count = (
             eplb_algorithms.rebalance_experts(
                 tokens_per_expert=logical_count,
+                prev_physical_to_logical_map=prev_physical_to_logical_map,
                 num_physical_experts=num_physical_experts,
                 num_local_physical_experts=num_physical_experts // common["ep_size"],
                 num_groups=num_groups,
@@ -236,6 +239,11 @@ class ExpertLocationMetadata:
                 ),
             )
         )
+
+        if prev_physical_to_logical_map is not None and torch.equal(
+            physical_to_logical_map, prev_physical_to_logical_map
+        ):
+            return None
 
         return ExpertLocationMetadata._init_raw(
             ep_size=common["ep_size"],
@@ -255,6 +263,14 @@ class ExpertLocationMetadata:
 
         if model_config_for_expert_location is None:
             return None
+
+        if get_exec().moe.enable_eplb and get_exec().moe.eplb_algorithm == "covariance":
+            from sglang.srt.eplb.eplb_algorithms.covariance import validate_config
+
+            validate_config(
+                model_config_for_expert_location.num_logical_experts,
+                model_config_for_expert_location.num_groups,
+            )
 
         base_num_physical_experts = (
             model_config_for_expert_location.num_logical_experts

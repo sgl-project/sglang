@@ -77,6 +77,16 @@ class ExpertLocationUpdater:
             nnodes=topology_num_nodes,
             rank=rank,
         )
+        if get_exec().moe.enable_eplb and get_exec().moe.eplb_algorithm == "covariance":
+            from sglang.srt.eplb.expert_distribution import (
+                get_global_expert_distribution_recorder,
+            )
+
+            get_global_expert_distribution_recorder().permute_physical_counts(
+                update_layer_ids,
+                old_expert_location_metadata.physical_to_logical_map,
+                new_expert_location_metadata.physical_to_logical_map,
+            )
         old_expert_location_metadata.update(
             new_expert_location_metadata,
             update_layer_ids=update_layer_ids,

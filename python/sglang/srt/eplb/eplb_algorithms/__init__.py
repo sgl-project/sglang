@@ -13,7 +13,7 @@ class EplbAlgorithm(Enum):
     deepseek_vec_hierarchical = auto()
     elasticity_aware = auto()
     elasticity_aware_hierarchical = auto()
-    # TODO may have more algorithm later
+    covariance = auto()
 
 
 def rebalance_experts(
@@ -23,7 +23,20 @@ def rebalance_experts(
     num_groups: Optional[int],
     num_nodes: int,
     algorithm: EplbAlgorithm,
+    prev_physical_to_logical_map: torch.Tensor | None = None,
 ):
+    if algorithm == EplbAlgorithm.covariance:
+        from sglang.srt.eplb.eplb_algorithms import covariance
+
+        return covariance.rebalance_experts(
+            tokens_per_expert=tokens_per_expert,
+            num_physical_experts=num_physical_experts,
+            num_local_physical_experts=num_local_physical_experts,
+            num_groups=num_groups,
+            num_nodes=num_nodes,
+            prev_physical_to_logical_map=prev_physical_to_logical_map,
+        )
+
     if algorithm in [EplbAlgorithm.deepseek, EplbAlgorithm.deepseek_hierarchical]:
         return deepseek.rebalance_experts(
             weight=tokens_per_expert.sum(dim=0),
