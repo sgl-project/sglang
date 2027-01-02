@@ -614,6 +614,10 @@ for _op, _target in (
     )
 del _op, _target
 
+# Qwen4 DFlash2 on gfx950: the causal 8-row draft block extend (FP8 or BF16 prefix cache, split-KV, head_dim
+# 128) the Triton draft backend dispatches to by shape; registered for inventory.
+register_op("attention.dflash_causal_block_gfx950", KernelBackend.TRITON, spec.HIP_ONLY)
+
 # Muse Spark on gfx950 (MI355X): FlyDSL kernels of the same backends.
 for _mod, _fn in (
     # 8-token full-attention verify, one wave per KV head, exact BF16, split-KV
