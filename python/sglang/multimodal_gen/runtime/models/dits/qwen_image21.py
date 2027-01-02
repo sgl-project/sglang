@@ -8,8 +8,11 @@ from torch import nn
 
 from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
+    can_defer_npu_gated_residual,
     can_defer_qwen21_gated_residual,
     can_use_fused_layernorm_modulate,
+    can_use_npu_gated_resnorm,
+    can_use_npu_layernorm_modulate,
     can_use_qknorm_complex_rope_cuda,
     can_use_qwen21_gated_resnorm,
     can_use_xpu_layernorm_modulate,
@@ -18,6 +21,8 @@ from sglang.kernels.ops.diffusion import (
     fused_packed_silu_mul_bitexact,
     fused_silu_mul_bitexact,
     is_plain_layer_norm,
+    npu_gated_resnorm,
+    npu_layernorm_modulate,
     qknorm_complex_rope_cuda,
     qknorm_complex_rope_pack_,
     qwen21_gated_resnorm_output_only_raw,
@@ -391,6 +396,13 @@ def apply_modulation(x, norm, scale):
             sig=sig,
             logger=logger,
         )
+    elif (
+        _is_npu
+        and request_allows_lossless()
+        and is_plain_layer_norm(norm, x.shape[-1])
+        and can_use_npu_layernorm_modulate(x, scale, None)
+    ):
+        return npu_layernorm_modulate(x, scale, None, norm.eps)
     return norm(x) * (1 + scale)
 
 
@@ -412,6 +424,13 @@ def apply_gated_resnorm(residual, update, gate, norm, scale):
             equal=tensors_equal,
             logger=logger,
         )
+    if (
+        _is_npu
+        and request_allows_lossless()
+        and is_plain_layer_norm(norm, residual.shape[-1])
+        and can_use_npu_gated_resnorm(residual, update, gate, scale)
+    ):
+        return npu_gated_resnorm(residual, update, gate, scale, None, norm.eps)
     updated = residual_gate_add(residual, update, gate)
     return apply_modulation(updated, norm, scale), updated
 
@@ -431,6 +450,15 @@ def apply_gated_resnorm_output_only(residual, update, gate, norm, scale):
                 residual_gate_add(residual, update, gate), norm, scale
             ),
             logger=logger,
+        )
+    if (
+        _is_npu
+        and request_allows_lossless()
+        and is_plain_layer_norm(norm, residual.shape[-1])
+        and can_use_npu_gated_resnorm(residual, update, gate, scale)
+    ):
+        return npu_gated_resnorm(
+            residual, update, gate, scale, None, norm.eps, return_residual=False
         )
     return apply_modulation(residual_gate_add(residual, update, gate), norm, scale)
 
@@ -1211,10 +1239,16 @@ class QwenImage21TransformerBlock(nn.Module):
                 normed_mlp,
                 use_packed_bf16=use_packed_bf16_mlp,
             )
-            if (
-                defer_output_residual
-                and can_defer_qwen21_gated_residual(hidden_states, mlp_out, gate2)
-                and _GATED_RESNORM_FUSION.can_attempt_once()
+            if defer_output_residual and (
+                (
+                    can_defer_qwen21_gated_residual(hidden_states, mlp_out, gate2)
+                    and _GATED_RESNORM_FUSION.can_attempt_once()
+                )
+                or (
+                    _is_npu
+                    and request_allows_lossless()
+                    and can_defer_npu_gated_residual(hidden_states, mlp_out, gate2)
+                )
             ):
                 hidden_states = (hidden_states, mlp_out, gate2)
             else:
@@ -1381,8 +1415,8 @@ class QwenImage21Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin
     @staticmethod
     def _can_defer_block_boundary(blocks, norm_out) -> bool:
         if (
-            not _is_cuda
-            or get_tp_world_size() == 2
+            not (_is_cuda or _is_npu)
+            or (_is_cuda and get_tp_world_size() == 2)
             or torch.compiler.is_compiling()
             or nn.modules.module._global_forward_pre_hooks
             or nn.modules.module._global_forward_hooks

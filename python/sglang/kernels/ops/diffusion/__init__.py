@@ -95,6 +95,11 @@ _EXPORTS: dict[str, str] = {
     "can_use_xpu_layernorm_modulate": "norm.layernorm_modulate_xpu_triton",
     "xpu_gated_resnorm": "norm.layernorm_modulate_xpu_triton",
     "xpu_layernorm_modulate": "norm.layernorm_modulate_xpu_triton",
+    "can_defer_npu_gated_residual": "norm.layernorm_modulate_npu_triton",
+    "can_use_npu_gated_resnorm": "norm.layernorm_modulate_npu_triton",
+    "can_use_npu_layernorm_modulate": "norm.layernorm_modulate_npu_triton",
+    "npu_gated_resnorm": "norm.layernorm_modulate_npu_triton",
+    "npu_layernorm_modulate": "norm.layernorm_modulate_npu_triton",
     "rmsnorm_scale": "norm.native_bf16_rmsnorm_triton",
     "rmsnorm_tanh_residual": "norm.native_bf16_rmsnorm_triton",
     "norm_infer": "norm.norm_triton",
@@ -552,6 +557,18 @@ _register(
     op="norm_scale_shift",
 )
 _register("fused_layernorm_modulate", KernelBackend.KDA, op="layernorm_modulate")
+_register(
+    "npu_layernorm_modulate",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.NPU}),
+    op="layernorm_modulate",
+)
+_register(
+    "npu_gated_resnorm",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.NPU}),
+    op="gated_resnorm",
+)
 _register("fused_qk_head_layernorm", KernelBackend.KDA, op="qk_head_layernorm")
 _register("zimage_qk_rmsnorm_native", KernelBackend.TRITON, op="qk_rmsnorm_native")
 _register(
