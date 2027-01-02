@@ -138,6 +138,114 @@ async fn pd_generate_merges_prefill_input_logprobs() {
     }
 }
 
+#[tokio::test]
+async fn pd_generate_merges_prefill_prompt_top_logprobs() {
+    let p_nested = json!({"text": "a", "meta_info": {
+        "input_token_logprobs": [[null, 10, null], [-0.5, 11, null]],
+        "input_top_logprobs": [null, [[-0.5, 11, null], [-2.0, 12, null]]],
+        "input_token_ids_logprobs": [null, [[-0.5, 11, null]]]
+    }});
+    let d_nested = json!({"text": "ab", "meta_info": {
+        "input_token_logprobs": [],
+        "input_top_logprobs": [],
+        "input_token_ids_logprobs": [],
+        "output_token_logprobs": [[-0.1, 14, null], [-0.2, 15, null]],
+        "output_top_logprobs": [[[-0.1, 14, null]], [[-0.2, 15, null]]]
+    }});
+    let prefill = MockWorker::start_returning_error(StatusCode::OK, p_nested.clone()).await;
+    let decode = MockWorker::start_returning_error(StatusCode::OK, d_nested.clone()).await;
+    let app = radix_router(
+        &[
+            (&prefill, WorkerMode::Prefill),
+            (&decode, WorkerMode::Decode),
+        ],
+        HashTree::new(),
+    );
+    let body = json!({
+        "input_ids": [10, 11],
+        "sampling_params": {"max_new_tokens": 2},
+        "return_logprob": true,
+        "logprob_start_len": 0,
+        "top_logprobs_num": 2,
+        "token_ids_logprob": [11]
+    });
+    let res = send(&app, "POST", &body).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let response: Value = serde_json::from_slice(&collect_body(res.into_body()).await).unwrap();
+    assert_eq!(
+        response["meta_info"]["input_token_logprobs"],
+        p_nested["meta_info"]["input_token_logprobs"]
+    );
+    assert_eq!(
+        response["meta_info"]["input_top_logprobs"],
+        p_nested["meta_info"]["input_top_logprobs"]
+    );
+    assert_eq!(
+        response["meta_info"]["input_token_ids_logprobs"],
+        p_nested["meta_info"]["input_token_ids_logprobs"]
+    );
+    assert_eq!(
+        response["meta_info"]["output_top_logprobs"],
+        d_nested["meta_info"]["output_top_logprobs"]
+    );
+
+    let p_flat = json!({"text": "a", "meta_info": {
+        "input_token_logprobs": [[null, 10, null], [-0.5, 11, null]],
+        "input_top_logprobs_val_flat": [-0.5, -2.0],
+        "input_top_logprobs_idx_flat": [11, 12],
+        "input_top_logprobs_shape": [1, 2],
+        "input_top_logprobs_null_prefix": 1
+    }});
+    let d_flat = json!({"text": "ab", "meta_info": {
+        "input_token_logprobs": [],
+        "input_top_logprobs_val_flat": [],
+        "input_top_logprobs_idx_flat": [],
+        "input_top_logprobs_shape": [0, 2],
+        "input_top_logprobs_null_prefix": 0,
+        "output_top_logprobs": [[[-0.1, 14, null]], [[-0.2, 15, null]]]
+    }});
+    let prefill_flat = MockWorker::start_returning_error(StatusCode::OK, p_flat.clone()).await;
+    let decode_flat = MockWorker::start_returning_error(StatusCode::OK, d_flat.clone()).await;
+    let app_flat = radix_router(
+        &[
+            (&prefill_flat, WorkerMode::Prefill),
+            (&decode_flat, WorkerMode::Decode),
+        ],
+        HashTree::new(),
+    );
+    let body_flat = json!({
+        "input_ids": [10, 11],
+        "sampling_params": {"max_new_tokens": 2},
+        "return_logprob": true,
+        "logprob_start_len": 0,
+        "top_logprobs_num": 2,
+        "return_flat_raw_top_logprobs": true
+    });
+    let res = send(&app_flat, "POST", &body_flat).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let response: Value = serde_json::from_slice(&collect_body(res.into_body()).await).unwrap();
+    assert_eq!(
+        response["meta_info"]["input_top_logprobs_val_flat"],
+        p_flat["meta_info"]["input_top_logprobs_val_flat"]
+    );
+    assert_eq!(
+        response["meta_info"]["input_top_logprobs_idx_flat"],
+        p_flat["meta_info"]["input_top_logprobs_idx_flat"]
+    );
+    assert_eq!(
+        response["meta_info"]["input_top_logprobs_shape"],
+        json!([1, 2])
+    );
+    assert_eq!(
+        response["meta_info"]["input_top_logprobs_null_prefix"],
+        json!(1)
+    );
+    assert_eq!(
+        response["meta_info"]["output_top_logprobs"],
+        d_flat["meta_info"]["output_top_logprobs"]
+    );
+}
+
 fn routes(ids: &[i32]) -> String {
     BASE64_STANDARD.encode(
         ids.iter()
