@@ -571,6 +571,10 @@ class UnifiedTreeCoreInterface(ABC):
         for the KV-canary sweep."""
         ...
 
+    def replay_match_lru(self, node_id: NodeId) -> bool:
+        """Touch a previous ranking match, or decline and request a fresh match."""
+        return False
+
     @abstractmethod
     def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
         """Match a key; returns the device prefix length + boundary NodeIds."""
