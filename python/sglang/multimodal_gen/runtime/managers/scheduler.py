@@ -56,6 +56,9 @@ from sglang.multimodal_gen.runtime.ipc.cuda import (
 )
 from sglang.multimodal_gen.runtime.managers.cpu_worker import CPUWorker
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
+    PLACEMENT_STATUS_CACHE_HIT,
+)
 from sglang.multimodal_gen.runtime.managers.progress_reporter import (
     get_progress_reporter,
     init_progress_reporter,
@@ -320,9 +323,21 @@ class Scheduler(
         req = reqs[0]
         if not isinstance(self.worker, GPUWorker):
             return OutputBatch(error="auto residency requires a GPU worker")
+        if req.action == "check_cache":
+            result = self.worker.check_auto_residency_cache()
+            if (
+                isinstance(result.output, dict)
+                and result.output.get("status") == PLACEMENT_STATUS_CACHE_HIT
+            ):
+                self._finish_warmup_progress_bar()
+            return result
         if req.action == "rollback":
             return self.worker.rollback_auto_residency()
-        return self.worker.apply_auto_residency(validate_only=req.action == "validate")
+        if req.action in ("apply", "validate"):
+            return self.worker.apply_auto_residency(
+                validate_only=req.action == "validate"
+            )
+        return OutputBatch(error=f"Unknown auto residency action: {req.action!r}")
 
     def _handle_set_lora(self, reqs: List[Any]) -> OutputBatch:
         # TODO: return set status
