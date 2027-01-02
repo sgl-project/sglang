@@ -353,10 +353,10 @@ SAMPLES = {
     ),
     "inkling": _INKLING,
     "inkling2": _INKLING,
-    # Detokenized with spaces_between_special_tokens, the server default.
+    # internlm/Intern-S1-mini chat template writes the start markers adjacent.
     "interns1": Sample(
         calls=_json_calls(
-            "<|action_start|> <|plugin|>\n{json}<|action_end|>", args_key="parameters"
+            "<|action_start|><|plugin|>\n{json}<|action_end|>", args_key="parameters"
         ),
         separator="\n",
         special_tokens=("<|action_start|>", "<|plugin|>", "<|action_end|>"),
