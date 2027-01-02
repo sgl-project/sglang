@@ -104,6 +104,9 @@ class FlintSparseMoeBlock(Qwen3MoeSparseMoeBlock):
             reduce_results=False,
             prefix=add_prefix("shared_expert", prefix),
         )
+        # Narrow gate_up: keep the shared expert off the QuACK prefill GEMM (see
+        # Qwen2MoeSparseMoeBlock).
+        self.shared_expert.dual_gemm.disable()
 
     def _make_topk(
         self, config: FlintConfig, layer_id: int, norm_topk_prob: bool

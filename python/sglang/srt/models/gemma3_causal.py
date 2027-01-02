@@ -31,6 +31,7 @@ from transformers import (
 from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.hf_transformers.common import _resolve_local_or_cached_file
 from sglang.srt.layers.activation import GeluAndMul
+from sglang.srt.layers.dual_gemm import DualGemm
 from sglang.srt.layers.layernorm import Gemma3RMSNorm
 from sglang.srt.layers.linear import (
     MergedColumnParallelLinear,
@@ -108,6 +109,13 @@ class Gemma3MLP(nn.Module):
                 "`gelu_pytorch_tanh`."
             )
         self.act_fn = GeluAndMul()
+        self.dual_gemm = DualGemm(
+            self.gate_up_proj,
+            self.down_proj,
+            hidden_size,
+            prefill_only=True,
+            activation="geglu",
+        )
         self.prefix = prefix
         maybe_enable_geglu_fp4_quant_fusion(self)
 
@@ -115,11 +123,15 @@ class Gemma3MLP(nn.Module):
         self, x: torch.Tensor, output_tensor: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
         """``output_tensor``: optional caller-owned storage for down_proj's result."""
-        gate_up, _ = self.gate_up_proj(x)
-        if can_run_geglu_fp4_quant_fusion(self, gate_up):
-            x = gelu_tanh_and_mul_fp4_quant(self, gate_up)
+        choice = self.dual_gemm.select(x, self.gate_up_proj, self.act_fn)
+        if choice is not None:
+            x = self.dual_gemm(x, self.gate_up_proj, choice)
         else:
-            x = self.act_fn(gate_up)
+            gate_up, _ = self.gate_up_proj(x)
+            if can_run_geglu_fp4_quant_fusion(self, gate_up):
+                x = gelu_tanh_and_mul_fp4_quant(self, gate_up)
+            else:
+                x = self.act_fn(gate_up)
         # pass output_tensor only when given: LoRA-wrapped layers do not take it
         kwargs = {} if output_tensor is None else {"output_tensor": output_tensor}
         x, _ = self.down_proj(x, **kwargs)

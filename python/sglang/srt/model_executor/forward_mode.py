@@ -89,6 +89,13 @@ class ForwardMode(IntEnum):
             or (include_draft_extend_v2 and self == ForwardMode.DRAFT_EXTEND_V2)
         )
 
+    def is_prefill_cuda_graph(self):
+        """Modes the prefill CUDA graph runner may replay. It captures them as
+        EXTEND; TARGET_VERIFY is left to the decode runner or eager."""
+        return (
+            self.is_extend(include_draft_extend_v2=True) and not self.is_target_verify()
+        )
+
     def is_cuda_graph(self):
         return (
             self == ForwardMode.DECODE
