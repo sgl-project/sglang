@@ -9,6 +9,7 @@ from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.model_executor.model_runner_components import cuda_graph_setup
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -52,7 +53,7 @@ class TestSchedulerGracefulExit(CustomTestCase):
             patch.object(scheduler_module.os, "killpg"),
         ):
             scheduler_module.run_scheduler_process(
-                server_args=MagicMock(),
+                server_args=ServerArgs(model_path="dummy"),
                 port_args=MagicMock(),
                 gpu_id=0,
                 tp_rank=0,

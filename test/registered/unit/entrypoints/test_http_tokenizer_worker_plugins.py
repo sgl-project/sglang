@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from sglang.srt import plugins
-from sglang.srt.entrypoints import http_server
+from sglang.srt.entrypoints import engine, http_server
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -77,6 +77,34 @@ def test_http_tokenizer_worker_applies_plugins_before_worker_init(
     assert state.tokenizer_manager is worker
     assert worker.max_req_len == 32
     worker.set_startup_time.assert_called_once_with(1.0)
+
+
+def test_engine_attach_loads_plugins_before_worker_init(monkeypatch):
+    server_args = SimpleNamespace()
+    port_args = SimpleNamespace()
+    scheduler_info = {}
+    load_plugins = Mock()
+    monkeypatch.setattr(engine, "load_plugins", load_plugins)
+    monkeypatch.setattr(
+        engine,
+        "read_from_shared_memory",
+        lambda _: (port_args, server_args, scheduler_info),
+    )
+    monkeypatch.setattr(engine, "publish", Mock())
+    monkeypatch.setattr(engine.Engine, "_ensure_event_loop", Mock())
+    tokenizer_manager, template_manager = Mock(), Mock()
+
+    def init_tokenizer_worker(*args):
+        load_plugins.assert_called_once_with()
+        assert args == (server_args, port_args, scheduler_info)
+        return tokenizer_manager, template_manager
+
+    monkeypatch.setattr(
+        engine.Engine, "_init_tokenizer_worker", staticmethod(init_tokenizer_worker)
+    )
+
+    attached = engine.Engine.attach_tokenizer_worker(parent_pid=1)
+    assert attached.tokenizer_manager is tokenizer_manager
 
 
 class WorkerArgs:

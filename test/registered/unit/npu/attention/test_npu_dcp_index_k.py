@@ -41,9 +41,7 @@ class TestNpuDcpIndexK(unittest.TestCase):
             ),
         ):
             configurator = kv_cache_configurator.build_kv_cache_configurator(runner)
-            pool_class = configurator._hybrid_full_attention_pool_class(
-                mha_pool_class=object, mla_pool_class=object, dsa_pool_class=object
-            )
+            pool_class = configurator._hybrid_full_attention_pool_class()
             return pool_class(
                 size=256,
                 page_size=128,
