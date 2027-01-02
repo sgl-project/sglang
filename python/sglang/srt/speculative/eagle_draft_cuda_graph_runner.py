@@ -24,7 +24,11 @@ from sglang.srt.layers.dp_attention import (
     set_is_extend_in_batch,
 )
 from sglang.srt.managers.overlap_utils import spec_relay_bypass_enabled
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import (
+    ForwardBatch,
+    _dp_tp_moe_skips_pad_rows,
+    _model_skips_dp_pad_rows,
+)
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.input_buffers import ForwardInputBuffers
@@ -318,6 +322,15 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             global_num_tokens_for_logprob_gpu=global_num_tokens_for_logprob_gpu,
             dsa_seed_topk=dsa_seed_topk,
         )
+        self.dp_real_rows = (
+            torch.empty(self.attn_dp_size, dtype=torch.int64, device=self.device)
+            if self.require_mlp_tp_gather
+            and self.topk == 1
+            and self.captured_req_width == 1
+            and _dp_tp_moe_skips_pad_rows()
+            and _model_skips_dp_pad_rows(self.model_runner)
+            else None
+        )
         # Relay outputs survive other runners until the next draft consumes them.
         self.buffers.share_buffers(exclude=_relay_private_inputs())
         # Resolve the always-present graph dispatch before capture. Specialized
@@ -522,6 +535,8 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             )
             buffers.global_num_tokens_gpu.copy_(num_tokens_tensor)
             buffers.global_num_tokens_for_logprob_gpu.copy_(num_tokens_tensor)
+            if self.dp_real_rows is not None:
+                self.dp_real_rows.fill_(num_tokens)
             global_num_tokens = buffers.global_num_tokens_gpu
             global_num_tokens_for_logprob = buffers.global_num_tokens_for_logprob_gpu
         else:
@@ -573,6 +588,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             mrope_positions=mrope_positions,
             global_num_tokens_gpu=global_num_tokens,
             global_num_tokens_for_logprob_gpu=global_num_tokens_for_logprob,
+            dp_real_rows_gpu=self.dp_real_rows,
             dp_padding_mode=DpPaddingMode.get_default_mode_in_cuda_graph(),
             global_dp_buffer_len=global_dp_buffer_len,
             spec_algorithm=self.model_runner.spec_algorithm,
@@ -817,6 +833,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             buffers.global_num_tokens_for_logprob_gpu.fill_(
                 bs * self.captured_req_width
             )
+        self._set_dp_real_rows(forward_batch)
 
         # Save the raw seq_lens_sum; it is restored after replay. While the graph
         # runs it must reflect the padded fake rows (set below), since draft decode

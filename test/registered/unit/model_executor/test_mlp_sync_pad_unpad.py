@@ -561,20 +561,22 @@ class TestLazyMlpSyncGpuTransfers(CustomTestCase):
     def _make_fb(
         num_tokens: int = 2,
         *,
+        batch_size: int | None = None,
         forward_mode: ForwardMode = ForwardMode.DECODE,
         spec_info=None,
         is_extend_in_batch: bool = False,
     ) -> ForwardBatch:
+        bs = num_tokens if batch_size is None else batch_size
         return ForwardBatch(
             forward_mode=forward_mode,
-            batch_size=num_tokens,
+            batch_size=bs,
             input_ids=torch.arange(num_tokens, dtype=torch.int64),
-            req_pool_indices=torch.arange(num_tokens, dtype=torch.int64),
-            seq_lens=torch.full((num_tokens,), 4, dtype=torch.int64),
+            req_pool_indices=torch.arange(bs, dtype=torch.int64),
+            seq_lens=torch.full((bs,), 4, dtype=torch.int64),
             out_cache_loc=torch.arange(num_tokens, dtype=torch.int64),
-            seq_lens_sum=4 * num_tokens,
+            seq_lens_sum=4 * bs,
             positions=torch.arange(num_tokens, dtype=torch.int64),
-            seq_lens_cpu=torch.full((num_tokens,), 4, dtype=torch.int64),
+            seq_lens_cpu=torch.full((bs,), 4, dtype=torch.int64),
             spec_info=spec_info,
             is_extend_in_batch=is_extend_in_batch,
         )
@@ -914,6 +916,126 @@ class TestLazyMlpSyncGpuTransfers(CustomTestCase):
                     self.assertEqual(
                         fb.global_num_tokens_for_logprob_gpu.tolist(), [2, 0, 1, 1]
                     )
+
+    def test_prepare_mlp_sync_batch_populates_dp_real_rows_on_spec_verify(self):
+        spec_info = SimpleNamespace(
+            num_tokens_per_req=4,
+            num_tokens_for_logprob_per_req=4,
+            is_draft_input=lambda: False,
+            pad_batch=lambda *_a, **_kw: None,
+        )
+        fb = self._make_fb(
+            num_tokens=8,
+            batch_size=2,
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            spec_info=spec_info,
+        )
+        fb.init_mlp_sync_metadata(
+            self._make_batch([2, 0, 4, 3], [2, 0, 4, 3]), torch.device("cpu")
+        )
+        self._run_prepare(fb, kernel_writes=True, skip_dp_pad_rows=True)
+        self.assertEqual(fb.global_num_tokens_cpu, [16, 16, 16, 16])
+        self.assertEqual(fb.dp_real_rows_gpu.tolist(), [8, 0, 16, 12])
+
+        # Compact ragged verify has variable per-request widths, so it keeps
+        # dp_real_rows_gpu unset.
+        fb_ragged = self._make_fb(
+            num_tokens=8,
+            batch_size=2,
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            spec_info=spec_info,
+        )
+        fb_ragged.ragged_verify_layout = SimpleNamespace(graph_num_tokens=16)
+        fb_ragged.init_mlp_sync_metadata(
+            self._make_batch([2, 0, 4, 3], [2, 0, 4, 3]), torch.device("cpu")
+        )
+        self._run_prepare(fb_ragged, kernel_writes=True, skip_dp_pad_rows=True)
+        self.assertIsNone(fb_ragged.dp_real_rows_gpu)
+
+    def test_dp_tp_moe_skips_pad_rows_ep_standard_dispatcher(self):
+        from sglang.srt.layers.moe.utils import MoeRunnerBackend
+        from sglang.srt.model_executor import forward_batch_info as fbi
+
+        cases = [
+            (1, MoeRunnerBackend.AUTO, False, False, True),
+            (4, MoeRunnerBackend.TRITON, False, False, True),
+            (4, MoeRunnerBackend.FLASHINFER_MXFP4, False, False, True),
+            (4, MoeRunnerBackend.FLASHINFER_CUTLASS, False, False, True),
+            (4, MoeRunnerBackend.AUTO, True, False, True),
+            (4, MoeRunnerBackend.AUTO, False, False, False),
+            (4, MoeRunnerBackend.FLASHINFER_CUTEDSL, True, False, False),
+            (4, MoeRunnerBackend.FLASHINFER_MXFP4, True, True, False),
+        ]
+        for ep_size, backend, sm120, scattered, expected in cases:
+            with (
+                self.subTest(
+                    ep_size=ep_size,
+                    backend=backend,
+                    sm120=sm120,
+                    scattered=scattered,
+                ),
+                get_parallel().override(
+                    tp_size=4,
+                    attn_dp_size=4,
+                    attn_tp_size=1,
+                    attn_cp_size=1,
+                    moe_ep_size=ep_size,
+                    moe_tp_size=4 // ep_size,
+                    moe_dp_size=1,
+                ),
+                patch.object(fbi, "_is_cuda", True),
+                patch.object(fbi, "world_dp_gather_enabled", return_value=False),
+                patch(
+                    "sglang.srt.layers.moe.utils.is_moe_input_scattered_across_dp_ranks",
+                    return_value=scattered,
+                ),
+                patch(
+                    "sglang.srt.layers.moe.utils.get_moe_runner_backend",
+                    return_value=backend,
+                ),
+                patch(
+                    "sglang.srt.utils.device.is_sm120",
+                    return_value=sm120,
+                ),
+            ):
+                self.assertEqual(fbi._dp_tp_moe_skips_pad_rows(), expected)
+
+        # Target and draft runners in the same process may bind different MoE
+        # backends; switching roles in either order must not leak cached state.
+        for order in (
+            (
+                (MoeRunnerBackend.FLASHINFER_CUTLASS, True),
+                (MoeRunnerBackend.FLASHINFER_CUTEDSL, False),
+            ),
+            (
+                (MoeRunnerBackend.FLASHINFER_CUTEDSL, False),
+                (MoeRunnerBackend.FLASHINFER_CUTLASS, True),
+            ),
+        ):
+            with (
+                get_parallel().override(
+                    tp_size=4,
+                    attn_dp_size=4,
+                    attn_tp_size=1,
+                    attn_cp_size=1,
+                    moe_ep_size=4,
+                    moe_tp_size=1,
+                    moe_dp_size=1,
+                ),
+                patch.object(fbi, "_is_cuda", True),
+                patch.object(fbi, "world_dp_gather_enabled", return_value=False),
+                patch(
+                    "sglang.srt.layers.moe.utils.is_moe_input_scattered_across_dp_ranks",
+                    return_value=False,
+                ),
+                patch("sglang.srt.utils.device.is_sm120", return_value=False),
+            ):
+                for backend, expected in order:
+                    with patch(
+                        "sglang.srt.layers.moe.utils.get_moe_runner_backend",
+                        return_value=backend,
+                    ):
+                        self.assertEqual(fbi._dp_tp_moe_skips_pad_rows(), expected)
 
 
 if __name__ == "__main__":

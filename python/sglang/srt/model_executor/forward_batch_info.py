@@ -2260,7 +2260,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         if (
             dp_padding_mode.is_max_len()
             and not self.is_extend_in_batch
-            and self.spec_info is None
+            and self.ragged_verify_layout is None
             and _dp_tp_moe_skips_pad_rows()
             and _model_skips_dp_pad_rows(model_runner)
         ):
@@ -2632,13 +2632,31 @@ def enable_num_token_non_padded():
     return _dp_tp_moe_masks_pad_rows()
 
 
-@lru_cache(maxsize=1)
-def _dp_tp_moe_skips_pad_rows() -> bool:
-    """CUDA: route the padding rows of a MAX_LEN decode DP gather to no expert.
+def _ep_standard_moe_skips_pad_rows() -> bool:
+    """Whether StandardDispatcher EP runners honor the ``-1`` drop sentinel."""
+    from sglang.srt.layers.moe.token_dispatcher.standard import (
+        _keeps_global_expert_ids,
+    )
+    from sglang.srt.layers.moe.utils import get_moe_runner_backend
+    from sglang.srt.utils.device import is_sm120
 
-    DP attention + TP MoE gathers every rank's whole padded slot, and the router
-    would send each padding row to experts like a real token. Covers the layout
-    where each DP rank owns one contiguous slot of the gathered buffer.
+    backend = get_moe_runner_backend()
+    if backend.is_auto():
+        return is_sm120()
+    return (
+        not _keeps_global_expert_ids(backend)
+        or backend.is_flashinfer_cutlass()
+        or backend.is_flashinfer_mxfp4()
+        or backend.is_flashinfer_trtllm_routed()
+    )
+
+
+def _dp_tp_moe_skips_pad_rows() -> bool:
+    """CUDA: route the padding rows of a MAX_LEN DP gather to no expert.
+
+    DP attention + gathered MoE gathers every rank's whole padded slot, and the
+    router would send each padding row to experts like a real token. Covers the
+    layout where each DP rank owns one contiguous slot of the gathered buffer.
     """
     from sglang.srt.layers.moe.utils import is_moe_input_scattered_across_dp_ranks
 
@@ -2648,7 +2666,7 @@ def _dp_tp_moe_skips_pad_rows() -> bool:
         and parallel.attn_dp_size > 1
         and parallel.attn_tp_size == 1
         and parallel.attn_cp_size == 1
-        and parallel.moe_ep_size == 1
+        and (parallel.moe_ep_size == 1 or _ep_standard_moe_skips_pad_rows())
         and not is_moe_input_scattered_across_dp_ranks()
         and not world_dp_gather_enabled()
         and not get_exec().overlap.enable_two_batch_overlap

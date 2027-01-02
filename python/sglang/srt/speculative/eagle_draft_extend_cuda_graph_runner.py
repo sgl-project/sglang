@@ -25,7 +25,11 @@ from sglang.srt.layers.dp_attention import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.overlap_utils import spec_relay_bypass_enabled
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import (
+    ForwardBatch,
+    _dp_tp_moe_skips_pad_rows,
+    _model_skips_dp_pad_rows,
+)
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.input_buffers import ForwardInputBuffers
@@ -335,6 +339,13 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             dsa_seed_topk_capture=dsa_seed_topk_capture,
             vocab_shard_topk_index=vocab_shard_topk_index,
         )
+        self.dp_real_rows = (
+            torch.empty(self.attn_dp_size, dtype=torch.int64, device=self.device)
+            if self.require_mlp_tp_gather
+            and _dp_tp_moe_skips_pad_rows()
+            and _model_skips_dp_pad_rows(self.model_runner)
+            else None
+        )
         # The values depend on captured_req_width, while adaptive speculative
         # decoding owns multiple runners whose select_index buffers all have
         # shape [max_bs]. Sharing by field name and shape would alias those
@@ -612,6 +623,8 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                     device=buffers.input_ids.device,
                 )
             )
+            if self.dp_real_rows is not None:
+                self.dp_real_rows.fill_(num_tokens)
         else:
             global_dp_buffer_len = None
 
@@ -644,6 +657,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             global_num_tokens_gpu=buffers.global_num_tokens_gpu,
             global_num_tokens_for_logprob_cpu=global_num_tokens_for_logprob_cpu,
             global_num_tokens_for_logprob_gpu=buffers.global_num_tokens_for_logprob_gpu,
+            dp_real_rows_gpu=self.dp_real_rows,
             dp_padding_mode=DpPaddingMode.get_default_mode_in_cuda_graph(),
             global_dp_buffer_len=global_dp_buffer_len,
             spec_algorithm=self.model_runner.spec_algorithm,
@@ -827,6 +841,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         if self.require_gathered_buffer:
             buffers.global_num_tokens_gpu.fill_(bs * self.captured_req_width)
             buffers.global_num_tokens_for_logprob_gpu.fill_(bs)
+        self._set_dp_real_rows(forward_batch)
 
         if forward_batch.seq_lens_cpu is not None:
             if bs != raw_bs:
