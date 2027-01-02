@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Triton and FlashMLA SM100 sparse MQA kernels must match FP32 attention on BF16 and 528B FP8 rows."""
+"""Triton, FlashMLA SM100 and gfx950 sparse MQA kernels must match FP32 attention on BF16 and 528B FP8 rows."""
 
 import functools
 import sys
@@ -8,6 +8,9 @@ import unittest
 import pytest
 import torch
 
+from sglang.kernels.ops.attention.dsa.sparse_mqa_prefill_gfx950 import (
+    sparse_mqa_prefill_gfx950,
+)
 from sglang.kernels.ops.attention.dsa.triton_sparse_mqa import (
     triton_sparse_mqa_fp8_fwd,
     triton_sparse_mqa_fwd,
@@ -15,10 +18,12 @@ from sglang.kernels.ops.attention.dsa.triton_sparse_mqa import (
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
     quantize_k_cache_separate,
 )
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.srt.utils import is_gfx95_supported
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+register_amd_ci(est_time=30, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
 
 HEAD_DIM, TOPK = 256, 2048
 
@@ -105,6 +110,26 @@ class TestSparseMqa(CustomTestCase):
                 self._check(
                     fp8_fn, fp8_rows, fp8_values, q, indices, lengths, f"{name} fp8"
                 )
+
+    @unittest.skipUnless(is_gfx95_supported(), "gfx950 kernel")
+    def test_gfx950_prefill_matches_reference(self):
+        """Unused slots must not pass on the NaN in cache row 0; a row without slots gives 0."""
+        scale = HEAD_DIM**-0.5
+        for heads in (16, 32):
+            q, kv, indices, lengths = self._case(heads=heads, seed=heads)
+            kv[0] = torch.nan
+            indices[indices == 0] = -1
+            lengths[5] = 0
+            args = q, kv.unsqueeze(1), indices.unsqueeze(1)
+            out = torch.empty_like(q)
+            stats = torch.empty((2, *q.shape[:2]), device="cuda")
+            sparse_mqa_prefill_gfx950(*args, lengths, scale, out, *stats)
+            ref = _reference(q, kv.float(), indices, lengths.tolist(), scale)
+            self.assertLess(((out.float() - ref).norm() / ref.norm()).item(), 1e-2)
+            triton = triton_sparse_mqa_fwd(*args, scale, None, lengths, num_splits=1)
+            torch.testing.assert_close(
+                stats, torch.stack(triton[1:]), rtol=0, atol=1e-2
+            )
 
 
 if __name__ == "__main__":
