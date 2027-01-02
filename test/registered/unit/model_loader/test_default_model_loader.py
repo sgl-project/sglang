@@ -2,7 +2,7 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from itertools import product
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -68,6 +68,85 @@ class TestDefaultCheckpointSelection(CustomTestCase):
 
     def test_ordinary_load_does_not_read_unused_shards(self):
         self._assert_only_draft_weight_loaded()
+
+    def test_sparse_reads_skip_unused_tensors_in_mixed_shards(self):
+        """Neither mmap reader should touch experts sharing a projection's shard."""
+        safetensors.torch.save_file(
+            {"draft.weight": torch.tensor([2.0]), "expert.weight": torch.ones(8)},
+            self.files[1],
+        )
+        self.model.filter_safetensors_by_name = True
+        safe_open = safetensors.safe_open
+
+        @contextmanager
+        def checked_open(*args, **kwargs):
+            with safe_open(*args, **kwargs) as reader:
+
+                def get_tensor(name):
+                    self.assertEqual(name, "draft.weight")
+                    return reader.get_tensor(name)
+
+                yield SimpleNamespace(keys=reader.keys, get_tensor=get_tensor)
+
+        settings = SimpleNamespace(
+            weight_loader_disable_mmap=False,
+            weight_loader_prefetch_checkpoints=True,
+            weight_loader_prefetch_num_threads=1,
+            weight_loader_drop_cache_after_load=False,
+        )
+        with (
+            patch.object(loader_mod, "get_model", return_value=settings),
+            patch.object(safetensors, "safe_open", checked_open),
+            patch.object(
+                loader_mod, "should_auto_prefetch_checkpoints", return_value=True
+            ),
+            patch(
+                "sglang.srt.model_loader.weight_utils._prefetch_all_checkpoints",
+                side_effect=AssertionError("unexpected whole-shard prefetch"),
+            ),
+        ):
+            (resolved,) = self.loader.resolve_model_weights(self.config, self.model)
+            self.assertEqual(resolved.weight_files, (self.files[1],))
+            for threaded, pre_resolved, prefetch in product(
+                (True, False), (True, False), (True, None)
+            ):
+                with self.subTest(
+                    threaded=threaded, pre_resolved=pre_resolved, prefetch=prefetch
+                ):
+                    settings.weight_loader_prefetch_checkpoints = prefetch
+                    self.loader.load_config.model_loader_extra_config[
+                        "enable_multithread_load"
+                    ] = threaded
+                    weights = dict(
+                        self.loader._get_weights_iterator(
+                            resolved.source,
+                            resolved_source=resolved if pre_resolved else None,
+                            startup_prefetch_started=pre_resolved,
+                        )
+                    )
+                    torch.testing.assert_close(
+                        weights, {"draft.weight": torch.tensor([2.0])}
+                    )
+            settings.weight_loader_disable_mmap = True
+            with self.assertRaisesRegex(ValueError, "mmap safetensors"):
+                list(self.loader._get_all_weights(self.config, self.model))
+
+    def test_startup_prefetch_skips_only_sparse_sources(self):
+        self.model.filter_safetensors_by_name = True
+        self.model.secondary_weights = [
+            DefaultModelLoader.Source(
+                self.folder,
+                None,
+                is_unused_weight=lambda name: name.startswith("draft."),
+            )
+        ]
+        resolved = self.loader.resolve_model_weights(self.config, self.model)
+        with patch.object(loader_mod, "_prefetch_all_checkpoints") as prefetch:
+            self.loader.start_checkpoint_prefetch(resolved, num_threads=1)
+        self.assertEqual(
+            [s.weight_files for s in resolved], [(self.files[1],), (self.files[0],)]
+        )
+        prefetch.assert_called_once_with([self.files[0]], num_threads=1)
 
     def test_resolution_filters_before_startup_prefetch(self):
         resolved = self.loader.resolve_model_weights(self.config, self.model)
