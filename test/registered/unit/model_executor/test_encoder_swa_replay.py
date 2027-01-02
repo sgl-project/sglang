@@ -11,6 +11,7 @@ import torch
 from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
     late_layer_tail_layout,
 )
+from sglang.srt.arg_groups import deepseek_v4_hook
 from sglang.srt.distributed import parallel_state
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.layers.attention.deepseek_v4_backend import (
@@ -19,6 +20,7 @@ from sglang.srt.layers.attention.deepseek_v4_backend import (
     DSV4AttnMetadata,
 )
 from sglang.srt.layers.attention.dsv4.late_layer_tail import late_layer_whole_extend
+from sglang.srt.layers.cp.interleave import InterleaveContextParallelMetadata
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.mm_utils import pad_mm_tokens
 from sglang.srt.managers.req import Req
@@ -41,6 +43,7 @@ from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -579,6 +582,123 @@ class TestFoldedReplayUnderPrefillGraph(CustomTestCase):
         torch.testing.assert_close(raw, fb.out_cache_loc)
 
 
+class TestFoldedReplayUnderCP(CustomTestCase):
+    def test_uneven_cp_queries_do_not_commit_padding_or_shard_window_writes(self):
+        """CP8 has padded per-rank queries but gathers only real global KV rows.
+
+        The folded hits must keep the same request floors and ring commits as
+        CP1. A padding row may neither enter the ring nor acquire a write slot
+        in the gathered KV stream.
+        """
+        fx = _Fixture()
+        cp_size = 8
+        full = _extend_batch(fx)
+        live = full.out_cache_loc.numel()
+        padded = -(-live // cp_size) * cp_size
+        self.assertGreater(padded, live)
+        full.attn_cp_metadata = InterleaveContextParallelMetadata(
+            per_rank_actual_token=[padded // cp_size] * cp_size,
+            max_rank_len=[padded // cp_size] * cp_size,
+            total_seq_lens=live,
+            bs=full.batch_size,
+            per_rank_logical_token=[
+                len(range(rank, live, cp_size)) for rank in range(cp_size)
+            ],
+        )
+        expected = _build_metadata(
+            fx, _extend_batch(fx)
+        ).core_attn_metadata.request_window_layout
+        for rank in (0, cp_size - 1):
+            with (
+                self.subTest(rank=rank),
+                patch(
+                    "sglang.srt.layers.attention.deepseek_v4_backend.is_cp_active",
+                    return_value=True,
+                ),
+                patch(
+                    "sglang.srt.layers.attention.deepseek_v4_backend.get_parallel",
+                    return_value=SimpleNamespace(
+                        attn_cp_size=cp_size, attn_cp_rank=rank
+                    ),
+                ),
+            ):
+                core = _build_metadata(fx, full).core_attn_metadata
+            layout = core.request_window_layout
+            self.assertEqual(layout.pos.numel(), padded)
+            for field in (
+                "pos",
+                "req",
+                "write_loc",
+                "indices",
+                "lengths",
+                "commit_mask",
+            ):
+                torch.testing.assert_close(
+                    getattr(layout, field)[:live], getattr(expected, field)
+                )
+            self.assertFalse(bool(layout.commit_mask[live:].any()))
+            self.assertTrue(bool((layout.indices[live:] == -1).all()))
+            torch.testing.assert_close(core.swa_out_cache_loc, expected.write_loc)
+            torch.testing.assert_close(
+                core.swa_topk_lengths, layout.lengths[rank::cp_size]
+            )
+            torch.testing.assert_close(
+                core.swa_page_indices, layout.indices[rank::cp_size]
+            )
+
+    def test_compact_cp_tail_keeps_global_write_layout_and_local_queries(self):
+        """Decoder replay pads compact rank shards independently of the tail's
+        global order; padding must never become a request-window commit."""
+        fx = _Fixture()
+        full = _extend_batch(fx)
+        full.capture_hidden_mode = CaptureHiddenMode.NULL
+        full.return_logprob = False
+        backend = _backend(fx)
+        core_module = "sglang.srt.layers.attention.deepseek_v4_backend"
+        with (
+            patch.object(DSV4AttnMetadata, "init_compression_metadata"),
+            patch.object(DSV4AttnMetadata, "init_flashmla_related"),
+        ):
+            reference = backend._build_late_layer_tail_metadata(full)
+            expected = reference.core_attn_metadata.request_window_layout
+            for rank in (0, 7):
+                with (
+                    self.subTest(rank=rank),
+                    patch(f"{core_module}.is_cp_active", return_value=True),
+                    patch(
+                        f"{core_module}.get_parallel",
+                        return_value=SimpleNamespace(attn_cp_size=8, attn_cp_rank=rank),
+                    ),
+                ):
+                    actual = backend._build_late_layer_tail_metadata(full)
+                layout = actual.core_attn_metadata.request_window_layout
+                tail = actual.late_layer_tail
+                live = sum(tail.extend_seq_lens_cpu)
+                self.assertGreater(layout.pos.numel(), live)
+                torch.testing.assert_close(
+                    layout.commit_mask[:live], expected.commit_mask
+                )
+                self.assertFalse(bool(layout.commit_mask[live:].any()))
+                torch.testing.assert_close(tail.swa_out_cache_loc, expected.write_loc)
+                torch.testing.assert_close(
+                    actual.core_attn_metadata.swa_out_cache_loc, expected.write_loc
+                )
+                torch.testing.assert_close(
+                    actual.core_attn_metadata.swa_page_indices,
+                    layout.indices[tail.cp_metadata.local_index],
+                )
+                torch.testing.assert_close(
+                    actual.core_attn_metadata.swa_topk_lengths,
+                    layout.lengths[tail.cp_metadata.local_index],
+                )
+                backend.forward_metadata = actual
+                backend.pre_kv_store_hook = None
+                backend.token_to_kv_pool.request_window.activate = MagicMock()
+                torch.testing.assert_close(
+                    backend.get_swa_out_cache_loc(full), expected.write_loc
+                )
+
+
 class TestFoldMlpSync(CustomTestCase):
     """Pure TP that still syncs the MLP (e.g. TP4 with --moe-dense-tp-size 1)."""
 
@@ -710,6 +830,23 @@ class TestFoldMlpSync(CustomTestCase):
         )
         # One sampled row per replayed request, as the scheduler would count it.
         self.assertEqual(fb.global_num_tokens_for_logprob_cpu, [2])
+
+
+class TestEncoderReplayChunkFloor(CustomTestCase):
+    def _validate(self, chunked_prefill_size):
+        args = ServerArgs(
+            model_path="local-deepseek-v41",
+            enable_encoder_swa_bounded_replay=True,
+            max_running_requests=8,
+            chunked_prefill_size=chunked_prefill_size,
+            page_size=256,
+        )
+        deepseek_v4_hook.validate_deepseek_v41_encoder_replay_budget(args)
+
+    def test_chunk_holds_the_replay_rows_and_a_page(self):
+        self._validate(384)
+        with self.assertRaisesRegex(ValueError, "at least 384 chunked prefill"):
+            self._validate(383)
 
 
 if __name__ == "__main__":
