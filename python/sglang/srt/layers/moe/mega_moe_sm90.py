@@ -98,6 +98,32 @@ def _interleave_l1_weight_only(weight: torch.Tensor, gran: int = 8) -> torch.Ten
     return torch.stack([gate, up], dim=2).reshape(num_groups, n, *rest)
 
 
+def _pack_sm90_fp8_gate_up(weight: torch.Tensor) -> torch.Tensor:
+    # Only the post-load owner may overwrite the unpermuted weight.
+    experts, rows, hidden = weight.shape
+    chunk = 8
+    if (
+        not weight.is_cuda
+        or weight.dtype != torch.float8_e4m3fn
+        or not weight.is_contiguous()
+        or weight.storage_offset() != 0
+        or experts <= chunk
+        or rows % 16
+        or hidden % 512
+        or rows * hidden < 2 * 1024**2
+    ):
+        return _interleave_l1_weight_only(weight)
+
+    # Move eight FP8 bytes per word without converting or rounding them.
+    blocks = weight.view(torch.int64).view(experts, 2, rows // 16, hidden)
+    scratch = blocks.new_empty((chunk, rows // 16, 2, hidden))
+    for part in blocks.split(chunk):
+        buf = scratch[: part.size(0)]
+        buf.copy_(part.transpose(1, 2))
+        part.copy_(buf.view_as(part))
+    return weight
+
+
 def build_sm90_mega_moe_experts_weights(experts) -> None:
     if getattr(experts, "_mega_moe_weights_built", False):
         return
@@ -138,8 +164,7 @@ def build_sm90_mega_moe_experts_weights(experts) -> None:
         f"expected {expected_k_groups_2} (k2={k2}, group_k={scale_group_k})"
     )
 
-    w13_interleaved = _interleave_l1_weight_only(w13)
-    experts.w13_weight.data = w13_interleaved
+    experts.w13_weight.data = _pack_sm90_fp8_gate_up(w13)
     experts.mega_l1_weights = (
         experts.w13_weight.data,
         experts.w13_weight_scale_inv.data,
