@@ -8,7 +8,7 @@ from sglang.multimodal_gen.configs.sample.krea2 import Krea2SamplingParams
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime.entrypoints.openai import utils as openai_utils
-from sglang.multimodal_gen.runtime.warmup_request_builder import build_warmup_reqs
+from sglang.multimodal_gen.runtime.warmup.request_builder import build_warmup_reqs
 
 
 def _server_args(pipeline_config):
@@ -76,7 +76,7 @@ def test_http_size_aligns_to_the_patch_grid(fields, expected):
 def test_warmup_resolution_aligns_to_the_patch_grid():
     server_args = _server_args(Krea2PipelineConfig())
     with patch(
-        "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+        "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
         return_value=Krea2SamplingParams(),
     ):
         reqs = build_warmup_reqs(

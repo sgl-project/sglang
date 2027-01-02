@@ -23,7 +23,10 @@ from sglang.srt.configs.nemotron_decision import (
     load_nemotron_decision_config,
     nemotron_decision_attention_layout,
 )
-from sglang.srt.entrypoints.systemone.nemotron_decision import NemotronDecisionEncoder
+from sglang.srt.entrypoints.systemone.nemotron_decision import (
+    NemotronDecisionEncoder,
+    _RequestCache,
+)
 from sglang.srt.runtime_context import get_context, override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -84,7 +87,7 @@ class TestNemotronDecisionEncoding(CustomTestCase):
 
     def _assert_cached_content_matches_full_encoding(self, encoder, contents):
         expected = [encoder._encode_content(content) for content in contents]
-        cache = {}
+        cache = _RequestCache()
         actual = [
             encoder._encode_content(content, prefix_cache=cache) for content in contents
         ]
@@ -328,6 +331,54 @@ class TestNemotronDecisionEncoding(CustomTestCase):
         )
         with self.assertRaisesRegex(ValueError, "input token limit"):
             pack_decision_prompts(prompts, len(prompts[0]) - 1, prefix)
+
+    def test_packed_reads_respect_the_candidate_budget(self):
+        """Count shared labels per question and preserve score order across reads."""
+        from sglang.srt.entrypoints.systemone.nemotron_packing import (
+            score_packed_decisions,
+        )
+
+        async def generate_request(batch, request):
+            indices = [batch.input_ids[pos] for pos in batch.token_indices_to_pool]
+            reads.append(sum(widths[i] for i in indices))
+            yield {
+                "meta_info": {
+                    "prompt_tokens": len(batch.input_ids),
+                    "input_token_ids_logprobs": [
+                        [(-i - token, token) for token in batch.token_ids_logprob]
+                        for i in indices
+                    ],
+                }
+            }
+
+        self.enterContext(get_context().override_server_args(max_prefill_tokens=4096))
+        manager = SimpleNamespace(
+            max_req_input_len=4096, generate_request=generate_request
+        )
+        encoder = SimpleNamespace(
+            max_prompt_tokens=4096, metadata={"max_candidates_per_read": 1024}
+        )
+        for widths, expected in (
+            ([20] * 51 + [5], [1020, 5]),
+            ([5] + [20] * 51, [1005, 20]),
+        ):
+            with self.subTest(expected=expected):
+                reads = []
+                result = asyncio.run(
+                    score_packed_decisions(
+                        manager,
+                        encoder,
+                        [[100, i] for i in range(len(widths))],
+                        [list(range(width)) for width in widths],
+                        request=None,
+                        shared_prefix=[100],
+                    )
+                )
+                self.assertEqual(reads, expected)
+                self.assertEqual([len(row) for row in result.scores], widths)
+                self.assertEqual(
+                    [-row[0] for row in result.token_logprobs], list(range(len(widths)))
+                )
 
     def test_packing_rejects_a_mismatched_boundary_instead_of_falling_back(self):
         from sglang.srt.entrypoints.systemone.nemotron_packing import (
@@ -791,7 +842,7 @@ class TestNemotronDecisionEncoding(CustomTestCase):
                 "rating": {
                     "type": "score",
                     "instructions": "Rate the match.",
-                    "criteria": ["low", "high"],
+                    "criteria": [1 << 80, "high"],
                 },
                 "present": {"type": "noul", "instructions": "Is Paris present?"},
             },
@@ -837,7 +888,8 @@ class TestNemotronDecisionEncoding(CustomTestCase):
             with self.subTest(question=question_id):
                 self.assertAlmostEqual(answers[question_id]["x_label_mass"], mass)
 
-        request.questions["rating"].criteria[0] = 1 << 80
+        self.assertEqual(answers["rating"]["legend"]["0"], 1 << 80)
+        request.questions["rating"].criteria[1] = "\ud800"
         adapted, processed = handler._convert_to_internal_request(request)
         with self.assertRaisesRegex(
             ValueError, "question 'rating': a level cannot be returned in the legend"

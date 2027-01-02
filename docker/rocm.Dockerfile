@@ -73,7 +73,7 @@ ENV BUILD_TRITON="0"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="09497204a230a265b419f27965563ed5325c9562"
+ENV AITER_COMMIT_DEFAULT="a889e06685e7ecb13cb1d57d416f6f2dd1d34652"
 
 # ===============================
 # Base image 942 with rocm720 and args
@@ -97,7 +97,7 @@ ENV BUILD_TRITON="1"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="09497204a230a265b419f27965563ed5325c9562"
+ENV AITER_COMMIT_DEFAULT="a889e06685e7ecb13cb1d57d416f6f2dd1d34652"
 # Pin the ROCm torch stack for every pip invocation in this flavor. The file is
 # filled in after the torch 2.11 upgrade below; it must already exist (empty is
 # valid) because pip reads PIP_CONSTRAINT from the first pip call onwards.
@@ -121,7 +121,7 @@ ENV BUILD_TRITON="0"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="09497204a230a265b419f27965563ed5325c9562"
+ENV AITER_COMMIT_DEFAULT="a889e06685e7ecb13cb1d57d416f6f2dd1d34652"
 
 # ===============================
 # Base image 950 with rocm720 and args
@@ -145,7 +145,7 @@ ENV BUILD_TRITON="1"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="09497204a230a265b419f27965563ed5325c9562"
+ENV AITER_COMMIT_DEFAULT="a889e06685e7ecb13cb1d57d416f6f2dd1d34652"
 # Pin the ROCm torch stack for every pip invocation in this flavor. The file is
 # filled in after the torch 2.11 upgrade below; it must already exist (empty is
 # valid) because pip reads PIP_CONSTRAINT from the first pip call onwards.
@@ -335,7 +335,7 @@ ENV BUILD_TRITON="0"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="09497204a230a265b419f27965563ed5325c9562"
+ENV AITER_COMMIT_DEFAULT="a889e06685e7ecb13cb1d57d416f6f2dd1d34652"
 # Same reasoning as the rocm724 stages: keep pip from resolving the image's
 # ROCm torch away to a PyPI CUDA build. Populated after the stack is in place.
 ENV PIP_CONSTRAINT="/etc/sglang/constraints/torch-rocm.txt"
@@ -354,7 +354,7 @@ ENV TRITON_COMMIT_DEFAULT="b7ddcf86c095de79527ba3098503e73158bb94bd"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="09497204a230a265b419f27965563ed5325c9562"
+ENV AITER_COMMIT_DEFAULT="a889e06685e7ecb13cb1d57d416f6f2dd1d34652"
 ENV PIP_CONSTRAINT="/etc/sglang/constraints/torch-rocm.txt"
 RUN mkdir -p /etc/sglang/constraints && : > /etc/sglang/constraints/torch-rocm.txt
 
@@ -371,12 +371,13 @@ ENV BUILD_TRITON="1"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-# gfx1250 is promoted to its own AITER pin here, ahead of the gfx942/gfx950
+# gfx1250 keeps its own AITER pin here, separate from the gfx942/gfx950
 # shared pin. Validated by a manual gfx1250 AITER Scout A/B (no automated gfx1250
-# Scout) against the previous pin 07ff5f318: gpt-oss-120B TP1, Kimi-K2 TP8,
-# Flux.2 and Wan2.2 all NO_NEW_REGRESSION. This pin additionally carries the
-# a16w16 FlyDSL kernel update (aiter ROCm/aiter#7851) that Flux.2 depends on.
-ENV AITER_COMMIT_DEFAULT="58b435276ffe1400fe86f108b577b6f26107f3b1"
+# Scout) against the previous pin e279372e3: gpt-oss-120B TP1 and TP2/EP2,
+# Kimi-K2 TP8, Flux.2 and Wan2.2 show no regression. This pin adds
+# ROCm/aiter#10169 and ROCm/aiter#10198, which fix unified attention crashes when
+# the query heads per KV head are not a power of 2 (e.g. Qwen2.5-1.5B).
+ENV AITER_COMMIT_DEFAULT="8a8d7bc6afe30bf740c963d9fee399dd42881c95"
 # The upstream Triton the gfx1250 bring-up was validated against, carried over
 # from the ROCm 7.14 flavor this image replaced. Built from source below.
 ENV TRITON_COMMIT_DEFAULT="76940ad348795521b3dc9f6c79acd7309ff924e3"
@@ -394,7 +395,7 @@ ENV TRITON_COMMIT_DEFAULT="b7ddcf86c095de79527ba3098503e73158bb94bd"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="58b435276ffe1400fe86f108b577b6f26107f3b1"
+ENV AITER_COMMIT_DEFAULT="8a8d7bc6afe30bf740c963d9fee399dd42881c95"
 ENV BUILD_RCCL="1"
 # rocm-systems develop. The fix for the hang in the first all-reduce on gfx1250
 # (ROCm/rocm-systems#14254) has landed on the mainline, so pin develop instead
@@ -703,10 +704,18 @@ RUN pip uninstall -y aiter
 # block AITER_COMMIT overrides that predate that rule. The working tree was just
 # produced by a fresh `git clone` above, so there are no real user changes to
 # preserve.
+# The gfx1250 pin predates two unified_attention fixes, ROCm/aiter#10169 and #10198: it
+# crashes on a query-head count or a query-to-KV head ratio that is not a power of 2.
+# Cherry-pick them until a pin bump brings them in.
 # apply fix for v4 fp4 indexer, may be removed in next aiter upgrade
 RUN git clone ${AITER_REPO} \
  && cd aiter \
  && git checkout -f ${AITER_COMMIT} \
+ && if [ "${AITER_COMMIT}" = "e279372e3fbc85aec5c56224e53faf5168d0bb5e" ]; then \
+      git cherry-pick --no-commit \
+        00c519143bff56e85957740d7559d3484f6548d6 \
+        8a8d7bc6afe30bf740c963d9fee399dd42881c95; \
+    fi \
  && sed -i 's/from functools import lru_cache/from functools import cache/' aiter/ops/flydsl/kernels/mqa_logits/pa_mqa_logits_fp4_prefill.py \
  && sed -i 's/@lru_cache(maxsize=32)/@cache/' aiter/ops/flydsl/kernels/mqa_logits/pa_mqa_logits_fp4_prefill.py \
  && git submodule update --init --recursive \
@@ -1378,6 +1387,12 @@ RUN if [ "$BUILD_TRITON" = "1" ] || [ "$BUILD_UTLX" = "1" ]; then \
 # (triton-rocm on rocm724), so pip cannot resolve anything that depends on torch.
 RUN case "${GPU_ARCH}" in *-rocm724|gfx950-rocm1000|gfx1250-rocm1010) python3 -c "import pathlib,re,importlib.metadata as m; p=pathlib.Path(m.distribution('torch')._path)/'METADATA'; v=m.version('triton'); t,n=re.subn(r'^Requires-Dist: (?:triton|triton-rocm)==[^\s;]+', 'Requires-Dist: triton=='+v, p.read_text(), count=1, flags=re.M); assert n==1, n; p.write_text(t)" ;; esac
 
+# AMD's ROCm 10 index has no triton-kernels wheel, which the gfx942 MXFP4 MoE needs.
+RUN if [ "${GPU_ARCH}" = "gfx942-rocm1000" ]; then \
+        v="$(python3 -c "from importlib.metadata import version; print(version('triton').split('+')[0])")" \
+        && pip install --no-cache-dir --no-deps "git+https://github.com/triton-lang/triton.git@v${v}#subdirectory=python/triton_kernels"; \
+    fi
+
 # -----------------------
 # uTLX (standalone TLX) for sglang's TLX kernels, built with BUILD_UTLX=1 on
 # gfx950-rocm1000 and gfx1250-rocm1010. The Triton step above builds its Triton
@@ -1422,8 +1437,6 @@ RUN if [ "${BUILD_UTLX}" = "1" ]; then \
 # -----------------------
 # Performance environment variable.
 
-# Skip CuDNN compatibility check - not applicable for ROCm (uses MIOpen instead)
-ENV SGLANG_DISABLE_CUDNN_CHECK=1
 ENV HIP_FORCE_DEV_KERNARG=1
 ENV HSA_NO_SCRATCH_RECLAIM=1
 ENV SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1

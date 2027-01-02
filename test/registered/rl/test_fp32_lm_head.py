@@ -198,6 +198,11 @@ class TestLMHeadFP32(CustomTestCase):
             "matmul",
         )
 
+    # gfx1250 otherwise takes aiter's GEMM for a bf16 lm_head.
+    @patch(
+        "sglang.srt.layers.logits_processor._aiter_lm_head_ok",
+        new=lambda hidden_states, weight: False,
+    )
     def test_flag_false_bf16_path(self):
         self._run_case(
             torch.bfloat16,

@@ -1,6 +1,6 @@
 ---
 title: MiniMax-M3
-description: "Deploy MiniMax-M3 with SGLang — a ~428B-param (23B activated) multimodal Mixture-of-Experts reasoning model with MiniMax Sparse Attention and 1M context, MXFP8 on NVIDIA Blackwell & AMD Instinct, bf16 on Hopper."
+description: "Deploy MiniMax-M3 with SGLang: a ~428B-parameter (23B active) multimodal Mixture-of-Experts reasoning model with MiniMax Sparse Attention and 1M context, MXFP8 on NVIDIA Blackwell & AMD Instinct, and BF16 on Hopper."
 modalities: [text]
 capabilities: [vlm, mllm, vqa, moe, reasoning, tool-calling]
 ---
@@ -53,7 +53,7 @@ docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/s
 ```
 
 The **Ascend A3** recipe runs inside this container on a Linux Atlas 800I A3 server with an installed Ascend driver and firmware — the two tabs above do not apply to it.
-[Ascend NPU (A3 Series)](#2-5-ascend-npu-a3-series) has the two ModelScope checkpoints and what the generated command contains.
+[Ascend NPU (A3 Series)](#2-5-ascend-a3) has the two ModelScope checkpoints and what the generated command contains.
 
 </Tab>
 
@@ -148,9 +148,9 @@ The MXFP8 kernels are Blackwell-only, so Hopper (H200) serves the full-precision
 
 Validated on 8×H200 — reasoning and tool-call auto-detection plus long-context generation. For prefill/decode disaggregation on Hopper, see §3.4.
 
-### 2.5 Ascend NPU (A3 Series)
+### 2.5 Ascend A3
 
-This section is the whole Ascend story; the two install tabs above cover NVIDIA and AMD, and the **Ascend A3** tab there points here.
+The **Ascend A3** tab above points to this recipe. For Ascend A5, see section 2.6.
 
 Select **A3 Series + W8A8** in the Deploy panel above.
 The recipe runs on **one Ascend A3 node: 8 cards / 16 dies**, with `--tp-size 16` and DP attention over 4 groups (`--dp-size 4 --enable-dp-attention --enable-dp-lm-head`).
@@ -207,6 +207,29 @@ It pins `--reasoning-parser minimax-m3` — what `auto` resolves to for M3 — a
 **Playground on Ascend.** With an A3 base selected, the Playground keeps only the **Parsers** card — the other axes' operating points were never run on NPU for M3.
 
 Image input was not part of the verified run, and no NPU benchmark numbers are published for M3 yet.
+
+### 2.6 Ascend A5 (950)
+
+For this 16K text-only smoke test on eight Ascend 950DT devices, use A5-compatible CANN, torch_npu and sgl_kernel_npu.
+Enable FIA to bypass the arch22-only paged decode kernel. In Docker, mount the host's `/etc/hccl_rootinfo.json` read-only at the same path.
+
+```bash
+export ASCEND_USE_FIA=1
+export HCCL_OP_EXPANSION_MODE=AIV HCCL_SOCKET_IFNAME=lo HCCL_BUFFSIZE=500
+sglang serve \
+  --model-path MiniMaxAI/MiniMax-M3-MXFP8 \
+  --device npu --tp-size 8 --attention-backend ascend \
+  --dtype bfloat16 --kv-cache-dtype bf16 --page-size 128 \
+  --context-length 16384 --chunked-prefill-size 4096 \
+  --disable-prefill-cuda-graph --disable-decode-cuda-graph \
+  --reasoning-parser auto --tool-call-parser auto \
+  --language-model-only --trust-remote-code
+```
+
+Keep prefill eager. For the accuracy run, replace `--disable-decode-cuda-graph` with `--cuda-graph-max-bs-decode 4`.
+To reproduce the 64K prefill benchmark and the concurrency-32 decode benchmark, follow the [recorded performance setup](https://github.com/WangX0111/sglang/blob/0adcef796679e2b2356ed85413f618e0afec3d30/commands.md#performance-server) with `--context-length 69632` and `--cuda-graph-max-bs-decode 32`.
+
+To exercise chunked prefill and decode, send a prompt longer than 4096 tokens to `/generate` with `max_new_tokens=16` and `ignore_eos=true`.
 
 ## 3. Advanced Usage
 

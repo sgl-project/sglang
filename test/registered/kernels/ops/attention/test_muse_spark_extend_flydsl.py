@@ -180,7 +180,7 @@ class TestMuseExtendFlydsl(CustomTestCase):
     importlib.util.find_spec("aiter") is not None, "the aiter backend needs aiter"
 )
 class TestMuseExtendPrecompileGate(CustomTestCase):
-    def _precompiled(self, page_size, kv_cache_dtype):
+    def _precompiled(self, page_size, kv_cache_dtype, *, tlx=False, swa_fly=True):
         """The variants AiterAttnBackend._precompile_muse_extend hands the FlyDSL precompile for a model of one full
         and one sliding Muse Spark layer at a TP4 rank's shapes, or None when it compiles nothing."""
         from sglang.srt.layers.attention import aiter_backend
@@ -193,7 +193,8 @@ class TestMuseExtendPrecompileGate(CustomTestCase):
         backend = SimpleNamespace(
             page_size=page_size,
             kv_cache_dtype=kv_cache_dtype,
-            muse_extend_swa_fly=True,
+            muse_extend_tlx=tlx,
+            muse_extend_swa_fly=swa_fly,
             device=torch.device("cpu"),
         )
         calls = []
@@ -211,6 +212,17 @@ class TestMuseExtendPrecompileGate(CustomTestCase):
         self.assertEqual(
             self._precompiled(128, torch.float8_e4m3fn),
             [(HK, SCALE, 0), (HK, SCALE, WINDOW)],
+        )
+        self.assertEqual(
+            self._precompiled(128, torch.float8_e4m3fn, tlx=True),
+            [(HK, SCALE, WINDOW)],
+        )
+        self.assertEqual(
+            self._precompiled(128, torch.float8_e4m3fn, swa_fly=False),
+            [(HK, SCALE, 0)],
+        )
+        self.assertIsNone(
+            self._precompiled(128, torch.float8_e4m3fn, tlx=True, swa_fly=False)
         )
         for page_size, kv_cache_dtype in (
             (256, torch.float8_e4m3fn),

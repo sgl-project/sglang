@@ -95,6 +95,11 @@ class ChatWireResponse(Protocol):
         """Response headers, read once the first engine event was observed."""
         ...
 
+    def usage_headers(self, usage: Optional[UsageInfo]) -> dict[str, str]:
+        """Response headers for a body whose usage spans several generations,
+        as a web-search answer's does; the observed ones for one generation."""
+        ...
+
     def check_abort(
         self, finish_reason: dict[str, Any], *, stream_started: bool
     ) -> None:
@@ -164,6 +169,9 @@ class OpenAIChatWire:
     def headers(self):
         return {}
 
+    def usage_headers(self, usage):
+        return {}
+
     def check_abort(self, finish_reason, *, stream_started):
         return None
 
@@ -222,6 +230,7 @@ class ChatEncodingOutputAdapter(Protocol):
         finish_reason: Optional[dict[str, Any]],
         separate_reasoning: bool,
         parse_tool_calls: bool,
+        tools: list[Tool],
     ) -> tuple[str, str, list[ToolCallItem]]: ...
 
     def new_responses_stream(
@@ -231,6 +240,7 @@ class ChatEncodingOutputAdapter(Protocol):
         require_reasoning: bool,
         separate_reasoning: bool,
         parse_tool_calls: bool,
+        tools: list[Tool],
     ) -> ResponsesOutputStream: ...
 
 
