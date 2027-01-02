@@ -224,6 +224,37 @@ class TestExternalModelConfig(CustomTestCase):
         registry.start()
         self.addCleanup(registry.stop)
 
+    def test_platform_only_quantization(self):
+        """An external checkpoint method must resolve through validation and loading."""
+        from sglang.srt.configs.load_config import LoadConfig
+        from sglang.srt.layers import quantization
+        from sglang.srt.model_loader.weight_utils import get_quant_config
+        from sglang.srt.platforms.device_mixin import PlatformEnum
+        from sglang.srt.platforms.interface import SRTPlatform
+
+        class ExternalPlatform(SRTPlatform):
+            _enum = PlatformEnum.OOT
+
+            def get_quantization_config(self, name):
+                return quantization.Fp8Config if name == "external_fp8" else None
+
+        with TemporaryDirectory() as checkpoint:
+            LlamaConfig(
+                architectures=["LlamaForCausalLM"],
+                quantization_config={
+                    "quant_method": "external_fp8",
+                    "activation_scheme": "dynamic",
+                },
+            ).save_pretrained(checkpoint)
+            with mock.patch.object(
+                quantization, "current_platform", ExternalPlatform()
+            ):
+                model = ModelConfig(model_path=checkpoint)
+                config = get_quant_config(model, LoadConfig(), {})
+                self.assertIsInstance(config, quantization.Fp8Config)
+            with self.assertRaisesRegex(ValueError, "external_fp8"):
+                ModelConfig(model_path=checkpoint)
+
     def test_capabilities_are_available_during_construction(self):
         class ExternalArgs(ServerArgs):
             pass

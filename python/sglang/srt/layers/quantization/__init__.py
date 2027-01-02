@@ -175,6 +175,11 @@ QUANTIZATION_METHODS = {**BASE_QUANTIZATION_METHODS}
 
 
 def get_quantization_config(quantization: str) -> Type[QuantizationConfig]:
+    if current_platform.is_out_of_tree():
+        config = current_platform.get_quantization_config(quantization)
+        if config is not None:
+            return config
+
     if quantization not in QUANTIZATION_METHODS:
         raise ValueError(
             f"Invalid quantization method: {quantization}. "
@@ -190,12 +195,5 @@ def get_quantization_config(quantization: str) -> Type[QuantizationConfig]:
             )
         else:
             return CPU_QUANTIZATION_METHODS[quantization]
-
-    if current_platform.is_out_of_tree():
-        config = current_platform.get_quantization_config(quantization)
-
-        # If the platform has a quantization config, use it else use the default
-        if config is not None:
-            return config
 
     return QUANTIZATION_METHODS[quantization]
