@@ -54,12 +54,11 @@ class TestMagi2SSA2Shapes(unittest.TestCase):
             with self.subTest(shape=key):
                 p = _ssa2_partition(grid, valid=valid, sparsity=0.9, device=devices)
                 self.assertIsNotNone(p)
-                n, keep64, stride = p
+                n, keep128 = p
                 self.assertEqual(n, math.prod(grid) // 64 * 64)
-                self.assertEqual(stride, grid[1] * grid[2])
-                self.assertEqual((keep64 + 1) // 2, math.ceil(n / 1280))
+                self.assertEqual(keep128, math.ceil(n / 1280))
                 self.assertGreater(valid, n)
-                unique.add((n, valid, stride, heads))
+                unique.add((p, valid, heads))
                 count += 1
         self.assertEqual((count, len(unique)), (960, 560))
 

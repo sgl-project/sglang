@@ -14,7 +14,7 @@ from sglang.kernels.ops.attention.ssa2 import (
 )
 
 
-def _group_attention(q, k, v, sinks, out, n, keep, chosen, dense, main, aux):
+def _group_attention(q, k, v, sinks, out, n, keep, dense, main, aux):
     from sglang.multimodal_gen.runtime.layers.attention.backends.sink_utils import (
         apply_attention_sink,
     )
@@ -35,7 +35,7 @@ def _group_attention(q, k, v, sinks, out, n, keep, chosen, dense, main, aux):
         )
     ids = select128(a, b, n, keep)
     missed = compensate(a, b, c, ids, n)
-    selected = chosen(a, b, c, ids, n)
+    selected = sage_selected(a, b, c, ids, n)
     main.wait_stream(aux)
     if not capturing:
         for t in (ctx, lc, tail):
@@ -50,28 +50,21 @@ def gqa_video_attention(
     k: torch.Tensor,
     v: torch.Tensor,
     *,
-    partition: tuple[int, int, int],
+    partition: tuple[int, int],
     dense,
     sinks: torch.Tensor,
 ) -> torch.Tensor:
-    """Ritz ordering, Q128/KV128 subblocks and focusEven with Sage."""
+    """Run Sage SSA2 with the (prefix length, KV128 budget) from _ssa2_partition."""
     from sglang.srt.runtime_context import get_stream
 
-    n, k64, _ = partition
-    if n % 64 or not 0 < n < len(q) or not 0 < k64 < n // 64:
-        raise ValueError("Invalid SSA2 video prefix or selection budget")
-    keep = (k64 + 1) // 2
+    n, keep = partition
     with torch.cuda.device(q.device):
-        chosen = sage_selected
         main = torch.cuda.current_stream(q.device)
         aux = get_stream(f"ssa2_context_{q.device.index}")
         heads = q.shape[1]
         sinks = sinks.reshape(-1)
-        if not (
-            heads in (8, 16, 32, 64)
-            and sinks.numel() == heads
-            and k.shape == v.shape == (len(q), heads // 8, 128)
-        ):
+        # Slicing below would otherwise silently discard surplus KV heads or sinks.
+        if not (8 * k.shape[1] == 8 * v.shape[1] == heads == sinks.numel()):
             raise ValueError("Expected 8:1 GQA and one attention sink per query head")
         # Keep temporary tensors within signed 32-bit indexing. At long Ulysses-1
         # shapes, avoid retaining all heads of Q/K/V, context, selected Y and
@@ -91,7 +84,6 @@ def gqa_video_attention(
                 out[:, h],
                 n,
                 keep,
-                chosen,
                 dense,
                 main,
                 aux,

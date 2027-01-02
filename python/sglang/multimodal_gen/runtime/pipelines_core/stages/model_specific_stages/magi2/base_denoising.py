@@ -65,26 +65,26 @@ logger = init_logger(__name__)
 
 def _ssa2_partition(
     grid: list[int], *, valid: int, sparsity: float, device: torch.device
-) -> tuple[int, int, int] | None:
-    """Resolve the sparse video prefix, selected block count and frame stride."""
+) -> tuple[int, int] | None:
+    """Return the sparse prefix length and the selected KV128 block count."""
     video_tokens = math.prod(grid)
     blocks = video_tokens // 64
     n = blocks * 64
-    keep = blocks - math.floor(sparsity * blocks)
+    keep64 = blocks - math.floor(sparsity * blocks)
     if (
         not current_platform.is_cuda()
         or device.type != "cuda"
         or min(grid) < 1
         or video_tokens > valid
         or n >= valid
-        or not 12 <= keep < blocks
+        or not 12 <= keep64 < blocks
         or 8 * blocks * blocks >= 2**31
     ):
         return None
     sm = torch.cuda.get_device_capability(device)
     if sm not in ((9, 0), (10, 0), (10, 3), (12, 0)):
         return None
-    return n, keep, grid[1] * grid[2]
+    return n, (keep64 + 1) // 2
 
 
 def _generator(seed: int, stream: str, device="cpu") -> torch.Generator:

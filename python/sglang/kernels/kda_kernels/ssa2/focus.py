@@ -20,11 +20,7 @@ class _Shape(NamedTuple):
 
 
 def _shape(n_video, keep):
-    if type(n_video) is not int or n_video < 1:
-        raise ValueError("n_video must be a positive integer")
     nb = (n_video + 127) // 128
-    if not 0 <= keep <= nb:
-        raise ValueError("keep must be in [0, ceil(n_video/128)]")
     # Sample the same fraction as 1024 of 1771.5 KV128 parents at 720p/10s.
     # The grid is injective, so keep+1
     # guarantees a nonempty posterior for every nonempty complement.
