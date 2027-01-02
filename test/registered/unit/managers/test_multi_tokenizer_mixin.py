@@ -239,7 +239,9 @@ class TestMultiTokenizerMixin(CustomTestCase):
                     patch.multiple(
                         multi_tokenizer_mixin,
                         get_observability=MagicMock(
-                            return_value=SimpleNamespace(enable_trace=False)
+                            return_value=SimpleNamespace(
+                                enable_trace=False, enable_metrics=False
+                            )
                         ),
                         get_zmq_socket=lambda context, socket_type, endpoint, bind: (
                             endpoint
