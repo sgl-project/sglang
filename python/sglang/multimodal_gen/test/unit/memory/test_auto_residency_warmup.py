@@ -20,7 +20,6 @@ import torch.nn as nn
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
-from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
     decode_message,
     encode_message,
@@ -30,17 +29,12 @@ from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
     AutoResidencyReq,
 )
 from sglang.multimodal_gen.runtime.managers.gpu_worker import (
-    GPUWorker,
     fit_auto_residency_probe,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
-    HostPinBudget,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency import (
     orchestrator as orchestrator_module,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.orchestrator import (
-    AutoResidencyController,
     probe_total_duration_ns,
     probe_weight_floor_bytes,
 )
@@ -57,7 +51,6 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types impo
     PLACEMENT_STATUS_SKIPPED,
     PLACEMENT_STATUS_VALIDATED,
     AutoResidencyRollbackError,
-    DefaultWorkload,
     H2DBandwidth,
     RankResidencyReport,
     ResidencyTarget,
@@ -66,6 +59,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types impo
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.workload import (
     estimate_default_workload_timing,
     estimate_layerwise_layer_uses,
+    repeated_residency_components,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
     OutputBatch,
@@ -73,197 +67,38 @@ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
 )
 from sglang.multimodal_gen.runtime.warmup import request_builder
 from sglang.multimodal_gen.runtime.warmup import server as server_warmup
-
-
-class _ResidencyTestServerArgs:
-    """Minimal real ServerArgs double implementing the residency mode contract."""
-
-    def __init__(
-        self,
-        modes: dict[str, str] | None = None,
-        *,
-        performance_mode: str = "auto",
-        warmup_resolutions: list[str] | None = None,
-        pipeline_config: PipelineConfig | None = None,
-        pipeline_class_name: str | None = None,
-    ) -> None:
-        self._configured = dict(modes or {})
-        self._auto: dict[str, str] = {}
-        self._host_pin_budget = HostPinBudget(available_bytes=0, reserve_bytes=0)
-        self.performance_mode = performance_mode
-        self.warmup_resolutions = warmup_resolutions
-        self.pipeline_config = (
-            pipeline_config if pipeline_config is not None else PipelineConfig()
-        )
-        self.pipeline_class_name = pipeline_class_name
-
-    def residency_mode(self, component_name: str) -> str:
-        if component_name in self._auto:
-            return self._auto[component_name]
-        return self._configured.get(component_name, COMPONENT_OFFLOAD)
-
-    def auto_residency_mode(self, component_name: str) -> str | None:
-        return self._auto.get(component_name)
-
-    def set_auto_residency_mode(self, component_name: str, mode: str) -> None:
-        self._auto[component_name] = mode
-
-    def clear_auto_residency_mode(self, component_name: str) -> None:
-        self._auto.pop(component_name, None)
-
-    def host_pin_budget(self) -> HostPinBudget:
-        return self._host_pin_budget
-
-
-def _make_controller(
-    *,
-    modules: dict[str, object] | None = None,
-    modes: dict[str, str] | None = None,
-    reports: list[RankResidencyReport] | None = None,
-    rank: int = 0,
-    is_output_rank: bool | None = None,
-    all_gather=None,
-    ensure_h2d_bandwidth=None,
-    workload: DefaultWorkload | None = None,
-    resolve_cache_key=None,
-    cache_root=None,
-    world_size: int = 1,
-    seen_records: list[list[WarmupMemoryRecord]] | None = None,
-) -> tuple[AutoResidencyController, _ResidencyTestServerArgs, list[list[str]]]:
-    server_args = _ResidencyTestServerArgs(modes=modes)
-    resolved_modules = (
-        {"vae": nn.Linear(4, 4, bias=False)} if modules is None else modules
-    )
-    report_iter = iter(reports or [])
-    invalidated: list[list[str]] = []
-    default_workload = workload or DefaultWorkload(64, 64, 1, 10)
-
-    def build_report(**kwargs):
-        if seen_records is not None:
-            seen_records.append(list(kwargs["records"]))
-        return next(report_iter)
-
-    controller = AutoResidencyController(
-        rank=rank,
-        is_output_rank=(rank == 0) if is_output_rank is None else is_output_rank,
-        server_args=server_args,
-        get_modules=lambda: resolved_modules,
-        build_report=build_report,
-        all_gather=all_gather or (lambda value: [value]),
-        invalidate_strategies=lambda names: invalidated.append(list(names)),
-        ensure_h2d_bandwidth=ensure_h2d_bandwidth,
-        resolve_workload=lambda _args: default_workload,
-        resolve_cache_key=resolve_cache_key,
-        cache_root=cache_root,
-        world_size=world_size,
-    )
-    return controller, server_args, invalidated
-
-
-def _warmup_args(
-    *,
-    task_type: ModelTaskType = ModelTaskType.T2V,
-    calibrate_explicit: bool = False,
-    scheduler_endpoints: list[str] | None = None,
-) -> SimpleNamespace:
-    pipeline_config = PipelineConfig(
-        task_type=task_type,
-        calibrate_auto_residency_with_explicit_warmup_resolutions=calibrate_explicit,
-    )
-    pipeline_config.adjust_num_frames = lambda value, **_kwargs: value
-    return SimpleNamespace(
-        performance_mode="auto",
-        warmup_mode="server",
-        warmup_steps=1,
-        warmup_num_frames=None,
-        warmup_resolutions=None,
-        warmup_sampling_params=None,
-        disagg_role=RoleType.MONOLITHIC,
-        backend="sglang",
-        enable_cfg_parallel=False,
-        enable_torch_compile=False,
-        enable_breakable_cuda_graph=False,
-        batching_max_size=1,
-        ltx2_two_stage_device_mode=None,
-        pipeline_class_name=None,
-        num_gpus=1,
-        dp_size=1,
-        scheduler_endpoints=scheduler_endpoints or ["replica-0"],
-        scheduler_rpc_timeout=None,
-        pipeline_config=pipeline_config,
-        is_arg_explicitly_set=lambda _name: False,
-    )
-
-
-def _vae_promotion_report(*, include_savings: bool = True) -> RankResidencyReport:
-    candidate = ResidencyTarget(
-        component_name="vae",
-        residency_mode=COMPONENT_OFFLOAD,
-        target_resident_weight_bytes=64,
-        h2d_bytes_per_request=10 * GIB_BYTES,
-        permanent_residency=True,
-        target_residency_mode=RESIDENT,
-        target_device_weight_bytes=64,
-    )
-    current = ResidencyTarget(
-        component_name="vae",
-        residency_mode=COMPONENT_OFFLOAD,
-        target_resident_weight_bytes=0,
-        h2d_bytes_per_request=0,
-        target_residency_mode=COMPONENT_OFFLOAD,
-        current_placement=True,
-    )
-    savings = (
-        {
-            current.option_key(): 0,
-            candidate.option_key(): 1_000_000_000,
-        }
-        if include_savings
-        else {}
-    )
-    return RankResidencyReport(
-        rank=0,
-        budget_bytes=30 * GIB_BYTES,
-        estimated_peak_bytes=10 * GIB_BYTES,
-        target_workload_measured=True,
-        estimated_request_duration_ns=10_000_000_000 if include_savings else 0,
-        candidate_latency_savings_ns=savings,
-        candidates=[current, candidate],
-    )
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    StubResidencyServerArgs as _ResidencyTestServerArgs,
+)
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    make_residency_controller as _make_controller,
+)
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    make_vae_promotion_report as _vae_promotion_report,
+)
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    make_warmup_record,
+)
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    make_warmup_server_args as _warmup_args,
+)
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    patch_cuda_auto_residency_gate,
+)
 
 
 def _record(
     *,
-    width: int = 832,
-    height: int = 480,
-    num_frames: int = 17,
     baseline_bytes: int = 1 * GIB_BYTES,
     peak_bytes: int = 20 * GIB_BYTES,
-    succeeded: bool = True,
     num_inference_steps: int = 4,
-    total_duration_ms: float = 0.0,
-    stage_duration_ms: dict[str, float] | None = None,
-    phase_used_components: dict[str, tuple[str, ...]] | None = None,
-    layerwise_layer_uses: dict[str, dict[str, tuple[int, ...]]] | None = None,
-    layerwise_layer_uses_by_stage: (
-        dict[str, dict[str, dict[str, tuple[int, ...]]]] | None
-    ) = None,
-    stage_iterations: dict[str, tuple[int, int]] | None = None,
+    **kwargs,
 ) -> WarmupMemoryRecord:
-    return WarmupMemoryRecord(
-        width=width,
-        height=height,
-        num_frames=num_frames,
-        baseline_allocated_bytes=baseline_bytes,
-        peak_allocated_bytes=peak_bytes,
-        succeeded=succeeded,
+    return make_warmup_record(
+        baseline_bytes=baseline_bytes,
+        peak_bytes=peak_bytes,
         num_inference_steps=num_inference_steps,
-        total_duration_ms=total_duration_ms,
-        stage_duration_ms=stage_duration_ms or {},
-        phase_used_components=phase_used_components or {},
-        layerwise_layer_uses=layerwise_layer_uses or {},
-        layerwise_layer_uses_by_stage=layerwise_layer_uses_by_stage or {},
-        stage_iterations=stage_iterations or {},
+        **kwargs,
     )
 
 
@@ -537,7 +372,7 @@ def test_undeclared_video_model_fits_calls_and_timing_from_blackbox_probe():
         target_units=target_units,
         target_num_inference_steps=50,
     )
-    repeated = GPUWorker._repeated_residency_components(
+    repeated = repeated_residency_components(
         records=records,
         layerwise_layer_uses=uses,
         measured_component_stages=component_stages,
@@ -557,14 +392,14 @@ def test_undeclared_video_model_fits_calls_and_timing_from_blackbox_probe():
 
 
 def test_single_iteration_probe_counts_repeated_stage_layers_per_iteration():
-    """A 2-step probe that runs steps-1=1 iteration sees each layer once; in a
-    repeated stage that count scales to the target iterations, not one-shot."""
+    """A 1-step probe sees each layer once; in a repeated stage that count
+    scales to the target iterations, not one-shot."""
     stage = "CustomDenoisingStage"
     record = _record(
         width=864,
         height=480,
         num_frames=124,
-        num_inference_steps=2,
+        num_inference_steps=1,
         phase_used_components={
             f"7:{stage}:use:transformer": ("transformer",),
             "2:TextEncodingStage:use:text_encoder": ("text_encoder",),
@@ -577,14 +412,13 @@ def test_single_iteration_probe_counts_repeated_stage_layers_per_iteration():
             stage: {"transformer": {"blocks": (1, 1, 1)}},
             "TextEncodingStage": {"text_encoder": {"layers": (1, 1)}},
         },
-        stage_iterations={stage: (1, 19)},
     )
     uses = estimate_layerwise_layer_uses(
         records=[record],
         target_units=None,
         target_num_inference_steps=20,
     )
-    assert uses["transformer"] == {"blocks": (19, 19, 19)}
+    assert uses["transformer"] == {"blocks": (20, 20, 20)}
     assert uses["text_encoder"] == {"layers": (1, 1)}
 
 
@@ -1161,13 +995,8 @@ def test_nonparticipating_explicit_warmup_resolution_degrades_on_oom_and_skips_a
     from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
         AsyncSchedulerClient,
     )
-    from sglang.multimodal_gen.runtime.server_args import auto_tune
 
-    monkeypatch.delenv("SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY", raising=False)
-    monkeypatch.delenv("SGLANG_CACHE_DIT_ENABLED", raising=False)
-    monkeypatch.setattr(
-        auto_tune, "current_platform", SimpleNamespace(is_cuda=lambda: True)
-    )
+    patch_cuda_auto_residency_gate(monkeypatch)
     monkeypatch.setattr(
         request_builder,
         "get_model_sampling_defaults",

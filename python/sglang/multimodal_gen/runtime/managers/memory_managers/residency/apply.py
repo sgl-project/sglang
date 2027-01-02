@@ -369,14 +369,16 @@ def _apply_layerwise_target(
     )
 
 
+def _cuda_host_pin_available() -> bool:
+    return current_platform.is_cuda() and torch.cuda.is_available()
+
+
 def _prepare_snapshot_target(
     candidate: ResidencyTarget, *, module: nn.Module, server_args: ServerArgs
 ) -> None:
     pin_budget = (
         server_args.host_pin_budget()
-        if candidate.target_pinned_host_bytes > 0
-        and current_platform.is_cuda()
-        and torch.cuda.is_available()
+        if candidate.target_pinned_host_bytes > 0 and _cuda_host_pin_available()
         else None
     )
     prepare_snapshot_offload(
@@ -450,35 +452,13 @@ def commit_residency_changes(
         release_unused_pinned_memory()
 
 
-def rollback_residency_changes(
+def _release_rollback_pins(
+    applied: Sequence[AppliedResidencyChange],
     *,
-    applied: Iterable[AppliedResidencyChange],
     modules: Mapping[str, object],
-    server_args: ServerArgs,
-) -> None:
-    """Restore the exact placement that preceded a target-state change.
-
-    Every change is undone even when one of them fails; the collected
-    failures are re-raised at the end so one broken component cannot leave
-    the later (earlier-applied) ones adjusted.
-    """
-    applied = list(applied)
-    errors: list[str] = []
-    previous_host_pin_budget_states = {
-        adjustment.previous_host_pin_budget_state
-        for adjustment in applied
-        if adjustment.previous_host_pin_budget_state is not None
-    }
-    if len(previous_host_pin_budget_states) > 1:
-        errors.append("host pin capacity history is inconsistent")
-    elif previous_host_pin_budget_states:
-        try:
-            server_args.host_pin_budget().restore_capacity(
-                previous_host_pin_budget_states.pop()
-            )
-        except Exception as e:
-            errors.append(f"host pin capacity: {describe_error(e)}")
-    # As in apply: every new owner unpins before an old owner pins again.
+    errors: list[str],
+) -> list[AppliedResidencyChange]:
+    """Release new HostPin owners before rollback re-pins previous owners."""
     # Formerly resident snapshot targets move straight from pinned host storage
     # back to the device once VRAM is free, avoiding a second pageable host copy.
     pinning_changes = [
@@ -523,6 +503,40 @@ def rollback_residency_changes(
             errors.append(f"{adjustment.component_name}: {describe_error(e)}")
     if pinning_changes or snapshot_unpins:
         release_unused_pinned_memory()
+    return resident_snapshot_restores
+
+
+def rollback_residency_changes(
+    *,
+    applied: Iterable[AppliedResidencyChange],
+    modules: Mapping[str, object],
+    server_args: ServerArgs,
+) -> None:
+    """Restore the exact placement that preceded a target-state change.
+
+    Every change is undone even when one of them fails; the collected
+    failures are re-raised at the end so one broken component cannot leave
+    the later (earlier-applied) ones adjusted.
+    """
+    applied = list(applied)
+    errors: list[str] = []
+    previous_host_pin_budget_states = {
+        adjustment.previous_host_pin_budget_state
+        for adjustment in applied
+        if adjustment.previous_host_pin_budget_state is not None
+    }
+    if len(previous_host_pin_budget_states) > 1:
+        errors.append("host pin capacity history is inconsistent")
+    elif previous_host_pin_budget_states:
+        try:
+            server_args.host_pin_budget().restore_capacity(
+                previous_host_pin_budget_states.pop()
+            )
+        except Exception as e:
+            errors.append(f"host pin capacity: {describe_error(e)}")
+    resident_snapshot_restores = _release_rollback_pins(
+        applied, modules=modules, errors=errors
+    )
     # Undo device growth first so restoring resident weights cannot OOM.
     reverse_apply_order = list(reversed(applied))
     resident_restore_names = {
@@ -626,16 +640,12 @@ def _rollback_component_change(
     if restored_mode == SNAPSHOT_OFFLOAD:
         if not restore_weight_snapshot(module):
             module.to("cpu")
-        if allow_repin:
-            _repin_snapshot_if_needed(
-                adjustment, module=module, server_args=server_args
-            )
-            return None
-        if adjustment.previous_snapshot_pinned:
-            return lambda: _repin_snapshot_if_needed(
-                adjustment, module=module, server_args=server_args
-            )
-        return None
+        return _repin_snapshot_or_defer(
+            adjustment,
+            module=module,
+            server_args=server_args,
+            allow_repin=allow_repin,
+        )
     release_pinned_cpu_weights(module)
     module.to("cpu")
     return None
@@ -669,14 +679,30 @@ def _repin_snapshot_if_needed(
     if (
         adjustment.previous_snapshot_pinned
         and pinned_cpu_weight_bytes(module) == 0
-        and current_platform.is_cuda()
-        and torch.cuda.is_available()
+        and _cuda_host_pin_available()
     ):
         prepare_snapshot_offload(
             module,
             pin_budget=server_args.host_pin_budget(),
             component_name=adjustment.component_name,
         )
+
+
+def _repin_snapshot_or_defer(
+    adjustment: AppliedResidencyChange,
+    *,
+    module: nn.Module,
+    server_args: ServerArgs,
+    allow_repin: bool,
+) -> Callable[[], None] | None:
+    if allow_repin:
+        _repin_snapshot_if_needed(adjustment, module=module, server_args=server_args)
+        return None
+    if adjustment.previous_snapshot_pinned:
+        return lambda: _repin_snapshot_if_needed(
+            adjustment, module=module, server_args=server_args
+        )
+    return None
 
 
 def _rollback_layerwise_change(
@@ -695,14 +721,12 @@ def _rollback_layerwise_change(
         restored_mode = server_args.residency_mode(name)
         module.remove_layerwise_offload(to_cpu=restored_mode != RESIDENT)
         if restored_mode == SNAPSHOT_OFFLOAD:
-            if restore_pins:
-                _repin_snapshot_if_needed(
-                    adjustment, module=module, server_args=server_args
-                )
-            elif adjustment.previous_snapshot_pinned:
-                return lambda: _repin_snapshot_if_needed(
-                    adjustment, module=module, server_args=server_args
-                )
+            return _repin_snapshot_or_defer(
+                adjustment,
+                module=module,
+                server_args=server_args,
+                allow_repin=restore_pins,
+            )
         return None
     currently_enabled = {
         manager.enabled for manager in module.layerwise_offload_managers
@@ -727,7 +751,7 @@ def _rollback_layerwise_change(
     elif not previous_enabled and current_enabled:
         module.disable_offload()
     _restore_auto_residency_mode(adjustment, server_args=server_args)
-    module.restore_layerwise_residency_layout(
+    module.set_layerwise_residency_layout(
         adjustment.previous_layerwise_resident_layers,
         adjustment.previous_layerwise_residency_policies
         or module.layerwise_residency_policies(),
@@ -736,6 +760,6 @@ def _rollback_layerwise_change(
         raise RuntimeError("lost previous layerwise host placement")
     previous_pins = adjustment.previous_layerwise_pinned_layers
     if not restore_pins:
-        return lambda: module.restore_layerwise_pinned_layers(previous_pins)
-    module.restore_layerwise_pinned_layers(previous_pins)
+        return lambda: module.set_layerwise_pinned_layers(previous_pins)
+    module.set_layerwise_pinned_layers(previous_pins)
     return None

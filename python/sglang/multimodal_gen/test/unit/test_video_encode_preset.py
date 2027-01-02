@@ -363,6 +363,18 @@ def test_materialized_video_uses_pyav(
         assert audio[0]["channels"] == 2
 
 
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+@pytest.mark.parametrize("encode", [x264.save_video_ffmpeg, save_video_pyav])
+def test_x264_preserves_1080p(tmp_path, encode):
+    """Macroblock padding must not stretch a 1080p frame to 1088 visible rows."""
+    av = pytest.importorskip("av")
+    path = str(tmp_path / "1080p.mp4")
+    encode(path, [np.zeros((1080, 1920, 3), dtype=np.uint8)], fps=25, quality=8)
+    with av.open(path) as video:
+        frame = next(video.decode(video=0))
+        assert (frame.width, frame.height) == (1920, 1080)
+
+
 def test_pyav_failure_is_reported(tmp_path):
     pytest.importorskip("av")
     with pytest.raises(RuntimeError, match="PyAV video encoding failed"):

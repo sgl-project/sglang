@@ -2546,7 +2546,6 @@ def test_warmup_tail_prefetch_oom_still_reports_its_peaks_to_the_record(monkeypa
             req=SimpleNamespace(metrics=None),
             workload=(64, 64, 1, 1),
             baseline_allocated_bytes=2,
-            baseline_reserved_bytes=3,
             succeeded=False,
         )
 

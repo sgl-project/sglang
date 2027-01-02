@@ -271,6 +271,7 @@ class NPUDeepSeekV4IndexerPool(DeepSeekV4IndexerPool):
     def __init__(self, *args, kernel_page_size: int, **kwargs):
         # Set before super().__init__, which calls _create_buffer().
         self._kernel_page_size = kernel_page_size
+        kwargs.setdefault("use_bf16_indexer", False)
         super().__init__(*args, **kwargs)
 
     def _create_buffer(self):
