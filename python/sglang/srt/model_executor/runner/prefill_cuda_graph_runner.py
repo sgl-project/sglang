@@ -462,6 +462,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     """
 
     _use_draft_input_embeds = False
+    # True when the captured forward's signature names no input_embeds parameter, so
+    # capture embeds the token ids directly and a replay would drop a multimodal batch's
+    # images. Keeps such batches eager regardless of the backend.
+    _body_ignores_input_embeds = False
     _fa4_prefill = False
     _backend_can_run_prefill_cuda_graph = None
     # The backend's batch-dependent check, judged from a ScheduleBatch for the DP vote.
@@ -898,6 +902,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 ),
                 None,
             )
+            self._body_ignores_input_embeds = self._input_embeds_arg_idx is None
 
         # DCP extend attention reads KV through a gather buffer in attn_dcp_metadata.
         self._dcp_extend_active = get_parallel().attn_dcp_size > 1 and hasattr(
@@ -1689,6 +1694,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         ):
             return False
         if contains_mm_inputs and self._text_only_bcg:
+            return False
+        if contains_mm_inputs and self._body_ignores_input_embeds:
             return False
         # Full replay bypasses forward_extend's Python image-mask guard.
         # Keep FA4 multimodal prefill eager until its full-graph path is
