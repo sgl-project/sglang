@@ -1,8 +1,9 @@
-"""Model-independent image decode parity for Rust MM.
+"""Model-independent image decode and resize parity for Rust MM.
 
 Covers ``decode_rgb`` in ``rust/sglang-mm/src/common/mod.rs`` (via the
 ``_core.common.image_decode_rgb`` binding), against PIL's
-``Image.open(...).convert("RGB")``.
+``Image.open(...).convert("RGB")``, and ``_core.common.resize_rgb`` against PIL
+and torchvision.
 """
 
 import io
@@ -11,7 +12,10 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import torch
 from PIL import Image
+from torchvision.transforms.v2 import InterpolationMode
+from torchvision.transforms.v2.functional import resize
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -83,13 +87,30 @@ class TestRustImageDecode(CustomTestCase):
             with self.subTest(fmt=name):
                 self.assert_matches_pil(data)
 
+    def test_resize_matches_pil_and_torchvision_exactly(self):
+        rgb = np.random.default_rng(5).integers(0, 256, (61, 97, 3), dtype=np.uint8)
+        w, h = 40, 131
+        image = Image.fromarray(rgb)
+        aten = resize(
+            torch.from_numpy(rgb).permute(2, 0, 1), [h, w], InterpolationMode.BICUBIC
+        )
+        cases = {
+            "pil_bicubic": image.resize((w, h), Image.Resampling.BICUBIC),
+            "pil_lanczos": image.resize((w, h), Image.Resampling.LANCZOS),
+            "aten_u8": aten.permute(1, 2, 0),
+        }
+        for resample, expected in cases.items():
+            with self.subTest(resample=resample):
+                actual = CORE.common.resize_rgb(rgb, w, h, resample)
+                np.testing.assert_array_equal(
+                    np.asarray(actual).reshape(h, w, 3), np.asarray(expected)
+                )
+
     def test_unsupported_inputs_fail(self):
         gray16 = Image.fromarray(np.zeros((9, 9), dtype=np.uint16))
         cases = {
             "corrupt": b"not an image",
-            # >8-bit depths must error (the request is then rejected — there
-            # is no Python fallback) — never silently diverge from PIL's
-            # clipping.
+            # >8-bit depths must error, never silently diverge from PIL's clipping.
             "png16": encode(gray16, "PNG"),
         }
         for name, data in cases.items():

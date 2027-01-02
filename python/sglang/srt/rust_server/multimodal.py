@@ -78,7 +78,7 @@ class RustMmVideoSpec(msgspec.Struct, frozen=True, kw_only=True):
 class RustMmSpec(msgspec.Struct, frozen=True, kw_only=True):
     """Resolved parameters of the Rust MM pipeline for one model,
     consumed by the Rust worker pool (as the typed extension ``MmSpec``, see
-    :meth:`RustServer._build_mm_spec`), the ``_multimodal`` parity API
+    :meth:`RustServer._build_mm_spec`), the MM cache namespace
     (:meth:`rust_json`) and the drain adapter
     (:meth:`RustMmProcessor.wrap_encoded`)."""
 
@@ -108,9 +108,6 @@ class RustMmSpec(msgspec.Struct, frozen=True, kw_only=True):
         return 3 * self.temporal_patch_size * self.patch_size * self.patch_size
 
     def rust_json(self) -> str:
-        """The subset `sglang_mm::registry::pipeline_from_spec` parses — the
-        JSON form the ``_multimodal`` parity API takes; the server itself is
-        handed the typed ``MmSpec`` instead."""
         fields = (
             f for f in self.__struct_fields__ if f not in self.DRAIN_ONLY + ("video",)
         )
@@ -149,8 +146,7 @@ class _AudioResolver(Protocol):
 
 
 class RustMmFamily(msgspec.Struct, frozen=True, kw_only=True):
-    """The Python half of one Rust MM family (an arm of
-    `sglang_mm::registry::pipeline_from_spec`): which models it serves.
+    """The Python half of one Rust MM family: which models it serves.
     Supporting a new model family = one entry in :data:`RUST_MM_FAMILIES`
     plus its Rust arm — the launch gate is data-driven."""
 
