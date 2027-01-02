@@ -56,7 +56,7 @@ class TestQwen35GDNPackedFP8InProj(CustomTestCase):
             use_aiter_bpreshuffle_gemm,
         )
 
-        if not use_aiter_bpreshuffle_gemm(64):
+        if not use_aiter_bpreshuffle_gemm(64, 32):
             raise unittest.SkipTest("packing targets aiter's bpreshuffle FP8 GEMM")
         cls.module = qwen3_5
         cls.gdn_cls = qwen3_5.Qwen3_5GatedDeltaNet
