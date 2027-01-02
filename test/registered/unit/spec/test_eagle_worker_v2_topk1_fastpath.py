@@ -6,13 +6,30 @@ tests check that the pre-allocated `parent_list` / `top_scores_index` match the
 slow path (`organize_draft_results`) for num_steps in {1, 2, 3, 4}.
 """
 
+import contextlib
+import json
+import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    CudaGraphConfig,
+    Phase,
+    PhaseConfig,
+    check_cuda_graph_backend,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_exec
+from sglang.srt.speculative import eagle_worker_v2 as eagle
+from sglang.srt.speculative.adaptive_runtime_state import (
+    AdaptiveController,
+    SpecRuntimeState,
+)
+from sglang.srt.speculative.adaptive_spec_params import AdaptiveSpeculativeParams
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.eagle_utils import organize_draft_results
 from sglang.srt.speculative.eagle_worker_common import (
@@ -171,6 +188,67 @@ class TestEagleWorkerV2BackendFallback(CustomTestCase):
             self.assertIs(worker.draft_runner.attn_backend, candidate_backend)
 
         self.assertIs(worker.draft_runner.attn_backend, initial_backend)
+
+    def test_adaptive_tiers_capture_only_batch_sizes_that_reach_them(self):
+        """Without --cuda-graph-bs, each adaptive tier captures only the default
+        batch sizes routed to it, a tier no batch size reaches captures nothing,
+        and the live graph config is unchanged afterwards."""
+        config = CudaGraphConfig(
+            decode=PhaseConfig(backend=Backend.FULL, bs=[1, 4, 8]),
+            prefill=PhaseConfig(backend=Backend.DISABLED),
+        )
+        override = get_context().override_server_args(
+            cuda_graph_bs_decode=None, cuda_graph_config=config
+        )
+        override.install()
+        self.addCleanup(override.restore)
+
+        worker = self._make_adaptive_worker(object())
+        worker.draft_parallel_layout = None
+        worker.draft_runner.init_cuda_graphs = lambda **kwargs: None
+        worker.draft_runner.canary_manager = None
+        worker._enable_vocab_shard_draft = lambda: False
+        worker._capture_cuda_graphs = lambda: None
+        captured = {}
+
+        def build_state(speculative_num_steps, speculative_num_draft_tokens, **kwargs):
+            with worker._override_worker_state(
+                speculative_num_steps, speculative_num_draft_tokens, **kwargs
+            ):
+                # The gate and the list every decode graph runner reads.
+                captured[speculative_num_steps] = (
+                    []
+                    if check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
+                    else get_exec().graph.cuda_graph_config.decode.bs
+                )
+            return SpecRuntimeState(
+                speculative_num_steps,
+                speculative_num_draft_tokens,
+                *[object() for _ in range(6)],
+            )
+
+        worker.build_adaptive_runtime_state = build_state
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
+            json.dump(
+                {
+                    "1": {"candidate_steps": [3]},
+                    "5": {"candidate_steps": [4]},
+                    "8": {"candidate_steps": [1]},
+                },
+                f,
+            )
+            f.flush()
+            params = AdaptiveSpeculativeParams(initial_steps=2, cfg_path=f.name)
+        worker.adaptive_controller = AdaptiveController(worker, params)
+
+        with patch.object(
+            eagle, "draft_scope", lambda *args, **kwargs: contextlib.nullcontext()
+        ):
+            worker.init_cuda_graphs()
+
+        self.assertEqual(captured, {1: [8], 3: [1, 4], 4: []})
+        self.assertEqual(get_exec().graph.cuda_graph_config, config)
+        self.assertIsNone(get_exec().graph.cuda_graph_bs_decode)
 
 
 if __name__ == "__main__":
