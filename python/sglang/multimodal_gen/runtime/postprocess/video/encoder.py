@@ -280,7 +280,7 @@ class CudaVideoEncoder:
         if os.path.splitext(save_file_path)[1].lower() != ".mp4":
             return False
         quality = output_compression / 10 if output_compression is not None else 5
-        return 1 <= quality <= 10
+        return 0 <= quality <= 10
 
     @classmethod
     def open(
