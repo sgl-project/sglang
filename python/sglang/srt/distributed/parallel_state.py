@@ -861,21 +861,27 @@ class GroupCoordinator:
         always emit the out-of-place op with method "auto" and resolve the
         method at runtime inside the op.
         """
+        method = self.all_reduce_method(input_)
         # Bypass the function if we are using only 1 GPU.
-        if self.world_size == 1:
+        if method == "none":
             return input_
-
-        if input_.is_cpu:
-            if is_shm_available(input_.dtype, self.world_size, self.local_size):
-                torch.ops.sgl_kernel.shm_allreduce(input_, REDUCE_OP_SUM)
-            else:
-                torch.distributed.all_reduce(input_, group=self.device_group)
+        if method == "cpu_shm":
+            torch.ops.sgl_kernel.shm_allreduce(input_, REDUCE_OP_SUM)
             return input_
-
-        if self.hpu_communicator is not None and not self.hpu_communicator.disabled:
+        if method == "cpu":
+            torch.distributed.all_reduce(input_, group=self.device_group)
+            return input_
+        if method == "hpu":
             return self.hpu_communicator.all_reduce(input_)
-
-        if self.xpu_communicator is not None and not self.xpu_communicator.disabled:
+        if method == "pynccl_symm":
+            self.debug_check_symmetric_mempool(self, {"input": input_}, "all_reduce")
+            pynccl_comm = self.get_available_pynccl_comm()
+            with pynccl_comm.change_state(enable=True):
+                pynccl_comm.all_reduce(input_)
+                return input_
+        if method == "flashinfer":
+            return flashinfer_allreduce(input_, group_name=self.unique_name)
+        if method == "xpu":
             # Route through inplace_all_reduce custom op so Dynamo treats this as
             # an opaque call and does not decompose it into _c10d_functional primitives
             # (which invoke sycl_event.wait() and break XPU graph capture).
@@ -885,11 +891,37 @@ class GroupCoordinator:
             # used by xpu_communicator).
             inplace_all_reduce(input_, group_name=self.unique_name)
             return input_
+        if method == "inplace":
+            inplace_all_reduce(input_, group_name=self.unique_name)
+            return input_
+        return outplace_all_reduce(
+            input_,
+            group_name=self.unique_name,
+            outplace_all_reduce_method=method,
+        )
 
+    def all_reduce_method(self, input_: torch.Tensor) -> str:
+        """The path ``all_reduce(input_)`` takes now, without running it.
+
+        One of "none" (single rank), "cpu_shm", "cpu", "hpu", "xpu", "pynccl_symm",
+        "flashinfer", "inplace", the out-of-place method ("tlx", "ca", "pcie_ipc",
+        "qr", "pymscclpp", "torch_symm_mem", "pynccl"), or "auto" under Dynamo tracing
+        when the out-of-place op picks its method at runtime.
+        """
+        if self.world_size == 1:
+            return "none"
+        if input_.is_cpu:
+            if is_shm_available(input_.dtype, self.world_size, self.local_size):
+                return "cpu_shm"
+            return "cpu"
+        if self.hpu_communicator is not None and not self.hpu_communicator.disabled:
+            return "hpu"
+        if self.xpu_communicator is not None and not self.xpu_communicator.disabled:
+            return "xpu"
         pynccl_comm = self.get_available_pynccl_comm()
         if torch.compiler.is_compiling():
             if self._can_use_flashinfer_allreduce(input_):
-                return flashinfer_allreduce(input_, group_name=self.unique_name)
+                return "flashinfer"
 
             # Byte-size thresholds in method selection (e.g. `_pick_algo` or
             # `should_mscclpp_allreduce`) would guard on the symbolic token dim
@@ -897,7 +929,7 @@ class GroupCoordinator:
             # the opaque custom op. Groups without any accelerated
             # communicator keep the inplace split op so their collective
             # stays outside captured graphs. The symmetric-memory in-place
-            # path below is deliberately bypassed under compile: its raw
+            # path is deliberately bypassed under compile: its raw
             # pynccl call is untraceable (hard error with fullgraph, graph
             # break otherwise) and its in-place contract does not fit the
             # outplace custom op.
@@ -909,14 +941,13 @@ class GroupCoordinator:
                 and self.torch_symm_mem_comm is None
                 and pynccl_comm is None
             ):
-                inplace_all_reduce(input_, group_name=self.unique_name)
-                return input_
-            return outplace_all_reduce(
-                input_,
-                group_name=self.unique_name,
-                outplace_all_reduce_method="auto",
-            )
+                return "inplace"
+            return "auto"
+        return self._eager_all_reduce_method(input_, pynccl_comm=pynccl_comm)
 
+    def _eager_all_reduce_method(
+        self, input_: torch.Tensor, *, pynccl_comm: Optional[Any]
+    ) -> str:
         should_use_pymscclpp_allreduce = (
             self.pymscclpp_comm is not None
             and self.pymscclpp_comm.should_mscclpp_allreduce(input_)
@@ -934,27 +965,18 @@ class GroupCoordinator:
             and not should_use_pymscclpp_allreduce
             and not should_use_custom_allreduce
         ):
-            self.debug_check_symmetric_mempool(self, {"input": input_}, "all_reduce")
-            with pynccl_comm.change_state(enable=True):
-                pynccl_comm.all_reduce(input_)
-                return input_
+            return "pynccl_symm"
 
         if self._can_use_flashinfer_allreduce(input_):
-            return flashinfer_allreduce(input_, group_name=self.unique_name)
+            return "flashinfer"
 
         outplace_all_reduce_method = self._resolve_outplace_all_reduce_method(
             input_=input_,
             should_use_pymscclpp_allreduce=should_use_pymscclpp_allreduce,
         )
         if outplace_all_reduce_method is not None:
-            return outplace_all_reduce(
-                input_,
-                group_name=self.unique_name,
-                outplace_all_reduce_method=outplace_all_reduce_method,
-            )
-        else:
-            inplace_all_reduce(input_, group_name=self.unique_name)
-            return input_
+            return outplace_all_reduce_method
+        return "inplace"
 
     def quant_all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         """

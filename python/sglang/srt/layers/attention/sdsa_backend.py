@@ -43,6 +43,7 @@ import torch
 
 from sglang.srt.layers.attention.trtllm_mha_backend import (
     TRTLLMHAAttnBackend,
+    TRTLLMHAVerifyView,
     _trtllm_native_nvfp4_kv_buffer,
 )
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
@@ -309,6 +310,14 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
             self.extend_rows,
             union=self.extend_union,
         )
+
+    def verify_view(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> Optional[TRTLLMHAVerifyView]:
+        # Target verify runs _sparse_attention, never the dense verify decode.
+        if forward_batch.forward_mode.is_target_verify():
+            return None
+        return super().verify_view(layer, forward_batch)
 
     def _store(self, layer, forward_batch, k, v, index_k) -> None:
         # The current tokens are causal keys of their own rows: write them first.
