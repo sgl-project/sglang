@@ -217,6 +217,17 @@ class TestCliGuide(CustomTestCase):
                 self.assertIn(message, stderr)
                 self.assertIn("launching it with the default flags", stderr)
 
+    def test_h20_detection_preserves_more_specific_names(self):
+        """The H20 recipe must not match other devices whose names contain H20."""
+        for device, expected in (
+            ("NVIDIA H20", ("h20",)),
+            ("NVIDIA H20-3E", ("h20-3e",)),
+            (H200, ("h200",)),
+            ("NVIDIA GH200", ()),
+        ):
+            with self.subTest(device=device):
+                self.assertEqual(guide._hardware_ids(device), expected)
+
     def test_a100_80gb_detection_excludes_40gb_mig_and_a1000(self):
         for device, expected in (
             ("NVIDIA A100-SXM4-80GB", ("a100",)),

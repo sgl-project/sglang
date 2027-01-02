@@ -9,16 +9,17 @@ export const config = {
   modelName: "Qwen4-35B-A3B",
 
   supportedHardware: [
-    "h200", "b200", "b300", "gb300",
+    "h200", "h20", "b200", "b300", "gb300",
     "dgx-spark", "rtxpro6000", "rtx5090", "gpu-16gb",
     "mi350x", "mi355x",
     "m890", "810e",
     "a5", "a3",
   ],
 
-  // Workstation / desktop GPUs and PPU devices the shared HARDWARE_CATALOG does not carry.
+  // GPUs and PPU devices the shared HARDWARE_CATALOG does not carry.
   // PPU is T-HEAD's SAIL device (docs/docs/hardware-platforms/sail.mdx).
   hardware: [
+    { id: "h20", label: "H20", vram: "96GB", vendor: "hopper" },
     { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96GB",  vendor: "blackwell" },
     { id: "rtx5090",    label: "RTX 5090",     vram: "32GB",  vendor: "blackwell" },
     { id: "gpu-16gb", label: "16 GB GPU (Experimental)", vram: "64 GB host RAM", vendor: "nvidia" },
@@ -28,7 +29,7 @@ export const config = {
 
   hardwareGroups: [
     { label: "Local Devices", items: ["dgx-spark", "rtxpro6000", "rtx5090", "gpu-16gb"] },
-    { label: "NVIDIA",        items: ["b300", "gb300", "b200", "h200"] },
+    { label: "NVIDIA",        items: ["b300", "gb300", "b200", "h200", "h20"] },
     { label: "AMD",           items: ["mi350x", "mi355x"] },
     { label: "PPU",           items: ["m890", "810e"] },
     { label: "Ascend NPU",    items: ["a5", "a3"] },
@@ -37,8 +38,9 @@ export const config = {
   // The PPU recipes run inside a prepared SAIL container. Device passthrough
   // is platform-specific; do not generate the shared NVIDIA Docker wrapper.
   // Both NVFP4 exports and the Zhenwu PPU recipes are Python-only (no published Docker image yet).
+  // The H20 recipe uses a pinned source build.
   // Ascend NPU is also Python-only and points at the PR checkouts below.
-  runModes: (s) => ["nvfp4", "nvfp4-nvda"].includes(s.quant) || ["m890", "810e", "a5", "a3"].includes(s.hw)
+  runModes: (s) => ["nvfp4", "nvfp4-nvda"].includes(s.quant) || ["h20", "m890", "810e", "a5", "a3"].includes(s.hw)
     ? ["python"] : ["python", "docker"],
 
   // Ascend NPU source checkouts: SGLang with PRs #55182 + #54155, and
@@ -48,7 +50,9 @@ export const config = {
       + 'export KERNEL_PYTHON_DIR={{NPU_KERNEL_PYTHON_DIR}} &&\n'
       + 'export PYTHONPATH="$SGLANG_PYTHON_DIR:$KERNEL_PYTHON_DIR${PYTHONPATH:+:$PYTHONPATH}"'
     : "",
-  pythonCommandNote: (s) => ["a5", "a3"].includes(s.hw)
+  pythonCommandNote: (s) => s.hw === "h20"
+    ? { text: "Eight H20 GPUs (96 GB each)", label: "source setup and results", href: "#h20-96gb" }
+    : ["a5", "a3"].includes(s.hw)
     ? {
         text: "Ascend NPU source build:",
         label: "see Install →",
@@ -174,6 +178,8 @@ export const config = {
                   "--speculative-draft-kv-cache-dtype bf16",
                   "--speculative-use-block-verification"],
           disable: [
+            { when: { hw: ["h20"] },
+              reason: "The H20 recipe covers BF16 with and without MTP." },
             { when: { hw: ["gpu-16gb"] },
               reason: "Paged experts support speculative decoding with the in-checkpoint NEXTN head only." },
             { when: { hw: ["mi350x", "mi355x", "m890", "810e"] },
@@ -1046,6 +1052,91 @@ export const config = {
         "--speculative-use-block-verification",
         "--reasoning-parser auto",
         "--tool-call-parser auto",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    // H20 (96 GB), eight GPUs per node. See the pinned source build in the guide.
+    {
+      match: { hw: "h20", variant: "35b-a3b", quant: "bf16", strategy: "mtp" },
+      nnodes: 1,
+      verified: true,
+      env: [
+        "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python",
+        "SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION=0",
+      ],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--trust-remote-code",
+        "--served-model-name Qwen4-35B-A3B",
+        "--tp-size 8",
+        "--attn-dp-size 8",
+        "--ep-size 8",
+        "--moe-a2a-backend deepep",
+        "--deepep-mode auto",
+        "--moe-runner-backend deep_gemm",
+        "--dtype bfloat16",
+        "--qsa-indexer-dtype fp8_e4m3",
+        "--attention-backend fa3",
+        "--linear-attn-prefill-backend flashinfer",
+        "--linear-attn-decode-backend flashinfer",
+        "--context-length 262144",
+        "--max-running-requests 128",
+        "--cuda-graph-max-bs-decode 16",
+        "--chunked-prefill-size 32768",
+        "--mem-fraction-static 0.70",
+        "--disable-prefill-cuda-graph",
+        "--enable-metrics",
+        "--tool-call-parser qwen3_coder",
+        "--reasoning-parser qwen3",
+        "--mamba-radix-cache-strategy extra_buffer",
+        "--max-mamba-cache-size 1760",
+        "--max-total-tokens 1120000",
+        "--speculative-algorithm NEXTN",
+        "--speculative-num-steps 3",
+        "--speculative-eagle-topk 1",
+        "--speculative-num-draft-tokens 4",
+        "--speculative-moe-a2a-backend deepep",
+        "--speculative-moe-runner-backend deep_gemm",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "h20", variant: "35b-a3b", quant: "bf16", strategy: "none" },
+      nnodes: 1,
+      verified: true,
+      env: [
+        "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python",
+        "SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION=0",
+      ],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--trust-remote-code",
+        "--served-model-name Qwen4-35B-A3B",
+        "--tp-size 8",
+        "--attn-dp-size 8",
+        "--ep-size 8",
+        "--moe-a2a-backend deepep",
+        "--deepep-mode auto",
+        "--moe-runner-backend deep_gemm",
+        "--dtype bfloat16",
+        "--qsa-indexer-dtype fp8_e4m3",
+        "--attention-backend fa3",
+        "--linear-attn-prefill-backend flashinfer",
+        "--linear-attn-decode-backend flashinfer",
+        "--context-length 262144",
+        "--max-running-requests 128",
+        "--cuda-graph-max-bs-decode 16",
+        "--chunked-prefill-size 32768",
+        "--mem-fraction-static 0.70",
+        "--disable-prefill-cuda-graph",
+        "--enable-metrics",
+        "--tool-call-parser qwen3_coder",
+        "--reasoning-parser qwen3",
+        "--mamba-radix-cache-strategy extra_buffer",
+        "--max-mamba-cache-size 1760",
+        "--max-total-tokens 1120000",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
