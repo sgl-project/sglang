@@ -262,8 +262,10 @@ def tile_clip(
     tol: float = ASPECT_TOL,
     device: torch.device | str = "cpu",
     antialias: bool = False,
+    *,
+    history: bool = False,
 ) -> torch.Tensor:
-    """``(1, 3, T, tile_h, 2 * tile_w)`` float32 clip with integer values in [0, 255]; exterior left, wrist right."""
+    """Tile exterior and wrist in [0, 255]. Keep history in uint8 until VAE encoding."""
     if wrist is None:
         raise ValueError("The tile canvas needs the exterior and the wrist view.")
     tiles = [_tile_view(v, tile_h, tile_w, tol, antialias) for v in (exterior, wrist)]
@@ -271,7 +273,9 @@ def tile_clip(
         raise ValueError(
             f"exterior has {tiles[0].shape[0]} frames, wrist has {tiles[1].shape[0]}"
         )
-    canvas = torch.cat(tiles, dim=-1).float()
+    canvas = torch.cat(tiles, dim=-1)
+    if not history:
+        canvas = canvas.float()
     return canvas.permute(1, 0, 2, 3).unsqueeze(0).to(device)
 
 
@@ -332,7 +336,9 @@ def executed_clip(
         return None
     wrist_chunk = wrist[-(need + 1) : -1].astype(np.uint8)
     tile_h, tile_w, tol = _tile_args(tile_size, aspect_tol)
-    clip = tile_clip(ext_chunk, wrist_chunk, tile_h, tile_w, tol, device, antialias)
+    clip = tile_clip(
+        ext_chunk, wrist_chunk, tile_h, tile_w, tol, device, antialias, history=True
+    )
     return clip, pose8_history(obs, need)
 
 

@@ -18,6 +18,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.p
     reference_observation,
 )
 from sglang.multimodal_gen.runtime.vla.praxis import bimanual as bm
+from sglang.multimodal_gen.runtime.vla.praxis import rig
 from sglang.multimodal_gen.runtime.vla.praxis.geometry import (
     NormStats,
     pose8_to_10d,
@@ -418,13 +419,40 @@ def _session(**kwargs) -> bm.BimanualSession:
     )
 
 
+@pytest.mark.parametrize("antialias", [False, True])
+def test_droid_history_matches_current_frame_pixels(antialias):
+    """Moving a frame into byte history must preserve the pixels seen by the VAE."""
+    rng = np.random.default_rng(0)
+    obs = {
+        key: rng.integers(0, 256, (2, 117, 208, 3), dtype=np.uint8)
+        for key in ("image.exterior", "image.wrist")
+    }
+    tile_size = (224, 416)
+    current = rig.current_clip(
+        {k: v[0] for k, v in obs.items()}, tile_size=tile_size, antialias=antialias
+    )
+    history, _ = rig.executed_clip(
+        obs, need=1, tile_size=tile_size, antialias=antialias
+    )
+    assert history.dtype == torch.uint8
+    torch.testing.assert_close(history.float(), current, rtol=0, atol=0)
+
+
 def test_session_builds_context_from_the_executed_frames():
     session = _session()
     first = session.prepare(_obs(25))
     assert first.depth == 0 and first.proprio_all.shape == (1, 1, 20)
     assert first.anchor.shape == (1, 48, 1, 16, 78)
-    assert len(session.finish(first, torch.zeros(1, 6, 80))) == 21
-    second = session.prepare(_obs(25))
+    executed = len(session.finish(first, torch.zeros(1, 6, 80)))
+    assert executed == 21
+    obs = _obs(25)
+    second = session.prepare(obs)
+    anchor = session.stream.anchor_frame()
+    expected = bm.canvas_clip(
+        {k: v[-executed - 1 : -executed] for k, v in bm.view_stacks(obs).items()}
+    )
+    assert anchor.dtype == torch.uint8
+    torch.testing.assert_close(anchor.float(), expected, rtol=0, atol=0)
     assert second.depth == 1 and len(second.cleans) == 1
     assert second.proprio_all.shape == (1, 2, 20)
     assert len(session.finish(second, torch.zeros(1, 6, 80))) == 24
