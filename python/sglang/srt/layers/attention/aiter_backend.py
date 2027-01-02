@@ -87,7 +87,9 @@ try:
         unified_attention_3d_mtp_func,
         unified_attention_3d_mtp_ragged_func,
     )
+    _AITER_AVAILABLE = True
 except ImportError:
+    _AITER_AVAILABLE = False
     _unified_attention_has_equal_seqlen_q = False
     print(
         "aiter is AMD specific kernel library. Please make sure aiter is installed on your AMD device."
@@ -869,6 +871,13 @@ class AiterAttnBackend(AttentionBackend):
         kv_indptr_buf: Optional[torch.Tensor] = None,
         topk: int = 1,
     ):
+        if not _AITER_AVAILABLE:
+            raise RuntimeError(
+                "--attention-backend aiter requires the `aiter` package, which is "
+                "an AMD-specific kernel library and is not installed in this "
+                "environment. Install aiter on an AMD device or choose a different "
+                "--attention-backend (e.g. flash_attention, triton, torch_native)."
+            )
         super().__init__()
         # Lazy import to avoid the initialization of cuda context
         from sglang.kernels.ops.attention.extend_attention import extend_attention_fwd
