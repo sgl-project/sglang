@@ -176,9 +176,6 @@ class TestForwardPagedFlashAttn(CustomTestCase):
         def kernel_output(query, *args, **kwargs):
             return query.new_ones((query.shape[0], 2, 3)), None
 
-        q = torch.ones(4, 8, dtype=torch.bfloat16)
-        k = torch.ones(2, 4, 1, 4, dtype=q.dtype)
-        v = torch.ones(2, 4, 1, 3, dtype=q.dtype)
         mask = torch.zeros(2, 2, dtype=torch.int8)
         scale = torch.full((1,), 127, dtype=torch.uint8)
         layer = SimpleNamespace(
@@ -193,8 +190,15 @@ class TestForwardPagedFlashAttn(CustomTestCase):
                 prepare_query=lambda query, layout: (query, scale), p_scale=0.5
             ),
         )
-        for quant in (False, True):
-            with self.subTest(quant=quant):
+        for quant, dtype in (
+            (False, torch.float16),
+            (False, torch.bfloat16),
+            (True, torch.bfloat16),
+        ):
+            with self.subTest(quant=quant, dtype=dtype):
+                q = torch.ones(4, 8, dtype=dtype)
+                k = torch.ones(2, 4, 1, 4, dtype=dtype)
+                v = torch.ones(2, 4, 1, 3, dtype=dtype)
                 metadata = ForwardMetadata(
                     block_tables=torch.zeros(4, 2, dtype=torch.int32),
                     cu_seqlens_q=torch.arange(5, dtype=torch.int32),
@@ -249,7 +253,7 @@ class TestForwardPagedFlashAttn(CustomTestCase):
                     num_query_tokens=0,
                     pad_to_num_tokens=4,
                 )
-                self.assertEqual(output.dtype, torch.bfloat16)
+                self.assertEqual(output.dtype, dtype)
                 self.assertEqual(output.shape, (4, 6))
                 self.assertEqual(torch.count_nonzero(output).item(), 0)
                 self.assertEqual(active.call_count, 2)

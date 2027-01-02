@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from sglang.srt.hardware_backend.npu.graph_runner import npu_cudagraph_backend as mod
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import decode_cuda_graph_runner as runner_mod
 from sglang.test.ci.ci_register import register_npu_ci
 
@@ -220,6 +221,43 @@ def test_replay_respects_attention_cpu_length_capability(
         assert output == "device-output"
         graph.replay.assert_called_once_with()
         backend.replay_with_input_update.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "multi_layer,quant", [(True, False), (True, True), (False, False)]
+)
+def test_flash_attn_replay_uses_device_lengths(multi_layer, quant):
+    """Flash attention skips host rebinding even when a hybrid peer needs CPU lengths."""
+    from sglang.srt.speculative.multi_layer_eagle_draft_extend_cuda_graph_runner import (
+        MultiLayerEagleDraftExtendCudaGraphRunner,
+    )
+
+    backend, runner, attention = make_backend()
+    attention.use_flash_attn = not quant
+    attention.use_quant_flash_attn = quant
+    attention.needs_cpu_seq_lens = False
+    if multi_layer:
+        backend._decode_runner = mock.Mock(
+            spec=MultiLayerEagleDraftExtendCudaGraphRunner,
+            model_runner=runner.model_runner,
+            attn_backend=attention,
+        )
+    else:
+        runner.attn_backend = SimpleNamespace(
+            full_attn_backend=attention, needs_cpu_seq_lens=True
+        )
+        runner.model_runner.model_config.hf_config.architectures = ["LlamaForCausalLM"]
+    output = torch.zeros(1)
+    backend._graphs = {"key": SimpleNamespace(replay=lambda: output.add_(1))}
+    backend._outputs = {"key": output}
+    backend.replay_with_input_update = mock.Mock(
+        side_effect=AssertionError("unexpected FIA host update")
+    )
+    batch = SimpleNamespace(
+        seq_lens_cpu=None if multi_layer else torch.tensor([10, 11]),
+        forward_mode=ForwardMode.DRAFT_EXTEND_V2 if multi_layer else ForwardMode.DECODE,
+    )
+    assert backend.replay("key", batch).item() == 1
 
 
 def test_device_length_graph_loads_inputs_and_slices_output_without_host_update():
