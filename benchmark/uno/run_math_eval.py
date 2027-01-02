@@ -354,11 +354,13 @@ def _write_markdown(path: Path, summary: dict[str, Any]) -> None:
         lines.append(
             f"| {name} | {metrics['accuracy']:.2%} | {tpf} | {tps} | {request_tps} |"
         )
+    macro_tpf = summary["macro_average_tokens_per_forward"]
+    macro_tpf_text = f"{macro_tpf:.3f}" if macro_tpf is not None else "—"
     lines.extend(
         [
             "| **Average** | "
             f"**{summary['macro_average_accuracy']:.2%}** | "
-            f"**{summary['macro_average_tokens_per_forward']:.3f}** | "
+            f"**{macro_tpf_text}** | "
             f"**{summary['tokens_per_second']:.2f}** | "
             f"**{summary['tokens_per_second_per_request']:.2f}** |",
             "",
@@ -459,7 +461,9 @@ def _write_results(
         "tokens_per_second_per_request": tokens_per_second_per_request,
         "num_forwards": totals["forwards"],
         "tokens_per_forward": _divide(totals["tokens"], totals["forwards"]),
-        "macro_average_tokens_per_forward": sum(dataset_tpfs) / len(dataset_tpfs),
+        "macro_average_tokens_per_forward": _divide(
+            sum(dataset_tpfs), len(dataset_tpfs)
+        ),
         "unweighted_mean_tokens_per_forward": (
             sum(request_tpfs) / len(request_tpfs) if request_tpfs else None
         ),
