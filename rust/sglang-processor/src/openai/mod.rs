@@ -94,6 +94,8 @@ impl Responder {
 #[serde(default)]
 pub struct OpenAiSettings {
     pub allow_auto_truncate: bool,
+    /// The engine's resolved chat encoder, reported by `/server_info`.
+    pub chat_encoding_spec: Option<String>,
     pub completion_template: Option<String>,
     /// Worker-side chat template override, when reported by `/server_info`.
     pub chat_template: Option<String>,
