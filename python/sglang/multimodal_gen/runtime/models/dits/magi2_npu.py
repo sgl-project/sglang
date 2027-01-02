@@ -435,7 +435,9 @@ def unpack_w13(packed, dtype):
     return packed.movedim(0, 2).contiguous().flatten(1, 2).view(dtype).transpose(1, 2)
 
 
-def try_mhmoe(tokens, ids, probs, w13, down, scales=None, *, kind="w8a8"):
+def try_mhmoe(
+    tokens, ids, probs, w13, down, scales=None, *, kind="w8a8", prepacked=False
+):
     if scales is None:
         kind = "bf16"
     if (
@@ -460,6 +462,16 @@ def try_mhmoe(tokens, ids, probs, w13, down, scales=None, *, kind="w8a8"):
             )
         elif kind == "w4a4":
             weights = (w13[0], scales[0][0], w13[1], scales[0][1], down, scales[1])
+        elif prepacked:
+            gate_scale, up_scale = scales[0]
+            weights = (
+                w13[0],
+                gate_scale,
+                w13[1],
+                up_scale,
+                down,
+                scales[1],
+            )
         else:
             gate_scale, up_scale = scales[0].flatten(-2).unbind(0)
             weights = (

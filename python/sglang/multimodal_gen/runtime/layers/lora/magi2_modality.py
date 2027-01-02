@@ -284,6 +284,9 @@ class Magi2ModalityLinearWithLoRA(BaseLayerWithLoRA):
     def _can_run_fp8(self, x: torch.Tensor) -> bool:
         return self.base_layer._can_run_fp8(x)
 
+    def _can_run_npu_mxfp8(self, x: torch.Tensor) -> bool:
+        return self.base_layer._can_run_npu_mxfp8(x)
+
     def _can_run_bf16x3(self, x: torch.Tensor) -> bool:
         return self.base_layer._can_run_bf16x3(x)
 
@@ -668,6 +671,33 @@ class Magi2ModalityLinearWithLoRA(BaseLayerWithLoRA):
             )
             out = self._add_modality_lora_delta(
                 out, x_for_lora, modality_ids, runtime_lora_scale
+            )
+        return self._add_modality_output_offset(out, modality_ids)
+
+    def forward_prequant_npu_mxfp8(
+        self,
+        qx: torch.Tensor,
+        xs: torch.Tensor,
+        modality_ids: torch.Tensor | None = None,
+        *,
+        x_bf16: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        out = self.base_layer.forward_prequant_npu_mxfp8(
+            qx, xs, modality_ids, x_bf16=x_bf16
+        )
+        if not self.lora_active:
+            return out
+        if not self.merged:
+            runtime_lora_scale = self._runtime_lora_scale()
+            if runtime_lora_scale == 0.0:
+                return out
+            if x_bf16 is None:
+                raise RuntimeError(
+                    "forward_prequant_npu_mxfp8 requires x_bf16 when dynamic "
+                    "LoRA is active."
+                )
+            out = self._add_modality_lora_delta(
+                out, x_bf16, modality_ids, runtime_lora_scale
             )
         return self._add_modality_output_offset(out, modality_ids)
 
