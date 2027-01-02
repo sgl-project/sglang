@@ -559,6 +559,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     # Whether this batch is prefill-only (no token generation needed)
     is_prefill_only: bool = False
+    # Whether this batch is a PD decode-tail extend awaiting post-forward merge
+    pd_tail_extend: bool = False
 
     # Speculative decoding
     spec_algorithm: SpeculativeAlgorithm = None
@@ -1327,6 +1329,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     def prepare_for_decode(self):
         self.forward_mode = ForwardMode.DECODE
+        self.pd_tail_extend = False
         self._clear_tracking()
         # Decode embeds the last output token via embed_tokens; clear the stale
         # prefill-time tensors so they don't leak into ForwardBatch.
@@ -1532,6 +1535,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         )
         self.return_hidden_states = self.return_hidden_states_mode.need_capture()
         self.is_prefill_only = self.is_prefill_only and other.is_prefill_only
+        self.pd_tail_extend = False
 
     def copy(self):
         # Only contain fields that will be used by process_batch_result.

@@ -211,6 +211,7 @@ class PrefillDraftHostRows(msgspec.Struct, frozen=True, kw_only=True):
 @dataclasses.dataclass
 class GenerationBatchResult:
     logits_output: Optional[LogitsProcessorOutput] = None
+    is_pd_tail_prefill: bool = False
     pp_hidden_states_proxy_tensors: Optional[PPProxyTensors] = None
     next_token_ids: Optional[
         Union[torch.Tensor, List[torch.Tensor], List[List[int]]]

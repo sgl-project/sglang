@@ -397,6 +397,8 @@ class GenerateReqInput:
     bootstrap_host: Optional[Union[List[Optional[str]], str]] = None
     bootstrap_port: Optional[Union[List[Optional[int]], int]] = None
     bootstrap_room: Optional[Union[List[Optional[int]], int]] = None
+    # Internal recompute request: restore all KV and retain decode's pending token.
+    disagg_rebootstrap: bool = False
     bootstrap_pair_key: Optional[Union[List[Optional[str]], str]] = None
     decode_tp_size: Optional[Union[List[Optional[int]], int]] = None
 
@@ -1260,6 +1262,7 @@ class GenerateReqInput:
             bootstrap_room=(
                 self.bootstrap_room[i] if self.bootstrap_room is not None else None
             ),
+            disagg_rebootstrap=self.disagg_rebootstrap,
             bootstrap_pair_key=(
                 self.bootstrap_pair_key[i]
                 if self.bootstrap_pair_key is not None
@@ -1435,6 +1438,9 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Append fields to preserve positional IPC compatibility with the Rust frontend.
     decision_layout: Optional[List[int]] = None
     initial_reasoning_state: Optional[InitialReasoningStateType] = None
+
+    # Append-only IPC field; older senders retain the normal transfer path.
+    disagg_rebootstrap: bool = False
 
     def encode_ipc_fields(self):
         self.mm_inputs = encode_object_fields(self.mm_inputs)

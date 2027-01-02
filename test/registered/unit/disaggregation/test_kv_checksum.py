@@ -1431,8 +1431,12 @@ def _make_req(
 
 
 class TestPrefillChecksum(unittest.TestCase):
-    def _send_last(self, sched, req):
-        return sched.last_send(req)
+    def _send_last(self, sched, req, *, tail=0):
+        with patch(
+            "sglang.srt.disaggregation.prefill.get_disagg",
+            return_value=SimpleNamespace(disaggregation_decode_tail_tokens=tail),
+        ):
+            return sched.last_send(req)
 
     def test_digest_is_set_before_the_send_that_carries_it(self):
         sched = _FakePrefillScheduler(SimpleNamespace(compute=lambda *args: 0x55))
@@ -1443,6 +1447,18 @@ class TestPrefillChecksum(unittest.TestCase):
         sched.sender.send.side_effect = lambda *args, **kwargs: order.append("send")
         self._send_last(sched, _make_req(0, 7))
         self.assertEqual(order, ["digest", "send"])
+
+    def test_tail_final_send_digests_the_transferred_prefix(self):
+        """A capped final send must not leave the zero no-checksum sentinel."""
+        sched = _FakePrefillScheduler(SimpleNamespace(compute=lambda *args: 0x55))
+        req = _make_req(0, 7, start_idx=1)
+        req.disagg_rebootstrap = False
+        req.output_ids = [42]
+        page_indices = self._send_last(sched, req, tail=4)
+        page_indices.assert_called_once_with(sched, req, 3, start_idx=1)
+        sched.disagg_metadata_buffers.set_kv_checksum.assert_called_once_with(
+            req, 0x55, 0x1234
+        )
 
 
 class TestKvChecksumComparable(unittest.TestCase):

@@ -2,7 +2,7 @@ import json
 import unittest
 from functools import partial
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import numpy as np
 import torch
@@ -20,6 +20,7 @@ from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.lora.lora_manager import LoRAManager  # noqa: E402
 from sglang.srt.managers.req import Req, ReqKvInfo  # noqa: E402
 from sglang.srt.managers.req_types import FINISH_ABORT  # noqa: E402
+from sglang.srt.managers.schedule_batch import ScheduleBatch  # noqa: E402
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -30,6 +31,9 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator, pre_alloc_fill_len
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache  # noqa: E402
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.observability import req_time_stats
+from sglang.srt.observability.req_time_stats import SchedulerReqTimeStats
 from sglang.srt.runtime_context import get_context, publish, reset_context  # noqa: E402
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -593,6 +597,7 @@ class TestDecodePrebuilt(unittest.TestCase):
         scheduler.waiting_queue = IndexedReqList(ListKind.WAITING)
         scheduler.sampling_params_pool = MagicMock()
         scheduler.enable_priority_scheduling = False
+        scheduler.last_batch = None
         scheduler.running_batch = MagicMock()
         scheduler.running_batch.batch_size.return_value = 0
         scheduler.req_to_token_pool = MagicMock(size=1, resident_row_lifecycle=None)
@@ -610,7 +615,187 @@ class TestDecodePrebuilt(unittest.TestCase):
         scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
         scheduler.running_reqs = KeyedReqList(ListKind.DECODING)
         scheduler.disagg_decode_admit_cap = None
+        scheduler.enable_skip_finishing_decode = False
+        scheduler.sort_running_longest_kv_first = False
+        scheduler.enable_hisparse = False
+        scheduler.uocr_runtime = None
+        scheduler.decode_token_estimator = SimpleNamespace(
+            on_decode_step=lambda: None,
+            on_retract=lambda reqs: None,
+            new_token_ratio=1.0,
+        )
         return scheduler
+
+    def test_waiting_queue_is_sorted_before_prebuilt_selection(self):
+        scheduler = self._new_scheduler()
+        original_waiting_queue = [
+            MagicMock(rid="low", owner_list=None),
+            MagicMock(rid="high", owner_list=None),
+        ]
+        move(original_waiting_queue, scheduler.waiting_queue)
+        scheduler.waiting_queue[0].priority = 1
+        scheduler.waiting_queue[1].priority = 10
+        scheduler.enable_priority_scheduling = True
+        scheduler.schedule_planner.calc_priority.side_effect = (
+            lambda waiting_queue, _: sorted(
+                waiting_queue, key=lambda req: -req.priority
+            )
+        )
+
+        new_batch = MagicMock()
+        new_batch.is_empty.return_value = False
+        # get_new_prebuilt_batch reads the published disagg config
+        # (disaggregation_decode_enable_radix_cache).
+        with (
+            patch(
+                "sglang.srt.disaggregation.decode.ScheduleBatch.init_new",
+                return_value=new_batch,
+            ) as init_new,
+            get_context().override_server_args(
+                disaggregation_decode_enable_radix_cache=False
+            ),
+        ):
+            ret = SchedulerDisaggregationDecodeMixin.get_new_prebuilt_batch(
+                scheduler, scheduler.running_batch
+            )
+
+        self.assertIs(ret, new_batch)
+        scheduler.schedule_planner.calc_priority.assert_called_once_with(
+            ANY, scheduler.running_batch.reqs
+        )
+        selected_reqs = init_new.call_args.args[0]
+        self.assertEqual([req.rid for req in selected_reqs], ["high"])
+        self.assertEqual([req.rid for req in scheduler.waiting_queue], ["low"])
+
+    def test_overlap_waits_for_forward_before_processing_prebuilt(self):
+        scheduler = self._new_scheduler()
+        self.enterContext(
+            get_context().override_server_args(disable_overlap_schedule=False)
+        )
+        move([MagicMock(rid="request", owner_list=None)], scheduler.waiting_queue)
+
+        call_order = []
+        new_batch = MagicMock()
+        new_batch.is_empty.return_value = False
+        new_batch.prepare_for_prebuilt.side_effect = lambda: call_order.append(
+            "prepare"
+        )
+        scheduler.schedule_stream.wait_stream.side_effect = lambda _: call_order.append(
+            "wait"
+        )
+        new_batch.process_prebuilt.side_effect = lambda *_: call_order.append("process")
+
+        with (
+            patch(
+                "sglang.srt.disaggregation.decode.ScheduleBatch.init_new",
+                return_value=new_batch,
+            ),
+            get_context().override_server_args(
+                disaggregation_decode_enable_radix_cache=False
+            ),
+        ):
+            ret = SchedulerDisaggregationDecodeMixin.get_new_prebuilt_batch(
+                scheduler, scheduler.running_batch
+            )
+
+        self.assertIs(ret, new_batch)
+        scheduler.schedule_stream.wait_stream.assert_called_once_with(
+            scheduler.forward_stream
+        )
+        self.assertEqual(call_order, ["prepare", "wait", "process"])
+
+    def test_tail_extend_uses_policy_when_only_one_request_fits(self):
+        scheduler = self._new_scheduler()
+        scheduler.enable_priority_scheduling = True
+        scheduler.kv_checksum_computer = None
+        move(
+            [
+                MagicMock(
+                    rid=rid,
+                    priority=priority,
+                    owner_list=None,
+                    bootstrap_host="prefill",
+                    output_ids=[],
+                    kv=ReqKvInfo(),
+                )
+                for rid, priority in (("low", 1), ("high", 10))
+            ],
+            scheduler.waiting_queue,
+        )
+        scheduler.schedule_planner.calc_priority.side_effect = (
+            lambda queue, _: sorted(queue, key=lambda req: -req.priority)
+        )
+        batch = MagicMock()
+        batch.is_empty.return_value = False
+        with (
+            patch(
+                "sglang.srt.disaggregation.decode.ScheduleBatch.init_new",
+                return_value=batch,
+            ) as init_new,
+            get_context().override_server_args(
+                disaggregation_decode_tail_tokens=4, max_prefill_tokens=4
+            ),
+        ):
+            self.assertIs(
+                scheduler._get_new_tail_extend_batch(scheduler.running_batch), batch
+            )
+
+        self.assertEqual([req.rid for req in init_new.call_args.args[0]], ["high"])
+        self.assertEqual([req.rid for req in scheduler.waiting_queue], ["low"])
+        scheduler.sampling_params_pool.admit.assert_called_once_with(batch.reqs)
+
+    def test_tail_checksum_survivors_define_batch_grammar(self):
+        scheduler = self._new_scheduler()
+        scheduler.req_to_token_pool.size = 2
+        scheduler.max_running_requests = 2
+        scheduler.kv_checksum_computer = MagicMock()
+        scheduler.kv_checksum_computer.compute.side_effect = [0x10, 0x20]
+        scheduler.disagg_decode_prealloc_queue = MagicMock()
+        scheduler.attn_tp_cpu_group = None
+        scheduler._handle_kv_checksum_mismatch = MagicMock()
+        requests = [
+            MagicMock(
+                rid=rid,
+                owner_list=None,
+                bootstrap_host="prefill",
+                bootstrap_port=30000,
+                bootstrap_room=index,
+                output_ids=[],
+                kv=ReqKvInfo(kv_committed_len=8),
+                expected_kv_checksum=0x20,
+                grammar=grammar,
+                return_logprob=False,
+                return_hidden_states_mode=CaptureHiddenMode.NULL,
+                is_prefill_only=False,
+            )
+            for index, (rid, grammar) in enumerate(
+                [("bad-grammar", object()), ("plain", None)]
+            )
+        ]
+        move(requests, scheduler.waiting_queue)
+        with (
+            patch("sglang.srt.disaggregation.decode.page_indices_for_request"),
+            patch(
+                "sglang.srt.disaggregation.decode.all_reduce_flags",
+                side_effect=lambda flags, *_: flags,
+            ),
+            patch.object(ScheduleBatch, "prepare_for_tail_extend", autospec=True),
+            patch(
+                "sglang.srt.disaggregation.decode.ScheduleBatch.init_new",
+                side_effect=lambda reqs, *args, **kwargs: SimpleNamespace(
+                    reqs=list(reqs),
+                    has_grammar=any(req.grammar for req in reqs),
+                    prepare_for_tail_extend=lambda: None,
+                ),
+            ),
+            get_context().override_server_args(
+                disaggregation_decode_tail_tokens=4, max_prefill_tokens=8
+            ),
+        ):
+            batch = scheduler._get_new_tail_extend_batch(scheduler.running_batch)
+        self.assertEqual(batch.reqs, [requests[1]])
+        self.assertFalse(batch.has_grammar)
+        scheduler._handle_kv_checksum_mismatch.assert_called_once_with(requests[0], ANY)
 
     def test_prebuilt_waits_for_a_free_sparse_resident_row(self):
         scheduler = self._new_scheduler()
@@ -649,6 +834,83 @@ class TestDecodePrebuilt(unittest.TestCase):
             )
             self.assertEqual(init_new.call_args.args[0], [first])
             self.assertEqual(list(scheduler.waiting_queue), [second])
+
+    def test_prebuilt_requests_run_from_their_admission(self):
+        """Admission moves the requests from waiting into running."""
+        scheduler = self._new_scheduler()
+        scheduler.req_to_token_pool = MagicMock(size=2, resident_row_lifecycle=None)
+        scheduler.max_running_requests = 2
+        scheduler.kv_checksum_computer = None
+        scheduler.enable_hisparse = False
+        scheduler.scheduler_stage_metrics = None
+        scheduler.update_running_batch = lambda batch: batch
+        scheduler.dp_attn_adapter = SimpleNamespace(
+            maybe_prepare_mlp_sync_batch=lambda batch: batch
+        )
+        kept = FakeReq(
+            rid="kept",
+            kv=SimpleNamespace(restore_done_event=None, kv_committed_len=None),
+            init_next_round_input=lambda tree_cache: None,
+            finished_reason=None,
+        )
+        kept.finished = lambda: kept.finished_reason is not None
+        move([kept], scheduler.waiting_queue)
+
+        def lists_of(req):
+            return [
+                reqs.kind
+                for reqs in (scheduler.waiting_queue, scheduler.running_reqs)
+                if req in reqs
+            ]
+
+        scheduler.batch_result_processor = SimpleNamespace(
+            process_batch_result_prebuilt=lambda batch: None
+        )
+
+        class _Batch(SimpleNamespace):
+            def is_empty(self):
+                return not self.reqs
+
+            def batch_size(self):
+                return len(self.reqs)
+
+            def filter_batch(self, reqs_to_exclude=None):
+                excluded = set(reqs_to_exclude or [])
+                self.reqs = [
+                    req
+                    for req in self.reqs
+                    if req not in excluded and not req.finished()
+                ]
+
+            def check_decode_mem(self, *args, **kwargs):
+                return True
+
+            def prepare_for_decode(self):
+                return None
+
+        with (
+            patch(
+                "sglang.srt.disaggregation.decode.ScheduleBatch.init_new",
+                side_effect=lambda reqs, *args, **kwargs: _Batch(
+                    reqs=list(reqs),
+                    prepare_for_prebuilt=lambda: None,
+                    process_prebuilt=lambda future_map: None,
+                ),
+            ),
+            patch("sglang.srt.disaggregation.decode.set_time_batch"),
+            patch("sglang.srt.disaggregation.decode.set_schedule_time_batch"),
+            get_context().override_server_args(
+                disaggregation_decode_enable_radix_cache=False
+            ),
+        ):
+            plan = (
+                SchedulerDisaggregationDecodeMixin.get_next_disagg_decode_batch_to_run(
+                    scheduler, ScheduleBatch(reqs=[])
+                )
+            )
+
+        self.assertEqual(plan.running_batch.reqs, [kept])
+        self.assertEqual(lists_of(kept), [ListKind.DECODING])
 
 
 if __name__ == "__main__":

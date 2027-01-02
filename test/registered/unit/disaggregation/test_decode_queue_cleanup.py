@@ -24,6 +24,7 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     HiCacheRestoreGatedKVReceiver,
     HiCacheRestoreResult,
 )
+from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import ReqKvInfo
@@ -33,7 +34,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator
-from sglang.srt.runtime_context import get_disagg, publish, reset_context
+from sglang.srt.runtime_context import get_context, get_disagg, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, decode_queue, leaving_retirer
@@ -887,6 +888,82 @@ class TestDeferredDestinationPublish(CustomTestCase):
         self.assertFalse(decode_req.awaiting_publish)
         self.assertEqual(queue._pending_publish, [])
         self.assertFalse(queue.has_published_destinations)
+
+    def test_draft_ring_floor_resets_only_for_a_fake_transfer(self):
+        def acquire(reqs):
+            reqs[0].kv.req_pool_idx = 1
+            return [1]
+
+        self.storage.acquire = acquire
+        for host, resets in (("10.0.0.1", False), (FAKE_BOOTSTRAP_HOST, True)):
+            with self.subTest(host=host):
+                self.storage.holds.clear()
+                decode_req = _decode_req(_PollingReceiver())
+                decode_req.req.bootstrap_host = host
+                queue = _deferring_queue([decode_req])
+                queue.draft_kv_ring = MagicMock()
+                queue.corrector_context = None
+                # Current main allocates through DecodePreallocator.storage().
+                # Keep the queue's stubbed _pre_alloc and assert the fake-transfer
+                # floor reset that move_preallocated still owns.
+                self.assertEqual(
+                    queue.move_preallocated(queue.transfer_queue.queue),
+                    ([decode_req], []),
+                )
+                if resets:
+                    queue.draft_kv_ring.reset_floor.assert_called_once_with(1, 5)
+                else:
+                    queue.draft_kv_ring.reset_floor.assert_not_called()
+
+    def test_draft_ring_floor_resets_for_a_resumed_request(self):
+        req = FakeReq(
+            rid="r",
+            is_retracted=True,
+            origin_input_ids=[0] * 7,
+            output_ids=[1, 2, 3],
+            kv=SimpleNamespace(req_pool_idx=3),
+        )
+        queue = object.__new__(DecodePreallocQueue)
+        queue.retracted_queue = IndexedReqList(ListKind.PD_RETRACTED)
+        move([req], queue.retracted_queue)
+        queue.req_to_token_pool = SimpleNamespace(available_size=lambda: 4)
+        queue.token_to_kv_pool_allocator = SimpleNamespace(state=None)
+        queue.tree_cache = None
+        queue.scheduler = SimpleNamespace(
+            running_batch=SimpleNamespace(reqs=[]),
+            waiting_queue=[],
+            last_batch=None,
+        )
+        queue.transfer_queue = SimpleNamespace(
+            queue=SimpleNamespace(items=lambda: [])
+        )
+        queue.preallocator = SimpleNamespace(
+            admit_resume=lambda req, budget: True,
+            budget=lambda load, clip=None: object(),
+        )
+        queue.corrector_context = None
+        queue._pre_alloc = MagicMock()
+        queue.draft_kv_ring = MagicMock()
+        with (
+            patch(
+                "sglang.srt.mem_cache.decode_prealloc.ensure_mamba_capacity",
+                return_value=True,
+            ),
+            patch("sglang.srt.disaggregation.decode.restore_kv_cache"),
+            get_context().override_server_args(disable_overlap_schedule=True),
+            patch(
+                "sglang.srt.disaggregation.decode.get_disagg",
+                return_value=SimpleNamespace(
+                    disaggregation_decode_retraction_backup="cpu_tensor",
+                    disaggregation_decode_tail_tokens=0,
+                ),
+            ),
+        ):
+            self.assertEqual(
+                queue.move_resumed(IndexedReqList(ListKind.WAITING)), [req]
+            )
+        # Prompt plus all outputs but the pending decode input.
+        queue.draft_kv_ring.reset_floor.assert_called_once_with(3, 9)
 
     def test_deferred_publish_waits_for_a_page_move_since_its_allocation(self):
         """A page move between the allocation and the deferred publish rebinds

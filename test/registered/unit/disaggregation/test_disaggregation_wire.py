@@ -5419,6 +5419,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
         ):
             with (
                 self.subTest(sampling_logprobs_mode=mode),
+                get_context().override_server_args(disaggregation_decode_tail_tokens=0),
                 envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.override(True),
             ):
                 buffers = self._sampling_mask_buffers(max_sampling_mask_tokens=4)

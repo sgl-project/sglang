@@ -361,6 +361,10 @@ class ReqKvInfo:
             ),
         )
 
+    def truncate_committed(self, end: int) -> None:
+        """Committed drops to end if it is past it; allocated length stays."""
+        self.kv_committed_len = min(self.kv_committed_len, end)
+
     def truncate(self, end: int) -> None:
         """The row keeps at most [0, end): every length past end drops to it."""
         self.kv_allocated_len = min(self.kv_allocated_len, end)
@@ -472,6 +476,7 @@ class Req(ReqDllmMixin):
         session_id: Optional[str] = None,
         cache_salt: Optional[str] = None,
         filler_seed: Optional[int] = None,
+        disagg_rebootstrap: bool = False,
         *,
         bidir_prefix_len: int = -1,
     ):
@@ -805,6 +810,7 @@ class Req(ReqDllmMixin):
         self.bootstrap_host: str = bootstrap_host
         self.bootstrap_port: Optional[int] = bootstrap_port
         self.bootstrap_room: Optional[int] = bootstrap_room
+        self.disagg_rebootstrap = disagg_rebootstrap
         # Prefix excluded from linker offload, in raw tokens before bigram/page alignment.
         self.linker_offload_skip_prefix_len = 0
         # Override embeds give KV that the token ids alone do not determine.
@@ -1837,7 +1843,9 @@ class Req(ReqDllmMixin):
         if live is saved or not live.copy_is_independent:
             # Only the live wrapper knows which tokens reached the inner matcher.
             try:
-                if self.output_ids:
+                if self.output_ids and not get_disagg().disaggregation_decode_tail_tokens:
+                    # Tail prefill appends a placeholder without accepting it into
+                    # the grammar, so its untouched history must not be rolled back.
                     live.rollback(len(self.output_ids))
                 saved = live.restore_after_rollback(saved)
             except Exception:
@@ -1941,6 +1949,9 @@ class Req(ReqDllmMixin):
             "bootstrap_host": self.bootstrap_host,
             "bootstrap_port": self.bootstrap_port,
             "bootstrap_room": self.bootstrap_room,
+            # Before the first output, decode still needs its normal tail
+            # extend. Only an emitted sequence resumes from a pending token.
+            "disagg_rebootstrap": bool(self.output_ids),
             "priority": self.priority,
             "extra_key": _unescape_causal_extra_key(self.extra_key),
             "cache_salt": self.cache_salt,
