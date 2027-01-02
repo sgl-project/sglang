@@ -215,6 +215,15 @@ class TorchNativeAttnBackend(AttentionBackend):
         # [num_tokens, num_heads, head_size] -> [num_heads, num_tokens, head_size]
         query = query.movedim(0, query.dim() - 2)
 
+        # CPU index_select copies whole token rows using the int32 slot IDs.
+        # Keep advanced indexing for strided layouts such as a V view of K.
+        use_index_select = (
+            k_cache.is_cpu
+            and v_cache.is_cpu
+            and k_cache.is_contiguous()
+            and v_cache.is_contiguous()
+        )
+
         start_q, start_kv = 0, 0
         for seq_idx in range(seq_lens.shape[0]):
             # TODO: this loop process a sequence per iter, this is inefficient.
@@ -241,8 +250,14 @@ class TorchNativeAttnBackend(AttentionBackend):
 
             req_pool_idx = req_pool_indices[seq_idx]
             per_req_tokens = req_to_token[req_pool_idx, start_kv:end_kv]
-            per_req_key = k_cache[per_req_tokens].movedim(0, query.dim() - 2)
-            per_req_value = v_cache[per_req_tokens].movedim(0, query.dim() - 2)
+            if use_index_select:
+                per_req_key = k_cache.index_select(0, per_req_tokens)
+                per_req_value = v_cache.index_select(0, per_req_tokens)
+            else:
+                per_req_key = k_cache[per_req_tokens]
+                per_req_value = v_cache[per_req_tokens]
+            per_req_key = per_req_key.movedim(0, query.dim() - 2)
+            per_req_value = per_req_value.movedim(0, query.dim() - 2)
 
             if not (per_req_query.dtype == per_req_key.dtype == per_req_value.dtype):
                 # scaled_dot_product_attention() expects query, key, and value to have the same dtype
