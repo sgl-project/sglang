@@ -1438,7 +1438,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             # as a batch, right before running the batch
             if not get_lora().enable_lora_overlap_loading:
                 model_runner.lora_manager.fetch_new_loras(
-                    set(ret.lora_ids), running_loras=running_loras
+                    set(ret.lora_ids), retain_loras=running_loras
                 )
 
             model_runner.lora_manager.prepare_lora_batch(ret)

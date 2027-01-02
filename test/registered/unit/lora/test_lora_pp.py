@@ -255,7 +255,7 @@ class TestFetchKeepsLiveAdapters(CustomTestCase):
         manager.fetch_new_loras({"live"})
         manager.fetch_new_loras({"idle"})
 
-        manager.fetch_new_loras({"new"}, running_loras={"live"})
+        manager.fetch_new_loras({"new"}, retain_loras={"live"})
 
         self.assertEqual(set(manager.memory_pool.uid_to_buffer_id), {"live", "new"})
 
@@ -263,9 +263,48 @@ class TestFetchKeepsLiveAdapters(CustomTestCase):
         manager = _lora_manager(slots=2)
         manager.fetch_new_loras({"a", "b"})
 
-        manager.fetch_new_loras({"c", "d"}, running_loras={"a", "b"})
+        manager.fetch_new_loras({"c", "d"}, retain_loras={"a", "b"})
 
         self.assertEqual(set(manager.memory_pool.uid_to_buffer_id), {"c", "d"})
+
+    def test_mandatory_running_loras_asserts_on_overflow(self):
+        """Mandatory running_loras (used by overlap loading) must stay strict."""
+        manager = _lora_manager(slots=2)
+        manager.fetch_new_loras({"a", "b"})
+
+        with self.assertRaises(AssertionError):
+            manager.fetch_new_loras({"c"}, {"a", "b"})
+
+    def test_retain_loras_skips_non_resident_adapters_without_loading(self):
+        """Best-effort retention must not trigger H2D loads for non-resident hints."""
+        manager = _lora_manager(slots=3)
+        loads = []
+        manager.memory_pool.load_lora_weight_to_buffer = lambda uid, *_args: (
+            loads.append(uid)
+        )
+        manager.fetch_new_loras({"live", "idle"})
+        loads.clear()
+
+        manager.fetch_new_loras({"new"}, retain_loras={"live", "not_loaded"})
+
+        self.assertEqual(loads, ["new"])
+        self.assertEqual(
+            set(manager.memory_pool.uid_to_buffer_id), {"live", "idle", "new"}
+        )
+
+    def test_partial_fit_retains_resident_live_adapter_over_idle(self):
+        """When only a subset of live adapters fits alongside new_loras, keep
+        as many as fit rather than dropping all hints and keeping an idle slot."""
+        manager = _lora_manager(slots=3)
+        manager.fetch_new_loras({"live_a"})
+        manager.fetch_new_loras({"live_b"})
+        manager.fetch_new_loras({"idle"})
+
+        manager.fetch_new_loras({"new1", "new2"}, retain_loras={"live_a", "live_b"})
+
+        self.assertEqual(
+            set(manager.memory_pool.uid_to_buffer_id), {"live_a", "new1", "new2"}
+        )
 
     def test_prefill_keeps_lexicographically_earlier_running_adapter(self):
         """A prefill batch must not evict an adapter still needed by the paused
@@ -281,7 +320,7 @@ class TestFetchKeepsLiveAdapters(CustomTestCase):
         self.assertEqual(loads, ["long", "short0"])
 
         # "short0" finishes; prefill of "short1" must evict idle "short0", keeping "long".
-        manager.fetch_new_loras({"short1"}, running_loras={"long"})
+        manager.fetch_new_loras({"short1"}, retain_loras={"long"})
         self.assertEqual(set(manager.memory_pool.uid_to_buffer_id), {"long", "short1"})
 
         # Next decode must not reload "long".
@@ -293,10 +332,10 @@ class TestFetchKeepsLiveAdapters(CustomTestCase):
         slots yield to active adapters, and pinned slots cap retention."""
         manager = _lora_manager(slots=2)
         manager.fetch_new_loras({None, "idle"})
-        manager.fetch_new_loras({"new"}, running_loras={None})
+        manager.fetch_new_loras({"new"}, retain_loras={None})
         self.assertEqual(set(manager.memory_pool.uid_to_buffer_id), {None, "new"})
 
-        manager.fetch_new_loras({"next"}, running_loras={"new"})
+        manager.fetch_new_loras({"next"}, retain_loras={"new"})
         self.assertEqual(set(manager.memory_pool.uid_to_buffer_id), {"new", "next"})
 
         pinned_manager = _lora_manager(slots=2)
@@ -307,7 +346,7 @@ class TestFetchKeepsLiveAdapters(CustomTestCase):
         }
         pinned_manager.num_pinned_loras = 1
         pinned_manager.fetch_new_loras({"pinned", "live"})
-        pinned_manager.fetch_new_loras({"new"}, running_loras={"live"})
+        pinned_manager.fetch_new_loras({"new"}, retain_loras={"live"})
         self.assertEqual(
             set(pinned_manager.memory_pool.uid_to_buffer_id), {"pinned", "new"}
         )

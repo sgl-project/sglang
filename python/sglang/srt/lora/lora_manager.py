@@ -499,14 +499,25 @@ class LoRAManager:
         self,
         new_loras: set[Optional[str]],
         running_loras: Optional[set[Optional[str]]] = None,
+        retain_loras: Optional[set[Optional[str]]] = None,
     ):
-        # Keep adapters of other live requests resident when they fit alongside
-        # this batch so LRU does not evict an active adapter over an idle one.
-        cur_uids = set(new_loras)
-        if running_loras and self.validate_lora_batch(cur_uids | running_loras):
-            cur_uids |= running_loras
-
+        cur_uids = (
+            new_loras | running_loras if running_loras is not None else set(new_loras)
+        )
         assert len(cur_uids) <= self.max_device_loras
+        if retain_loras and len(cur_uids) < self.max_device_loras:
+            # Keep already-resident adapters of other live requests when slots
+            # allow, without triggering H2D loads for non-resident hints.
+            resident_hints = (
+                retain_loras - cur_uids
+            ) & self.memory_pool.uid_to_buffer_id.keys()
+            for uid in sorted(
+                resident_hints, key=lambda uid: (uid is not None, uid or "")
+            ):
+                if self.validate_lora_batch(cur_uids | {uid}):
+                    cur_uids.add(uid)
+                    if len(cur_uids) == self.max_device_loras:
+                        break
         new_uids = {
             uid for uid in cur_uids if uid not in self.memory_pool.uid_to_buffer_id
         }
