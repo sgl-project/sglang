@@ -2574,6 +2574,9 @@ class Envs:
     # for SM80, where hpc and deep_gemm are unavailable). Deterministic inference
     # keeps its batch-invariant matmul instead of "triton".
     SGLANG_OPT_BF16_FP32_GEMM_ALGO = EnvStr("cublas")
+    # MLA fused q_a/kv_a linear at M <= 16 on FlashInfer mm_bf16 in CUDA graphs
+    # instead of the dsv3 fused_a JIT.
+    SGLANG_OPT_MLA_FUSED_A_FLASHINFER = EnvBool(False)
     SGLANG_OPT_FUSE_WQA_WKV = EnvBool(True)
     # DSpark decode: build the verify window and the draft anchor column in one
     # launch instead of two adds, assign_extend_cache_locs and a copy.
