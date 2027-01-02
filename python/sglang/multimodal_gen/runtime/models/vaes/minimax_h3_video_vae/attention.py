@@ -15,6 +15,7 @@ from sglang.kernels.ops.diffusion import (
     can_use_aten_rms_norm_neox_rope_qk_rocm,
     can_use_aten_rms_norm_rocm,
 )
+from sglang.kernels.ops.diffusion.common.platform import is_gfx950_device
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.layers.attention import USPAttention
 from sglang.multimodal_gen.runtime.layers.layernorm import BoundRMSNormNoWeight
@@ -28,9 +29,7 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from .vit_utils import apply_rotary_pos_emb_qk, native_rope_cache
 
 logger = init_logger(__name__)
-_FORCE_ROCM_MATH_SDPA = current_platform.is_rocm() and "gfx95" in str(
-    torch.cuda.get_device_properties(0).gcnArchName
-)
+_FORCE_ROCM_MATH_SDPA = current_platform.is_rocm() and is_gfx950_device()
 _rocm_flash_attn = None
 if _FORCE_ROCM_MATH_SDPA:
     try:

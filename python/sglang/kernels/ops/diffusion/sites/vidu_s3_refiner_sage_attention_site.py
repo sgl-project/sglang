@@ -32,7 +32,11 @@ def _sage_kernel():
 
 
 def _site_reject_reason(_site: nn.Module) -> str | None:
-    if torch.version.cuda is None or not torch.cuda.is_available():
+    if (
+        torch.version.hip is not None
+        or torch.version.cuda is None
+        or not torch.cuda.is_available()
+    ):
         return "CUDA is unavailable"
     if torch.cuda.get_device_capability() != (12, 0):
         return "only checked on SM120"

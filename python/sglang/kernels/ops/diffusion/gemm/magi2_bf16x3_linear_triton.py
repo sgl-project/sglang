@@ -29,7 +29,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.diffusion.common.platform import is_gfx95_device, is_hip
+from sglang.kernels.ops.diffusion.common.platform import is_gfx950_device, is_hip
 
 
 def prepare_magi2_bf16x3_weight(weight: torch.Tensor) -> torch.Tensor:
@@ -196,9 +196,9 @@ def magi2_bf16x3_linear(
     x_in = x if x.stride(1) == 1 else x.contiguous()
     w3_in = w3 if w3.is_contiguous() else w3.contiguous()
 
-    # Tile selection: gfx95x uses 160 KiB LDS-tuned tiles; earlier HIP/CUDA
+    # Tile selection: gfx950 uses 160 KiB LDS-tuned tiles; earlier HIP/CUDA
     # architectures use conservative <=48 KiB LDS tiles.
-    if is_gfx95_device(x.device):
+    if is_gfx950_device(x.device):
         if m <= 16384 and k % 128 == 0:
             bm, bk, num_warps, num_stages = 64, 128, 4, 2
         elif m <= 40960:

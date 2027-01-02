@@ -16,22 +16,24 @@ import torch
 from sglang.srt.utils.cpp_extension_loader import load_extension_with_recovery
 
 _abs_path = os.path.dirname(os.path.abspath(__file__))
-_custom_rasterizer_kernel = None
+_custom_rasterizer_kernels: dict[bool, object] = {}
 
 
 def _load_custom_rasterizer(
     is_cuda: bool = True,
 ):
     """JIT compile and load the custom rasterizer kernel."""
-    global _custom_rasterizer_kernel
-
-    if _custom_rasterizer_kernel is not None:
-        return _custom_rasterizer_kernel
+    cached = _custom_rasterizer_kernels.get(is_cuda)
+    if cached is not None:
+        return cached
 
     cuda_enabled_flag = ["-DCUDA_ENABLED"] if is_cuda else []
+    ext_name = (
+        "custom_rasterizer_kernel_cuda" if is_cuda else "custom_rasterizer_kernel_cpu"
+    )
 
-    _custom_rasterizer_kernel = load_extension_with_recovery(
-        name="custom_rasterizer_kernel",
+    kernel = load_extension_with_recovery(
+        name=ext_name,
         sources=[
             f"{_abs_path}/rasterizer.cpp",
         ]
@@ -40,7 +42,8 @@ def _load_custom_rasterizer(
         extra_cuda_cflags=["-O3", "--use_fast_math"] + cuda_enabled_flag,
         verbose=False,
     )
-    return _custom_rasterizer_kernel
+    _custom_rasterizer_kernels[is_cuda] = kernel
+    return kernel
 
 
 def rasterize(
@@ -51,20 +54,20 @@ def rasterize(
     use_depth_prior: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Rasterize mesh to get face indices and barycentric coordinates."""
-    device = "cpu" if pos.device.type == "npu" else pos.device.type
-    kernel = _load_custom_rasterizer(device == "cuda")
+    target_device = torch.device("cpu") if pos.device.type == "npu" else pos.device
+    kernel = _load_custom_rasterizer(target_device.type == "cuda")
 
     if clamp_depth is None:
-        clamp_depth = torch.zeros(0, device=pos.device)
+        clamp_depth = torch.zeros(0, device=target_device, dtype=torch.float32)
 
     # pos should be [N, 4], remove batch dim if present
     if pos.dim() == 3:
         pos = pos[0]
 
     findices, barycentric = kernel.rasterize_image(
-        pos.to(device),
-        tri.to(device),
-        clamp_depth.to(device),
+        pos.to(device=target_device, dtype=torch.float32).contiguous(),
+        tri.to(device=target_device, dtype=torch.int32).contiguous(),
+        clamp_depth.to(device=target_device, dtype=torch.float32).contiguous(),
         resolution[1],
         resolution[0],
         1e-6,

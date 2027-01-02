@@ -4,7 +4,6 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit
 from sglang.kernels.kda_kernels import _cuda_source
 from sglang.srt.utils.custom_op import register_custom_op
@@ -123,17 +122,21 @@ def _supported_side(
     )
 
 
+_BLACKWELL_OR_SM12X_CAPS = ((10, 0), (10, 3), (12, 0), (12, 1))
+
+
+def _cuda_capability(x: torch.Tensor) -> tuple[int, int] | None:
+    if not x.is_cuda or torch.version.hip is not None or torch.version.cuda is None:
+        return None
+    return torch.cuda.get_device_capability(x.device)
+
+
 def _is_sm100_or_newer(x: torch.Tensor) -> bool:
-    if not x.is_cuda or torch.version.cuda is None or current_arch().cuda is None:
-        return False
-    try:
-        return torch.cuda.get_device_capability(x.device)[0] >= 10
-    except RuntimeError:
-        return False
+    return _cuda_capability(x) in _BLACKWELL_OR_SM12X_CAPS
 
 
 def _is_sm90(x: torch.Tensor) -> bool:
-    return x.is_cuda and torch.version.cuda is not None and current_arch().is_sm(9, 0)
+    return _cuda_capability(x) == (9, 0)
 
 
 def can_use_ltx2_qknorm_split_rope_cuda(

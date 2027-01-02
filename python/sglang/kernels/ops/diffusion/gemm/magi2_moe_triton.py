@@ -27,7 +27,6 @@ from triton.language.extra.cuda import libdevice
 from sglang.kernels.ops.diffusion.common.platform import (
     cuda_device_capability,
     is_cuda_sm,
-    is_gfx95_device,
     is_gfx950_device,
     is_hip,
 )
@@ -4383,7 +4382,7 @@ def _hip_quantize_mxfp8_2d(
         workspace, "hip_mxfp8_xq", (rows, k), torch.float8_e4m3fn, x.device
     )
     s = _hip_scratch(workspace, "hip_mxfp8_xs", (rows, k // 32), torch.uint8, x.device)
-    packed = is_gfx95_device(x.device)
+    packed = is_gfx950_device(x.device)
     kernel = (
         _hip_quantize_mxfp8_2d_hw_kernel if packed else _hip_quantize_mxfp8_2d_kernel
     )

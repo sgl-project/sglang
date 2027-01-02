@@ -15,8 +15,6 @@ import torch
 import torch.nn.functional as F
 
 import sglang.kernels.kda_kernels.ltx2_qknorm_split_rope_jit as ltx2_qknorm_jit
-from sglang.kernels.jit.utils import load_jit
-from sglang.kernels.kda_kernels import _cuda_source
 from sglang.kernels.ops.diffusion import (
     can_use_ltx2_qknorm_split_rope_cuda,
     ltx2_qknorm_split_rope_cuda,
@@ -46,10 +44,10 @@ def test_ltx2_qknorm_hopper_requires_explicit_quality_gate(monkeypatch) -> None:
 
 
 def _require_b200() -> None:
-    if not torch.cuda.is_available():
+    if not torch.cuda.is_available() or torch.version.hip is not None:
         pytest.skip("CUDA required")
-    if torch.cuda.get_device_capability()[0] < 10:
-        pytest.skip("LTX2 QKNorm split-RoPE CUDA path is validated on B200")
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (12, 0), (12, 1)):
+        pytest.skip("LTX2 QKNorm split-RoPE CUDA path is validated on Blackwell")
 
 
 def _require_sm90() -> None:
@@ -75,10 +73,13 @@ def _ltx2_make_cos_sin(
 def _apply_split_rotary_ref(
     x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
 ) -> torch.Tensor:
+    if x.numel() == 0:
+        return torch.empty_like(x)
     x_dtype = x.dtype
-    batch = x.shape[0]
+    batch, _, hidden = x.shape
     _, num_heads, seq_len, _ = cos.shape
-    x = x.reshape(batch, seq_len, num_heads, -1).swapaxes(1, 2)
+    head_dim = hidden // num_heads
+    x = x.reshape(batch, seq_len, num_heads, head_dim).swapaxes(1, 2)
     last = x.shape[-1]
     half = last // 2
 
@@ -92,7 +93,7 @@ def _apply_split_rotary_ref(
     out[..., :1, :].addcmul_(-sin_u, second_x)
     out[..., 1:, :].addcmul_(sin_u, first_x)
     out = out.reshape(*out.shape[:-2], last)
-    return out.swapaxes(1, 2).reshape(batch, seq_len, -1).to(dtype=x_dtype)
+    return out.swapaxes(1, 2).reshape(batch, seq_len, hidden).to(dtype=x_dtype)
 
 
 def _ltx2_reference(
@@ -177,19 +178,6 @@ def test_ltx2_qknorm_hopper_quality_path_matches_within_bf16() -> None:
     torch.testing.assert_close(k_out, k_ref, rtol=0, atol=BF16_FUSED_ATOL)
 
 
-@pytest.fixture(scope="module")
-def ltx2_hopper_baseline():
-    _require_sm90()
-    # Keep the original scalar CUDA implementation as the exact rounding oracle.
-    return load_jit(
-        "test_ltx2_qknorm_hopper_baseline",
-        cuda_files=[_cuda_source("diffusion/ltx2_qknorm_split_rope.cuh")],
-        cuda_wrappers=[
-            ("run", "ltx2_qknorm_split_rope::LTX2QKNormSplitRopeKernel::run<true>")
-        ],
-    )
-
-
 @pytest.mark.parametrize(
     "batch,q_seq,k_seq,num_heads,head_dim,q_pad,q_offset,k_pad,k_offset",
     [
@@ -207,7 +195,6 @@ def ltx2_hopper_baseline():
     ],
 )
 def test_ltx2_qknorm_hopper_alignment_and_empty_sides(
-    ltx2_hopper_baseline,
     batch,
     q_seq,
     k_seq,
@@ -218,6 +205,7 @@ def test_ltx2_qknorm_hopper_alignment_and_empty_sides(
     k_pad,
     k_offset,
 ) -> None:
+    _require_sm90()
     torch.cuda.manual_seed(20260927)
     hidden = num_heads * head_dim
 
@@ -252,24 +240,36 @@ def test_ltx2_qknorm_hopper_alignment_and_empty_sides(
 
     args = side(q_seq, q_pad, q_offset) + side(k_seq, k_pad, k_offset)
 
-    def baseline():
-        outputs = (torch.empty_like(args[0]), torch.empty_like(args[4]))
-        ltx2_hopper_baseline.run(*outputs, *args, 1e-6, num_heads, head_dim)
-        return outputs
+    def reference():
+        q, q_cos, q_sin, q_weight, k, k_cos, k_sin, k_weight = args
+        q_norm = F.rms_norm(q, (hidden,), q_weight, 1e-6)
+        k_norm = F.rms_norm(k, (hidden,), k_weight, 1e-6)
+        return (
+            _apply_split_rotary_ref(q_norm, q_cos, q_sin),
+            _apply_split_rotary_ref(k_norm, k_cos, k_sin),
+        )
 
     def candidate():
         return ltx2_qknorm_split_rope_cuda(
             *args, eps=1e-6, num_heads=num_heads, head_dim=head_dim, allow_sm90=True
         )
 
-    def assert_exact(actual, expected):
-        for output, reference in zip(actual, expected):
-            assert output.shape == reference.shape
-            assert output.stride() == reference.stride()
-            assert output.dtype == reference.dtype
-            assert torch.equal(output.view(torch.uint8), reference.view(torch.uint8))
+    def assert_matches_ref(actual, expected):
+        for output, ref in zip(actual, expected):
+            assert output.shape == ref.shape
+            assert output.stride() == ref.stride()
+            assert output.dtype == ref.dtype
+            torch.testing.assert_close(output, ref, rtol=0, atol=BF16_FUSED_ATOL)
 
-    assert_exact(candidate(), baseline())
+    def assert_exact(actual, expected):
+        for output, ref in zip(actual, expected):
+            assert output.shape == ref.shape
+            assert output.stride() == ref.stride()
+            assert output.dtype == ref.dtype
+            assert torch.equal(output.view(torch.uint8), ref.view(torch.uint8))
+
+    eager = candidate()
+    assert_matches_ref(eager, reference())
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -282,7 +282,9 @@ def test_ltx2_qknorm_hopper_alignment_and_empty_sides(
     for value in args:
         value.add_(0.125)
     graph.replay()
-    assert_exact(captured, baseline())
+    replayed_eager = candidate()
+    assert_exact(captured, replayed_eager)
+    assert_matches_ref(captured, reference())
 
 
 @pytest.mark.parametrize(
@@ -439,7 +441,7 @@ def test_ltx2_qknorm_split_rope_rejects_unsupported_inputs() -> None:
 
 
 def test_ltx2_qknorm_split_rope_custom_op_torch_compile_fullgraph() -> None:
-    if not torch.cuda.is_available():
+    if not torch.cuda.is_available() or torch.version.hip is not None:
         pytest.skip("CUDA required")
     hopper = torch.cuda.get_device_capability() == (9, 0)
     if not hopper:

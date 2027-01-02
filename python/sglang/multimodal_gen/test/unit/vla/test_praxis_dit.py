@@ -97,6 +97,7 @@ def test_layout_mask_tile_fits_the_flex_kernel(monkeypatch, major, fa4, backend,
         layout, "token_layout", lambda **kw: build(**{**kw, "device": CPU})
     )
     monkeypatch.setattr(layers, "_upstream_fa4_available", lambda: fa4)
+    monkeypatch.setattr(torch.version, "hip", None)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (major, 0))
     mask = layout._layout_mask(
         num_global=1, frames=2, tokens_per_frame=150, chunk_frames=1,

@@ -263,8 +263,8 @@ struct NormScaleShiftKernel {
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
 
-    TensorMatcher({N, kHidden}).with_dtype<bf16_t>().with_device(device).verify(x).verify(y);
-    TensorMatcher({kHidden}).with_dtype<bf16_t>().with_device(device).verify(scale).verify(shift);
+    TensorMatcher({N, kHidden}).with_dtype<bf16_t>().with_device(device).ensure_alignment(32).verify(x).verify(y);
+    TensorMatcher({kHidden}).with_dtype<bf16_t>().with_device(device).ensure_alignment(32).verify(scale).verify(shift);
 
     const uint32_t grid = verify_nss_geometry(N);
     const auto params = NormScaleShiftParams{
@@ -305,11 +305,18 @@ struct ScaleResidualNormScaleShiftKernel {
     TensorMatcher({N, kHidden})
         .with_dtype<bf16_t>()
         .with_device(device)
+        .ensure_alignment(32)
         .verify(x)
         .verify(residual)
         .verify(y)
         .verify(res_out);
-    TensorMatcher({kHidden}).with_dtype<bf16_t>().with_device(device).verify(gate).verify(scale).verify(shift);
+    TensorMatcher({kHidden})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(32)
+        .verify(gate)
+        .verify(scale)
+        .verify(shift);
 
     const uint32_t grid = verify_nss_geometry(N);
     const auto params = NormScaleShiftParams{
@@ -347,10 +354,10 @@ struct NormScaleShiftFp8Kernel {
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
 
-    TensorMatcher({N, kHidden}).with_dtype<bf16_t>().with_device(device).verify(x).verify(y);
-    TensorMatcher({N, kHidden}).with_dtype<fp8_e4m3_t>().with_device(device).verify(quantized);
-    TensorMatcher({kHidden}).with_dtype<bf16_t>().with_device(device).verify(scale).verify(shift);
-    TensorMatcher({1}).with_dtype<fp32_t>().with_device(device).verify(input_scale);
+    TensorMatcher({N, kHidden}).with_dtype<bf16_t>().with_device(device).ensure_alignment(32).verify(x).verify(y);
+    TensorMatcher({N, kHidden}).with_dtype<fp8_e4m3_t>().with_device(device).ensure_alignment(16).verify(quantized);
+    TensorMatcher({kHidden}).with_dtype<bf16_t>().with_device(device).ensure_alignment(32).verify(scale).verify(shift);
+    TensorMatcher({1}).with_dtype<fp32_t>().with_device(device).ensure_alignment(4).verify(input_scale);
 
     const uint32_t grid = verify_nss_geometry(N);
     const auto params = NormScaleShiftParams{
@@ -394,13 +401,20 @@ struct ScaleResidualNormScaleShiftFp8Kernel {
     TensorMatcher({N, kHidden})
         .with_dtype<bf16_t>()
         .with_device(device)
+        .ensure_alignment(32)
         .verify(x)
         .verify(residual)
         .verify(y)
         .verify(res_out);
-    TensorMatcher({N, kHidden}).with_dtype<fp8_e4m3_t>().with_device(device).verify(quantized);
-    TensorMatcher({kHidden}).with_dtype<bf16_t>().with_device(device).verify(gate).verify(scale).verify(shift);
-    TensorMatcher({1}).with_dtype<fp32_t>().with_device(device).verify(input_scale);
+    TensorMatcher({N, kHidden}).with_dtype<fp8_e4m3_t>().with_device(device).ensure_alignment(16).verify(quantized);
+    TensorMatcher({kHidden})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(32)
+        .verify(gate)
+        .verify(scale)
+        .verify(shift);
+    TensorMatcher({1}).with_dtype<fp32_t>().with_device(device).ensure_alignment(4).verify(input_scale);
 
     const uint32_t grid = verify_nss_geometry(N);
     const auto params = NormScaleShiftParams{
@@ -442,6 +456,7 @@ struct BiasScaleResidualNormScaleShiftKernel {
     TensorMatcher({N, kHidden})
         .with_dtype<bf16_t>()
         .with_device(device)
+        .ensure_alignment(32)
         .verify(x)
         .verify(residual)
         .verify(y)
@@ -449,6 +464,7 @@ struct BiasScaleResidualNormScaleShiftKernel {
     TensorMatcher({kHidden})
         .with_dtype<bf16_t>()
         .with_device(device)
+        .ensure_alignment(32)
         .verify(input_bias)
         .verify(gate)
         .verify(scale)
@@ -487,8 +503,19 @@ struct BiasMulAddKernel {
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
 
-    TensorMatcher({N, kHidden}).with_dtype<bf16_t>().with_device(device).verify(x).verify(residual).verify(y);
-    TensorMatcher({kHidden}).with_dtype<bf16_t>().with_device(device).verify(input_bias).verify(gate);
+    TensorMatcher({N, kHidden})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(32)
+        .verify(x)
+        .verify(residual)
+        .verify(y);
+    TensorMatcher({kHidden})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(32)
+        .verify(input_bias)
+        .verify(gate);
 
     const uint32_t grid = verify_nss_geometry(N);
     const auto params = NormScaleShiftParams{
@@ -531,14 +558,26 @@ struct ScaleResidualNormScaleShiftNvfp4Kernel {
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
 
-    TensorMatcher({N, kHidden}).with_dtype<bf16_t>().with_device(device).verify(x).verify(residual).verify(res_out);
-    TensorMatcher({kHidden}).with_dtype<bf16_t>().with_device(device).verify(gate).verify(scale).verify(shift);
+    TensorMatcher({N, kHidden})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(32)
+        .verify(x)
+        .verify(residual)
+        .verify(res_out);
+    TensorMatcher({kHidden})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(32)
+        .verify(gate)
+        .verify(scale)
+        .verify(shift);
     if (input_bias.has_value()) {
-      TensorMatcher({kHidden}).with_dtype<bf16_t>().with_device(device).verify(input_bias.value());
+      TensorMatcher({kHidden}).with_dtype<bf16_t>().with_device(device).ensure_alignment(32).verify(input_bias.value());
     }
-    TensorMatcher({N, kHidden / 2}).with_dtype<uint8_t>().with_device(device).verify(quantized);
+    TensorMatcher({N, kHidden / 2}).with_dtype<uint8_t>().with_device(device).ensure_alignment(8).verify(quantized);
     TensorMatcher({NP, kThreads}).with_dtype<uint8_t>().with_device(device).verify(quant_scales);
-    TensorMatcher({1}).with_dtype<fp32_t>().with_device(device).verify(global_scale);
+    TensorMatcher({1}).with_dtype<fp32_t>().with_device(device).ensure_alignment(4).verify(global_scale);
 
     const uint32_t num_rows = verify_nss_geometry(N);
     const uint32_t num_rows_padded = div_ceil(num_rows, uint32_t(128)) * 128;

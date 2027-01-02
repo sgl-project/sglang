@@ -134,10 +134,6 @@ def _gcn_arch(device) -> str:
     return _gcn_arch_base(index)
 
 
-def is_gfx95_device(device) -> bool:
-    return _gcn_arch(device).startswith("gfx95")
-
-
 def is_gfx950_device(device=None) -> bool:
     return _gcn_arch(device) == "gfx950"
 

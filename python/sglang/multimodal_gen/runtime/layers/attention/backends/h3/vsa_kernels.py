@@ -26,6 +26,7 @@ and transposes that otherwise cost more than the attention kernel itself.
 ``vsa_h3_gate_add`` folds the same branch after the caller's collectives.
 """
 
+import functools
 import math
 
 import torch
@@ -63,6 +64,18 @@ def _use_pointer_loads(capability: tuple[int, int]) -> bool:
     prefetch, so the pointer kernel is used there instead.
     """
     return capability[0] < 9
+
+
+@functools.lru_cache(maxsize=None)
+def _device_uses_pointer_loads(device: torch.device) -> bool:
+    if (
+        TensorDescriptor is None
+        or torch.version.hip is not None
+        or not torch.cuda.is_available()
+        or device.type != "cuda"
+    ):
+        return True
+    return _use_pointer_loads(torch.cuda.get_device_capability(device))
 
 
 @triton.jit
@@ -263,7 +276,7 @@ def vsa_h3_block_sparse_attn_forward(
     grid = (seq_q // VSA_H3_KERNEL_BLOCK, batch * heads, 1)
     max_kv_blks = q2k_index.shape[-1]
     sm_scale = 1.0 / math.sqrt(head_dim)
-    if _use_pointer_loads(torch.cuda.get_device_capability()):
+    if _device_uses_pointer_loads(q.device):
         _attn_fwd_sparse_ptr[grid](
             q,
             k,

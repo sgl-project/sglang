@@ -20,28 +20,34 @@ def _aligned(t: torch.Tensor) -> bool:
     return t.data_ptr() % _ALIGN == 0
 
 
+_BLACKWELL_OR_SM12X_CAPS = ((10, 0), (10, 3), (12, 0), (12, 1))
+
+
+def _cuda_capability(device: torch.device) -> tuple[int, int] | None:
+    if torch.version.hip is not None or torch.version.cuda is None:
+        return None
+    if isinstance(device, torch.device) and device.type != "cuda":
+        return None
+    try:
+        return torch.cuda.get_device_capability(device)
+    except (AssertionError, RuntimeError):
+        return None
+
+
 def _blackwell_or_newer(device: torch.device) -> bool:
-    return (
-        torch.version.cuda is not None
-        and torch.cuda.is_available()
-        and torch.cuda.get_device_capability(device)[0] >= 10
-    )
+    return _cuda_capability(device) in _BLACKWELL_OR_SM12X_CAPS
 
 
 def _sm103(device: torch.device) -> bool:
-    return (
-        torch.version.cuda is not None
-        and torch.cuda.is_available()
-        and torch.cuda.get_device_capability(device) == (10, 3)
-    )
+    return _cuda_capability(device) == (10, 3)
 
 
 def _supports_nvfp4_resnorm(device: torch.device, has_input_bias: bool) -> bool:
-    if torch.version.cuda is None:
+    capability = _cuda_capability(device)
+    if capability is None:
         return False
-    capability = torch.cuda.get_device_capability(device)
     if has_input_bias:
-        return capability[0] == 10
+        return capability in ((10, 0), (10, 3))
     return capability == (12, 0)
 
 

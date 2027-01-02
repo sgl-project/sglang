@@ -110,7 +110,7 @@ def load_bsa_attn_blk64_fwd(*, require_sm103: bool = False):
         from flashinfer.cute_dsl.sparse import bsa_attn_blk64_fwd
 
         return bsa_attn_blk64_fwd
-    except Exception:
+    except (ImportError, AttributeError):
         pass
     import flashinfer
 

@@ -20,6 +20,16 @@ from sglang.srt.environ import envs
 logger = init_logger(__name__)
 
 
+@lru_cache(maxsize=None)
+def _is_sm10x_cuda_device(device: torch.device) -> bool:
+    if device.type != "cuda" or torch.version.hip is not None:
+        return False
+    try:
+        return torch.cuda.get_device_capability(device) in ((10, 0), (10, 3))
+    except (AssertionError, RuntimeError):
+        return False
+
+
 @torch.compiler.disable
 @lru_cache(maxsize=4)
 def _trtllm_gen_workspace(device_index: int) -> torch.Tensor:
@@ -176,7 +186,7 @@ class SageAttentionImpl(AttentionImpl):
         # SageAttention's public dispatcher does not yet select its FP8-PV
         # kernel on sm100. The FP8 CUDA kernel is compiled for Blackwell and
         # supports the same NHD layout used by this backend.
-        if query.is_cuda and torch.cuda.get_device_capability(query.device)[0] == 10:
+        if query.is_cuda and _is_sm10x_cuda_device(query.device):
             from sageattention import sageattn_qk_int8_pv_fp8_cuda
 
             output = sageattn_qk_int8_pv_fp8_cuda(

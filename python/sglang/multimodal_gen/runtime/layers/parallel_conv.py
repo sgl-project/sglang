@@ -148,15 +148,16 @@ def causal_conv3d_cat_pad(
     cache_x: torch.Tensor | None,
     padding: list[int],
 ) -> torch.Tensor:
-    if cache_x is not None and padding[4] > 0:
+    pad = tuple(padding)
+    if cache_x is not None and pad[4] > 0:
         if cache_x.device != x.device:
             cache_x = cache_x.to(x.device)
-        if _can_fuse_causal_conv3d_cat_pad(x, cache_x, padding):
-            return fused_causal_conv3d_cat_pad(x, cache_x, padding)
+        if _can_fuse_causal_conv3d_cat_pad(x, cache_x, pad):
+            return fused_causal_conv3d_cat_pad(x, cache_x, pad)
         x = torch.cat([cache_x, x], dim=2)
-        padding[4] -= cache_x.shape[2]
-    if any(padding):
-        x = F.pad(x, padding)
+        pad = (*pad[:4], pad[4] - cache_x.shape[2], pad[5])
+    if any(pad):
+        x = F.pad(x, pad)
     return x
 
 

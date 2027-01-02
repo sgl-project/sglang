@@ -32,6 +32,7 @@ def test_nvfp4_resnorm_device_dispatch(
 ):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
     monkeypatch.setattr(torch.version, "cuda", cuda_version)
+    monkeypatch.setattr(torch.version, "hip", None)
     assert _supports_nvfp4_resnorm(torch.device("cuda"), separate_bias) is expected
 
 

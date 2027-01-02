@@ -181,15 +181,19 @@ struct CausalConv3dCatPadKernel {
     TensorMatcher({bsz, channels, t_size, h_size, w_size})
         .with_dtype<T>()
         .template with_device<kDLGPU>(device)
+        .ensure_alignment(sizeof(T))
         .verify(x);
     TensorMatcher({bsz, channels, cache_t, h_size, w_size})
         .with_dtype<T>()
         .template with_device<kDLGPU>(device)
+        .ensure_alignment(sizeof(T))
         .verify(cache);
     TensorMatcher({bsz, channels, out_t, out_h, out_w})
         .with_dtype<T>()
         .template with_device<kDLGPU>(device)
+        .ensure_alignment(sizeof(T))
         .verify(out);
+    RuntimeCheck(std::bit_cast<uintptr_t>(out.data_ptr()) % 16 == 0, "out data pointer must be 16-byte aligned");
 
     const int64_t depth_left = pad_d_left - cache_t.unwrap();
     RuntimeCheck(depth_left >= 0, "pad_d_left must be >= cache_t");
@@ -207,7 +211,6 @@ struct CausalConv3dCatPadKernel {
 
     constexpr int kVec = 16 / sizeof(T);
     RuntimeCheck(total % kVec == 0, "output element count must be divisible by vector width");
-    RuntimeCheck(reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 == 0, "output pointer must be 16-byte aligned");
 
     if constexpr (sizeof(T) == 2) {
       launch_cat_pad_flat<uint16_t, kVec>(

@@ -2,6 +2,8 @@
 // Adapted from Hunyuan3D-2: https://github.com/Tencent/Hunyuan3D-2
 // Original license: TENCENT HUNYUAN NON-COMMERCIAL LICENSE AGREEMENT
 
+#include <c10/cuda/CUDAGuard.h>
+
 #include "rasterizer.h"
 
 __device__ void rasterizeTriangleGPU(int idx, float *vt0, float *vt1,
@@ -128,43 +130,66 @@ std::vector<torch::Tensor> rasterize_image_gpu(torch::Tensor V, torch::Tensor F,
                                                int height,
                                                float occlusion_truncation,
                                                int use_depth_prior) {
+  TORCH_CHECK(V.is_cuda() && F.is_cuda(),
+              "rasterize_image_gpu expects CUDA V and F tensors");
+  TORCH_CHECK(V.device() == F.device(),
+              "V and F must be on the same CUDA device");
+  TORCH_CHECK(V.is_contiguous() && F.is_contiguous(),
+              "V and F must be contiguous");
+  TORCH_CHECK(V.scalar_type() == torch::kFloat32, "V must have float32 dtype");
+  TORCH_CHECK(F.scalar_type() == torch::kInt32, "F must have int32 dtype");
+  TORCH_CHECK(V.dim() == 2 && V.size(1) == 4,
+              "V must have shape [num_vertices, 4]");
+  TORCH_CHECK(F.dim() == 2 && F.size(1) == 3,
+              "F must have shape [num_faces, 3]");
+  TORCH_CHECK(width > 0 && height > 0, "width and height must be positive");
+  if (use_depth_prior) {
+    TORCH_CHECK(D.is_cuda() && D.device() == V.device() && D.is_contiguous() &&
+                    D.scalar_type() == torch::kFloat32 &&
+                    D.numel() >= static_cast<int64_t>(width) * height,
+                "D must be a contiguous float32 tensor on V's device with at "
+                "least width * height elements");
+  }
+
+  const c10::cuda::CUDAGuard device_guard(V.device());
   int device_id = V.get_device();
-  cudaSetDevice(device_id);
   int num_faces = F.size(0);
   int num_vertices = V.size(0);
   auto options = torch::TensorOptions()
                      .dtype(torch::kInt32)
                      .device(torch::kCUDA, device_id)
                      .requires_grad(false);
+  auto float_options = torch::TensorOptions()
+                           .dtype(torch::kFloat32)
+                           .device(torch::kCUDA, device_id)
+                           .requires_grad(false);
+  auto findices = torch::zeros({height, width}, options);
+  auto barycentric = torch::zeros({height, width, 3}, float_options);
+  if (num_faces == 0 || num_vertices == 0) {
+    return {findices, barycentric};
+  }
+
   auto INT64_options = torch::TensorOptions()
                            .dtype(torch::kInt64)
                            .device(torch::kCUDA, device_id)
                            .requires_grad(false);
-  auto findices = torch::zeros({height, width}, options);
   INT64 maxint = (INT64)MAXINT * (INT64)MAXINT + (MAXINT - 1);
   auto z_min = torch::ones({height, width}, INT64_options) * (int64_t)maxint;
+  auto stream = at::cuda::getCurrentCUDAStream();
 
   if (!use_depth_prior) {
-    rasterizeImagecoordsKernelGPU<<<(num_faces + 255) / 256, 256, 0,
-                                    at::cuda::getCurrentCUDAStream()>>>(
-        V.data_ptr<float>(), F.data_ptr<int>(), 0,
+    rasterizeImagecoordsKernelGPU<<<(num_faces + 255) / 256, 256, 0, stream>>>(
+        V.data_ptr<float>(), F.data_ptr<int>(), nullptr,
         (INT64 *)z_min.data_ptr<int64_t>(), occlusion_truncation, width, height,
         num_vertices, num_faces);
   } else {
-    rasterizeImagecoordsKernelGPU<<<(num_faces + 255) / 256, 256, 0,
-                                    at::cuda::getCurrentCUDAStream()>>>(
+    rasterizeImagecoordsKernelGPU<<<(num_faces + 255) / 256, 256, 0, stream>>>(
         V.data_ptr<float>(), F.data_ptr<int>(), D.data_ptr<float>(),
         (INT64 *)z_min.data_ptr<int64_t>(), occlusion_truncation, width, height,
         num_vertices, num_faces);
   }
 
-  auto float_options = torch::TensorOptions()
-                           .dtype(torch::kFloat32)
-                           .device(torch::kCUDA, device_id)
-                           .requires_grad(false);
-  auto barycentric = torch::zeros({height, width, 3}, float_options);
-  barycentricFromImgcoordGPU<<<(width * height + 255) / 256, 256, 0,
-                               at::cuda::getCurrentCUDAStream()>>>(
+  barycentricFromImgcoordGPU<<<(width * height + 255) / 256, 256, 0, stream>>>(
       V.data_ptr<float>(), F.data_ptr<int>(), findices.data_ptr<int>(),
       (INT64 *)z_min.data_ptr<int64_t>(), width, height, num_vertices,
       num_faces, barycentric.data_ptr<float>());
