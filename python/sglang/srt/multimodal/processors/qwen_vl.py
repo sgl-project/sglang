@@ -2079,27 +2079,33 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                     else None
                 ),
             )
+        image_kwargs = self._artifact_request_kwargs(request_obj)
+        video_kwargs = self._artifact_request_kwargs(
+            request_obj, include_content_hashes=False
+        )
         try:
             if not has_videos:
                 image_artifacts = await prepare_artifacts(
                     image_data,
-                    content_hashes=getattr(request_obj, "mm_content_hashes", None),
+                    **image_kwargs,
                 )
                 video_artifacts = []
             elif not has_images:
                 image_artifacts = []
                 video_artifacts = await self.prepare_media_artifacts(
-                    video_data, modality=Modality.VIDEO
+                    video_data, modality=Modality.VIDEO, **video_kwargs
                 )
             else:
                 img_task = asyncio.create_task(
                     prepare_artifacts(
                         image_data,
-                        content_hashes=getattr(request_obj, "mm_content_hashes", None),
+                        **image_kwargs,
                     )
                 )
                 vid_task = asyncio.create_task(
-                    self.prepare_media_artifacts(video_data, modality=Modality.VIDEO)
+                    self.prepare_media_artifacts(
+                        video_data, modality=Modality.VIDEO, **video_kwargs
+                    )
                 )
                 try:
                     image_artifacts, video_artifacts = await asyncio.gather(

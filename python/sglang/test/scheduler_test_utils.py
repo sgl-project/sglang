@@ -40,6 +40,7 @@ class FakeReq(SimpleNamespace):
     to_finish = None
     inflight_steps = 0
     media_prefix_identity = EMPTY_MEDIA_PREFIX
+    _user_cache_salt = None
     spec_target_only_ct = 0
     # Req's exit_ledger fields.
     exit_via = None

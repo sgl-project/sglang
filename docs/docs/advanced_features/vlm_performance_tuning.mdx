@@ -40,9 +40,28 @@ Feature Transport (/dev/shm for CPU transport, or GPU pool for cuda_ipc / cuda_v
 
 - **Layer 1 (Preprocess Cache)** is keyed by the raw media `sha256` digest, a processor fingerprint (model config, preprocess backend, and vision planner fields), and per-item request options. Concurrent misses for the same key share one computation via single-flight deduplication.
   - With `--mm-preprocess-cache-admission reuse` (the default), an item is retained only when its key has been seen before, or when it arrives in a request alongside another item the cache has already seen (such as a multi-turn conversation resending history). Single-turn 0%-hit traffic therefore retains 0 bytes and avoids both memory bloat and throughput regression. Pass `--mm-preprocess-cache-admission all` only if you want first-sight retention across unrelated single-image requests.
-  - Caller-provided `mm_content_hashes` can skip reading source media on a hot cache hit only when `--trust-mm-content-hashes` is set. Keep it disabled for untrusted clients.
+  - Caller-provided `mm_content_hashes` can skip reading source media on a hot cache hit only when `--trust-mm-content-hashes` is set. Keep it disabled for untrusted clients, and in multi-tenant deployments assign a distinct per-tenant `cache_salt` at a trusted gateway or proxy (see [Multi-Tenant Cache Isolation (`cache_salt`)](#multi-tenant-cache-isolation-cache_salt)).
 - **Layer 2 (RadixTree Prefix KV Cache)** pads each media span with deterministic sentinels derived from the item's full 256-bit multimodal identity (see [Multimodal cache identity](/docs/advanced_features/vlm_query#multimodal-cache-identity)). When earlier turns match, neither ViT nor LLM prefill runs for those images. Enable `--enable-cache-report` to inspect `prompt_tokens_details.cached_tokens` (Chat Completions) or `cache_read_input_tokens` (Messages), or scrape `sglang:cached_tokens_total` with `--enable-metrics`.
 - **Layer 3 (ViT Embedding Cache)** is reserved out of the KV pool at startup, so raising `SGLANG_VLM_CACHE_SIZE_MB` trades KV pool capacity for cached visual embeddings without increasing peak GPU memory. It matters most when **Layer 2 cannot match the full prompt** — for example, sliding-window CUA that drops the oldest screenshot on each turn, truncated outputs, omitted reasoning blocks, or KV eviction under load. Even when LLM prefill must rerun from the divergence point, unchanged screenshots still hit Layer 3 and skip ViT.
+
+### Multi-Tenant Cache Isolation (`cache_salt`)
+
+Passing `cache_salt` on requests (supported on `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/completions`, and `/generate`) isolates every multimodal cache and deduplication layer per tenant while preserving full multi-turn reuse whenever the same tenant sends the same `cache_salt`:
+
+- **Preprocess cache & single-flight (`--mm-preprocess-cache-size-mb`)**: Artifact keys include `cache_salt` for both `MediaArtifactCacheMixin` processors and `--enable-token-space-processor`, preventing cross-tenant cache hits, admission leakage, single-flight joins, and `--trust-mm-content-hashes` probing across tenants.
+- **Paired `/dev/shm` feature cache**: Sender and receiver feature cache keys bind `cache_salt`, so tenants never share read-only `/dev/shm` segments or receiver mmaps.
+- **RadixTree KV prefix cache**: Nodes are partitioned by `cache_salt` without degrading multi-turn prefix reuse within the same tenant.
+- **ViT embedding cache, EPD global/prefix encoder caches, and in-batch ViT deduplication**: Cache lookups, insertions, and same-batch ViT deduplication scope item identities by the caller `cache_salt`, so two tenants landing in the same prefill batch never share a ViT forward or cached embedding.
+- **Bounded memory**: All layers share their existing global byte and entry LRU caps across tenants rather than creating unbounded per-tenant tables. When `cache_salt` is omitted (`None` or empty), cache keys are unchanged.
+
+```bash
+# Multi-tenant VLM serving with trusted content hashes isolated by gateway-injected cache_salt
+sglang serve \
+  --model-path Qwen/Qwen3-VL-30B-A3B-Instruct \
+  --mm-preprocess-cache-size-mb 16384 \
+  --trust-mm-content-hashes \
+  --enable-cache-report
+```
 
 <Note>
 **`/dev/shm` usage on preprocess cache hits:** With CPU feature transport (`--mm-feature-transport cpu`), the tokenizer still writes hit feature tensors into `/dev/shm` when dispatching a request to the scheduler, so the scheduler has the features available if its KV cache or GPU embedding cache has evicted that image. Size the container's `--shm-size` for in-flight requests multiplied by live images per request (see [Long Video and High-Concurrency OOM Prevention](#long-video-and-high-concurrency-oom-prevention)).

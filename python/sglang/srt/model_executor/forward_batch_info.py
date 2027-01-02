@@ -536,6 +536,24 @@ def mamba_track_aligned_len(track_seqlen, prefix_len, chunk_size: int):
     return (track_seqlen - prefix_len) // chunk_size * chunk_size
 
 
+def _mm_prefill_cache_salts(batch: ScheduleBatch) -> Optional[List[Optional[str]]]:
+    """collect caller cache_salt only for multimodal prefill batches"""
+    if (
+        not batch.forward_mode.is_extend_without_speculative()
+        or not batch.multimodal_inputs
+        or (
+            (
+                not batch.forward_mode.is_mixed()
+                or batch.mix_running_indices_cpu is not None
+            )
+            and batch.num_prefill_rows() == 0
+        )
+        or not any(m is not None for m in batch.multimodal_inputs)
+    ):
+        return None
+    return [req._user_cache_salt for req in batch.reqs]
+
+
 @dataclass
 class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     """Store all inputs of a forward pass."""
@@ -699,6 +717,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     lora_ids: Optional[List[str]] = None
     # For dumper: request IDs for cross-step sequence tracking
     rids: Optional[List[str]] = None
+    # Caller cache_salt values aligned with rids for multimodal embedding cache isolation
+    cache_salts: Optional[List[Optional[str]]] = None
     # A one-request batch's committed KV length, which can lag one verify: a host-side
     # lower bound attention graph variants select on; None for several requests
     attention_kv_len_lower_bound: Optional[int] = None
@@ -1233,6 +1253,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             encoder_lens_cpu=batch.encoder_lens_cpu,
             lora_ids=[req.lora_id for req in batch.reqs],
             rids=[req.rid for req in batch.reqs],
+            cache_salts=_mm_prefill_cache_salts(batch),
             bidir_blocks=bidir_blocks,
             attention_kv_len_lower_bound=(
                 batch.reqs[0].kv.kv_committed_len if len(batch.reqs) == 1 else None

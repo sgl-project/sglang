@@ -334,7 +334,7 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
         self.validate_mm_data(image_data)
         artifacts = await self.prepare_media_artifacts(
             image_data,
-            content_hashes=getattr(request_obj, "mm_content_hashes", None),
+            **self._artifact_request_kwargs(request_obj),
         )
         defer_reconstruction = self._defer_cuda_ipc_reconstruction(request_obj)
         artifact_iter = iter(artifacts)
