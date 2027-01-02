@@ -18,6 +18,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import max_verify_batch_size
 from sglang.srt.layers.dp_attention import get_eager_max_batch_size
 from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.mem_cache.mamba_checkpoint_pool import MambaCheckpointPool
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -234,6 +235,76 @@ def test_decode_ple_verify_writes_fit_padded_batch(pre_alloc_size):
             _commit_ple_batch(batch, fb)
 
     assert batch.lengths.shape[0] == verify_rows
+
+
+@pytest.mark.parametrize(
+    "enable_mamba_extra_buffer", [False, True], ids=["no_extra_buf", "with_extra_buf"]
+)
+def test_hybrid_mamba_decode_pool_clear_resets_state_and_mappings(
+    enable_mamba_extra_buffer,
+):
+    """HybridMambaDecodeReqToTokenPool.clear() must reset int8 checkpoint slots,
+    mamba index mappings, and pre-alloc free slots without resetting req_generation."""
+    cache_params = Mamba2CacheParams(
+        shape=Mamba2StateShape.create(
+            tp_world_size=1,
+            intermediate_size=8,
+            n_groups=1,
+            num_heads=2,
+            head_dim=4,
+            state_size=4,
+            conv_kernel=4,
+        ),
+        dtype=Mamba2StateDType(conv=torch.bfloat16, temporal=torch.float32),
+        layers=[0],
+    )
+    pool = HybridMambaDecodeReqToTokenPool(
+        size=2,
+        row_width=16,
+        device="cpu",
+        enable_memory_saver=False,
+        cache_params=cache_params,
+        mamba_layer_ids=[0],
+        speculative_num_draft_tokens=0,
+        enable_mamba_extra_buffer=enable_mamba_extra_buffer,
+        pre_alloc_size=2,
+        enable_overlap_schedule=False,
+    )
+    H, d_v, d_k = cache_params.shape.temporal
+    pool.mamba_ckpt_pool = MambaCheckpointPool(
+        num_layers=1,
+        num_slots=4,
+        num_heads=H,
+        head_v_dim=d_v,
+        head_k_dim=d_k,
+        conv_shapes=list(cache_params.shape.conv),
+        conv_dtype=cache_params.dtype.conv,
+        device="cpu",
+        temporal_dtype=cache_params.dtype.temporal,
+    )
+
+    req = SimpleNamespace(kv=ReqKvInfo())
+    (row,) = pool.alloc([req])
+    stored_gen = pool.req_generation[row].item()
+    mamba_slot = pool.state.slots.alloc(1)
+    assert mamba_slot is not None
+    pool.req_index_to_mamba_index_mapping[row] = mamba_slot[0]
+    if enable_mamba_extra_buffer:
+        pool.req_index_to_mamba_ping_pong_track_buffer_mapping[row, 0] = 1
+
+    ckpt_slots = pool.mamba_ckpt_pool.alloc(2)
+    assert ckpt_slots is not None
+    assert pool.mamba_ckpt_pool.available_size() == 2
+
+    pool.clear()
+
+    assert pool.free_slots == list(range(1, 5))
+    assert pool.req_generation[row].item() == stored_gen
+    assert pool.mamba_allocator.available_size() == pool.mamba_allocator.size
+    assert pool.mamba_ckpt_pool.available_size() == pool.mamba_ckpt_pool.num_slots
+    assert torch.all(pool.req_index_to_mamba_index_mapping == 0)
+    if enable_mamba_extra_buffer:
+        assert torch.all(pool.req_index_to_mamba_ping_pong_track_buffer_mapping == 0)
 
 
 if __name__ == "__main__":
