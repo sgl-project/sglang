@@ -2741,6 +2741,8 @@ class Envs:
     SGLANG_ROCM_MUSE_PREFILL_ULYSSES = EnvBool(True)
     # Overlap the Ulysses all-to-all chunks with QKV / O projections on a side stream.
     SGLANG_ROCM_MUSE_ULYSSES_PIPELINE = EnvBool(True)
+    # TP4 gfx950 column-split finalize all-reduce up to 1024 rows (compact A4 + a4w4).
+    SGLANG_ROCM_MUSE_TP4_COLS_FINALIZE_AR = EnvBool(True)
     # gfx950, TP = EP: re-place the MXFP4 experts across the EP ranks, per layer, from the counted load
     # (rocm_muse_spark/expert_placement). Off by default: it changes the summation order of the MoE output.
     SGLANG_ROCM_MUSE_GFX950_EXPERT_PLACEMENT = EnvBool(False)
