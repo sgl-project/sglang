@@ -16,6 +16,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
+import io
 import os
 import shutil
 import tempfile
@@ -837,6 +838,29 @@ class TestUncachedBatchExists(HiCacheFileLRUTestBase):
             os.remove(os.path.join(b.file_path, f"{b._get_component_key('k1')}.bin"))
             self.assertEqual(b.batch_exists_v2(keys).kv_hit_pages, 0)
             self.assertEqual(b.batch_exists_v2([]).kv_hit_pages, 0)
+
+    def test_get_fills_non_contiguous_target(self):
+        b = self.make_backend()
+        src = torch.arange(64, dtype=torch.bfloat16).reshape(8, 8)
+        self.assertTrue(b.set("k", src))
+        target = torch.zeros((8, 16), dtype=torch.bfloat16)[:, ::2]
+        self.assertIs(b.get("k", target), target)
+        self.assertTrue(torch.equal(target, src))
+
+    def test_get_continues_after_short_reads(self):
+        class ShortReader(io.FileIO):
+            def readinto(self, buf):
+                return super().readinto(memoryview(buf)[:17])
+
+        b = self.make_backend()
+        src = torch.arange(64, dtype=torch.uint8)
+        self.assertTrue(b.set("k", src))
+        target = torch.zeros_like(src)
+        with mock.patch(
+            "builtins.open", side_effect=lambda p, *a, **kw: ShortReader(p)
+        ):
+            self.assertIs(b.get("k", target), target)
+        self.assertTrue(torch.equal(target, src))
 
 
 if __name__ == "__main__":
