@@ -95,6 +95,9 @@ class LoadPlan:
         if not steps:
             self._kept[param.path] = str(source)
         for step in steps:
+            if step.skip:
+                self._unread.update(dict.fromkeys(step.inputs, step.skip))
+                continue
             try:
                 step.validate(self._checkpoint)
             except Mismatch as e:
@@ -186,7 +189,9 @@ class LoadPlan:
                 if failed.is_set():
                     # Its error comes out below. The rest would be read for nothing.
                     break
-                use_async = all(map(should_async_load, tensors.values()))
+                use_async = not step.serial and all(
+                    map(should_async_load, tensors.values())
+                )
                 if use_async:
                     room.acquire()
                     if failed.is_set():

@@ -27,6 +27,7 @@ from sglang.srt.layers.utils import PPMissingLayer
 from sglang.srt.model_loader.weight_layout import (
     ByDtype,
     Concat,
+    Experts,
     Hook,
     Init,
     LoadPlan,
@@ -432,6 +433,10 @@ class TestWeightLayout(CustomTestCase):
             ({"a": "b "}, "is not a checkpoint name"),
             ({"a": "b.{layer}"}, "uses .*layer.*, but its key does not"),
             ({"a.{n}.b.{n}": "c"}, "has a placeholder twice"),
+            (
+                {"a": Experts("e.{layer}.{expert}", w1="x", w2="y")},
+                "uses .'layer'., but its key does not",
+            ),
         ):
             with self.subTest(reason), self.assertRaisesRegex(Exception, reason):
                 ModelLayout(weights=weights)
@@ -440,6 +445,9 @@ class TestWeightLayout(CustomTestCase):
             (lambda: ByDtype(fp8="a"), "at least 2 dtypes"),
             (lambda: ByDtype(fp8="a", fp9="a"), "not .'fp9'"),
             (lambda: Init(""), "needs a reason"),
+            (lambda: Experts("e.{layer}", w1="x", w2="y"), "needs an {expert}"),
+            (lambda: Experts("{expert}.{n}", w1="x", w2="y"), "placeholder below"),
+            (lambda: Experts("e.{expert}", w1="w 1", w2="w2"), "'w 1' is not a check"),
             (lambda: ModelLayout(names={"a.b": "c"}), "not one part of a path"),
             (lambda: weight_hook("test.negate@1")(_negate), "already registered"),
         ):
