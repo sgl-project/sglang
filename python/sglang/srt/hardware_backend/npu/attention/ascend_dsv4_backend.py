@@ -1603,11 +1603,6 @@ class LowRatioCompressAscendBackendMixin:
         rows_per_request=None,
         store_index_k: bool = True,
     ) -> None:
-        """Store the indexer K from ``latent`` and score it with QLI.
-
-        Anchors: DeepseekV4AttnBackend._low_ratio_index_topk for the role
-        dispatch; the vendor reference ``indexer.py`` for the NPU operator ABI.
-        """
         indexer = layer.indexer
         ratio = layer.compress_ratio
         fm = self.forward_metadata
@@ -1617,6 +1612,21 @@ class LowRatioCompressAscendBackendMixin:
             and layer.layer_id != self.tail_source_kv_layer_id
         ):
             self._dsv41_index_k_store(layer, latent)
+        graph_state = getattr(fm, "dsv4_prefill_graph_state", None)
+        # A captured prefill can replay with a longer prefix in the same bucket.
+        if graph_state is None and getattr(fm, f"c{ratio}_skip_scoring", False):
+            field = f"c{ratio}_topk_indices"
+            if getattr(fm, field, None) is None:
+                lengths = (
+                    getattr(fm, f"dsv41_cmp_topk_length_c{ratio}")
+                    if is_npu_arch35()
+                    else self._dsv41_cmp_topk_length(forward_batch, ratio)
+                )
+                indices = torch.arange(
+                    self._dsv4_index_topk, dtype=torch.int32, device=pos.device
+                )
+                setattr(fm, field, torch.where(indices < lengths, indices, -1))
+            return
         # Only the query projection needs q_lora. Keep compression and the
         # pre-RoPE latent -> index K store ahead of this wait.
         if q_lora_ready is not None:
@@ -1632,7 +1642,6 @@ class LowRatioCompressAscendBackendMixin:
             topk = self._dsv41_index_qsli_topk(layer, x, q_lora, pos, forward_batch)
         else:
             topk, _ = self._dsv41_index_full_topk(layer, x, q_lora, pos, forward_batch)
-        graph_state = getattr(fm, "dsv4_prefill_graph_state", None)
         if graph_state is not None:
             # One output per layer; the shared attribute only remembers the
             # last capture-time assignment.  Attention reads this map back by
@@ -2426,7 +2435,7 @@ class LowRatioCompressAscendBackendMixin:
     def _dsv41_cmp_topk_length(self, forward_batch: ForwardBatch, ratio: int):
         """Per-query valid compressed top-k length, ``min((p+1)//ratio, index_topk)``."""
         fm = self.forward_metadata
-        positions = forward_batch.positions.reshape(-1)
+        positions = self._cp_local_positions(forward_batch).reshape(-1)
         rows = self._dsv41_query_row_count(forward_batch)
         if rows is not None:
             positions = positions[:rows]
@@ -2830,6 +2839,23 @@ class LowRatioCompressAscendBackendMixin:
         self.forward_metadata.dsv41_index_shard = self._dsv41_a3_index_shard(
             forward_batch, ratios
         )
+
+    def _dsv41_identity_limits(self) -> dict[int, int]:
+        limits = {r: self._dsv4_index_topk for r in self._dsv41_low_ratios()}
+        ratio = self._dsv41_candidate_ratio()
+        if ratio in limits:
+            # A skipped publisher emits no blocks, so all consumers must skip too.
+            if any(
+                self._dsv4_compress_ratios[i] != ratio
+                for i in self._dsv41_index_source_layers
+                if i > self._dsv41_candidate_source_layer
+            ):
+                return {}
+            limits[ratio] = min(
+                self._dsv4_index_topk,
+                self._dsv41_candidate_topk_blocks * self._dsv41_candidate_block_size,
+            )
+        return limits
 
     @staticmethod
     def _dsv41_ratio_row_values(
@@ -3496,6 +3522,8 @@ class DeepseekV4AscendAttnBackend(
         self._dsv4_unique_compress_ratios = list(
             dict.fromkeys(self._dsv4_compress_ratios)
         )
+        if self._dsv4_has_low_ratio:
+            self._dsv41_skip_limits = self._dsv41_identity_limits()
         self._is_dspark_algorithm = bool(
             model_runner.spec_algorithm is not None
             and model_runner.spec_algorithm.is_dspark()
@@ -5747,6 +5775,16 @@ class DeepseekV4AscendAttnBackend(
         if getattr(fm, "kernel_metadata", None) is None:
             fm.kernel_metadata = {}
         if self._dsv4_has_low_ratio:
+            mode = forward_batch.forward_mode
+            seq_lens = forward_batch.seq_lens_cpu
+            if (
+                mode in (ForwardMode.EXTEND, ForwardMode.MIXED, ForwardMode.DECODE)
+                and seq_lens is not None
+                and seq_lens.numel()
+            ):
+                max_len = int(seq_lens.max())
+                for ratio, limit in self._dsv41_skip_limits.items():
+                    setattr(fm, f"c{ratio}_skip_scoring", max_len // ratio <= limit)
             # V4.1 metadata comes from the ds41 operators only (MQSMLA + QLI).
             return self._dsv41_attention_kernel_metadata(
                 forward_batch
