@@ -19,6 +19,7 @@ import os
 from typing import Optional
 
 import torch
+from torchvision.transforms.functional import pil_to_tensor, to_pil_image
 from transformers import AutoTokenizer
 from transformers.image_processing_backends import TorchvisionBackend
 from transformers.image_processing_utils import BatchFeature
@@ -73,6 +74,7 @@ def get_aspect_ratio_preserving_size(
 
 
 class MuseGlimmerImageProcessorKwargs(ImagesKwargs, total=False):
+    use_ij_pos_encoding: bool
     patch_size: int
     temporal_patch_size: int
     merge_size: int
@@ -80,6 +82,7 @@ class MuseGlimmerImageProcessorKwargs(ImagesKwargs, total=False):
 
 
 class MuseGlimmerImageProcessor(TorchvisionBackend):
+    use_ij_pos_encoding = False
     do_resize = True
     resample = PILImageResampling.LANCZOS
     size = None
@@ -115,10 +118,7 @@ class MuseGlimmerImageProcessor(TorchvisionBackend):
         disable_grouping: bool = False,
         **kwargs,
     ) -> BatchFeature:
-        if resample == PILImageResampling.LANCZOS:
-            # BICUBIC stands in for LANCZOS, which is CPU-only.
-            resample = PILImageResampling.BICUBIC
-
+        lanczos = resample == PILImageResampling.LANCZOS
         grouped_images, grouped_images_index = group_images_by_shape(
             images, disable_grouping=disable_grouping
         )
@@ -132,12 +132,25 @@ class MuseGlimmerImageProcessor(TorchvisionBackend):
                     patch_size=patch_size * merge_size,
                     max_tokens=max_image_tokens,
                 )
-                stacked_images = self.resize(
-                    image=stacked_images,
-                    size=SizeDict(height=resized_height, width=resized_width),
-                    resample=resample,
-                    antialias=True,
-                )
+                if (
+                    lanczos
+                    and self.use_ij_pos_encoding
+                    and stacked_images.dtype == torch.uint8
+                ):
+                    size = (resized_width, resized_height)
+                    stacked_images = torch.stack(
+                        [
+                            pil_to_tensor(to_pil_image(image).resize(size, resample))
+                            for image in stacked_images.cpu()
+                        ]
+                    ).to(stacked_images.device)
+                else:
+                    stacked_images = self.resize(
+                        image=stacked_images,
+                        size=SizeDict(height=resized_height, width=resized_width),
+                        resample=PILImageResampling.BICUBIC if lanczos else resample,
+                        antialias=True,
+                    )
             resized_images_grouped[shape] = stacked_images
         resized_images = reorder_images(resized_images_grouped, grouped_images_index)
 
@@ -264,7 +277,10 @@ class MuseGlimmerProcessor(ProcessorMixin):
         num_image_tokens = (
             image_inputs["image_grid_thw"][image_idx].prod() // merge_length
         )
-        return self.image_token * num_image_tokens
+        patches = self.image_token * num_image_tokens
+        if self.image_processor.use_ij_pos_encoding:
+            return f"<|image_start|>{patches}<|image_end|>"
+        return patches
 
     def _get_num_multimodal_tokens(self, image_sizes=None, **kwargs):
         """Placeholder counts per image, without running the image processor."""
@@ -295,6 +311,12 @@ def _load_image_processor_kwargs(model_path: str, revision: Optional[str]) -> di
     with open(config_file) as f:
         config = json.load(f)
     image_processor_config = config.get("image_processor", {})
+    model_config = cached_file(model_path, "config.json", revision=revision)
+    with open(model_config) as f:
+        vision_config = json.load(f).get("vision_config", {})
+    image_processor_config["use_ij_pos_encoding"] = vision_config.get(
+        "use_ij_pos_encoding", False
+    )
     return {
         key: value
         for key, value in image_processor_config.items()

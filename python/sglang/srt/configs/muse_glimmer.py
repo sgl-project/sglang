@@ -52,6 +52,7 @@ class MuseGlimmerVisionConfig(PretrainedConfig):
         pos_emb_width: int = 32,
         rope_theta: float = 10000.0,
         head_dim: Optional[int] = None,
+        use_ij_pos_encoding: bool = False,
         **kwargs,
     ):
         self.hidden_size = hidden_size
@@ -71,6 +72,7 @@ class MuseGlimmerVisionConfig(PretrainedConfig):
         self.patch_temporal = patch_temporal
         self.pos_emb_height = pos_emb_height
         self.pos_emb_width = pos_emb_width
+        self.use_ij_pos_encoding = use_ij_pos_encoding
         self.rope_theta = rope_theta
         super().__init__(**kwargs)
 
@@ -152,6 +154,10 @@ class MuseGlimmerConfig(PretrainedConfig):
             eos_token_id=eos_token_id,
             **kwargs,
         )
+
+    @property
+    def is_glimmer_1_5(self) -> bool:
+        return self.vision_config is not None and self.vision_config.use_ij_pos_encoding
 
     @classmethod
     def from_gguf(cls, gguf_path: str) -> "MuseGlimmerConfig":
