@@ -113,12 +113,12 @@ def _cuda_kernels(t: torch.Tensor) -> bool:
 
 
 def _e8m0_to_float(raw: torch.Tensor) -> torch.Tensor:
-    bits = raw.to(torch.int32, copy=True)
-    # Place the exponent in FP32 bits 30:23 without an int64 shift on Ascend.
-    bits.mul_(1 << 23)
-    # Only byte zero falls below this floor. FP32 bit 22 alone encodes 2**-127.
-    bits.clamp_min_(1 << 22)
-    return bits.view(torch.float32)
+    fp32_bits = raw.to(torch.int32, copy=True)
+    # The FP32 exponent starts at bit 23. A tensor shift uses int64 on Ascend.
+    fp32_bits.mul_(1 << 23)
+    # Only byte 0 needs the subnormal 2**-127, encoded by bit 22 alone.
+    fp32_bits.clamp_min_(1 << 22)
+    return fp32_bits.view(torch.float32)
 
 
 def _is_prime(n: int) -> bool:
