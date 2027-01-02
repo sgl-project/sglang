@@ -6,7 +6,11 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList, AuxHiddenStatePacker
+from sglang.srt.layers.aux_hidden_states import (
+    AuxHiddenStateList,
+    AuxHiddenStatePacker,
+    pack_aux_hidden_states,
+)
 from sglang.srt.layers.layer_boundary import StageKind
 from sglang.srt.layers.layer_boundary.residual.access import final_norm_pair
 from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
@@ -79,6 +83,23 @@ class TestAuxStorage(CustomTestCase):
         buffer.zero_()
         torch.testing.assert_close(outputs[0], torch.full((2, 3), 2.0))
         torch.testing.assert_close(outputs[1], torch.full((2, 3), 5.0))
+
+    def test_pack_aux_hidden_states_compiles_with_fullgraph(self):
+        """Packing an AuxHiddenStateList must trace under torch.compile without graph breaks."""
+
+        def pack_two(first: torch.Tensor, second: torch.Tensor) -> torch.Tensor:
+            captured = AuxHiddenStateList()
+            captured.capture(first)
+            captured.capture(second)
+            return pack_aux_hidden_states(captured)
+
+        torch.manual_seed(0)
+        first = torch.randn(4, 8)
+        second = torch.randn(4, 8)
+        compiled = torch.compile(pack_two, fullgraph=True, backend="eager")
+        self.assertTrue(
+            torch.equal(compiled(first, second), torch.cat([first, second], dim=-1))
+        )
 
     def test_packer_slot_of_takes_the_capture_shape_and_dtype_from_the_caller(self):
         """A producer whose capture is a cast of another dtype (FP32 stream -> BF16) writes the slot in place."""

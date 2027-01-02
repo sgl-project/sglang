@@ -223,7 +223,7 @@ class TestProducerCompletion(CustomTestCase):
     def test_carried_finalize_uses_only_candidates_for_its_completion_group(self):
         events = []
 
-        class Completion(DeferredFinalize, frozen=True):
+        class Completion(DeferredFinalize):
             def complete(self):
                 events.append("complete")
                 return torch.full((2, 4), 3.0)

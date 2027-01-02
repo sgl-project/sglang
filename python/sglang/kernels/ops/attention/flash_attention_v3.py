@@ -16,6 +16,206 @@ SGL_FA3_KERNEL_REPO = "kernels-community/sgl-flash-attn3"
 SGL_FA3_KERNEL_REVISION = "v1"
 DEFAULT_FA3_KERNEL_LOCKFILE = "kernels.lock"
 
+_SGL_FA3_FWD_ARG_NAMES = (
+    "q",
+    "k",
+    "v",
+    "k_new",
+    "v_new",
+    "q_v",
+    "out",
+    "cu_seqlens_q",
+    "cu_seqlens_k",
+    "cu_seqlens_k_new",
+    "seqused_q",
+    "seqused_k",
+    "max_seqlen_q",
+    "max_seqlen_k",
+    "page_table",
+    "kv_batch_idx",
+    "leftpad_k",
+    "rotary_cos",
+    "rotary_sin",
+    "seqlens_rotary",
+    "q_descale",
+    "k_descale",
+    "v_descale",
+    "softmax_scale",
+    "is_causal",
+    "window_size_left",
+    "window_size_right",
+    "attention_chunk",
+    "softcap",
+    "is_rotary_interleaved",
+    "scheduler_metadata",
+    "num_splits",
+    "pack_gqa",
+    "sm_margin",
+    "sinks",
+    "sparse_mask_fine",
+    "only_qv",
+)
+
+_FA3_FWD_NOALIAS_SCHEMA = (
+    "(Tensor q, Tensor k, Tensor v, Tensor? qv, "
+    "Tensor? cu_seqlens_q, Tensor? cu_seqlens_k, Tensor? cu_seqlens_k_new, "
+    "Tensor? seqused_q, Tensor? seqused_k, "
+    "int? max_seqlen_q, int? max_seqlen_k, "
+    "Tensor? page_table, Tensor? kv_batch_idx, Tensor? leftpad_k, "
+    "Tensor? rotary_cos, Tensor? rotary_sin, Tensor? seqlens_rotary, "
+    "Tensor? q_descale, Tensor? k_descale, Tensor? v_descale, "
+    "float? softmax_scale, bool is_causal, "
+    "int window_size_left, int window_size_right, int attention_chunk, "
+    "float softcap, bool is_rotary_interleaved, Tensor? scheduler_metadata, "
+    "int num_splits, bool? pack_gqa, int sm_margin, Tensor? sinks, "
+    "bool only_qv) -> Tensor"
+)
+
+
+# sgl_fa3::fwd annotates out as `Tensor(a!)? -> Tensor(a!)`, which AOTAutograd
+# rejects during functionalization even when out/k_new/v_new are None. Wrapping
+# the non-mutating, non-LSE call in a no-alias custom op lets TorchDynamo trace
+# FA3 decode and varlen attention without graph breaks.
+@torch.library.custom_op(
+    "sglang::fa3_fwd_noalias",
+    mutates_args=(),
+    schema=_FA3_FWD_NOALIAS_SCHEMA,
+)
+def _fa3_fwd_noalias(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    qv: Optional[torch.Tensor],
+    cu_seqlens_q: Optional[torch.Tensor],
+    cu_seqlens_k: Optional[torch.Tensor],
+    cu_seqlens_k_new: Optional[torch.Tensor],
+    seqused_q: Optional[torch.Tensor],
+    seqused_k: Optional[torch.Tensor],
+    max_seqlen_q: Optional[int],
+    max_seqlen_k: Optional[int],
+    page_table: Optional[torch.Tensor],
+    kv_batch_idx: Optional[torch.Tensor],
+    leftpad_k: Optional[torch.Tensor],
+    rotary_cos: Optional[torch.Tensor],
+    rotary_sin: Optional[torch.Tensor],
+    seqlens_rotary: Optional[torch.Tensor],
+    q_descale: Optional[torch.Tensor],
+    k_descale: Optional[torch.Tensor],
+    v_descale: Optional[torch.Tensor],
+    softmax_scale: Optional[float],
+    is_causal: bool,
+    window_size_left: int,
+    window_size_right: int,
+    attention_chunk: int,
+    softcap: float,
+    is_rotary_interleaved: bool,
+    scheduler_metadata: Optional[torch.Tensor],
+    num_splits: int,
+    pack_gqa: Optional[bool],
+    sm_margin: int,
+    sinks: Optional[torch.Tensor],
+    only_qv: bool,
+) -> torch.Tensor:
+    out, *_ = torch.ops.sgl_fa3.fwd.default(
+        q,
+        k,
+        v,
+        None,
+        None,
+        qv,
+        None,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        cu_seqlens_k_new,
+        seqused_q,
+        seqused_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        page_table,
+        kv_batch_idx,
+        leftpad_k,
+        rotary_cos,
+        rotary_sin,
+        seqlens_rotary,
+        q_descale,
+        k_descale,
+        v_descale,
+        softmax_scale,
+        is_causal,
+        window_size_left,
+        window_size_right,
+        attention_chunk,
+        softcap,
+        is_rotary_interleaved,
+        scheduler_metadata,
+        num_splits,
+        pack_gqa,
+        sm_margin,
+        sinks,
+        None,
+        only_qv,
+    )
+    return out
+
+
+@_fa3_fwd_noalias.register_fake
+def _fa3_fwd_noalias_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    qv: Optional[torch.Tensor],
+    cu_seqlens_q: Optional[torch.Tensor],
+    cu_seqlens_k: Optional[torch.Tensor],
+    cu_seqlens_k_new: Optional[torch.Tensor],
+    seqused_q: Optional[torch.Tensor],
+    seqused_k: Optional[torch.Tensor],
+    max_seqlen_q: Optional[int],
+    max_seqlen_k: Optional[int],
+    page_table: Optional[torch.Tensor],
+    kv_batch_idx: Optional[torch.Tensor],
+    leftpad_k: Optional[torch.Tensor],
+    rotary_cos: Optional[torch.Tensor],
+    rotary_sin: Optional[torch.Tensor],
+    seqlens_rotary: Optional[torch.Tensor],
+    q_descale: Optional[torch.Tensor],
+    k_descale: Optional[torch.Tensor],
+    v_descale: Optional[torch.Tensor],
+    softmax_scale: Optional[float],
+    is_causal: bool,
+    window_size_left: int,
+    window_size_right: int,
+    attention_chunk: int,
+    softcap: float,
+    is_rotary_interleaved: bool,
+    scheduler_metadata: Optional[torch.Tensor],
+    num_splits: int,
+    pack_gqa: Optional[bool],
+    sm_margin: int,
+    sinks: Optional[torch.Tensor],
+    only_qv: bool,
+) -> torch.Tensor:
+    out_dtype = torch.bfloat16 if q.dtype == torch.float8_e4m3fn else q.dtype
+    return q.new_empty((*q.shape[:-1], v.shape[-1]), dtype=out_dtype)
+
+
+def _maybe_contiguous(x: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+    return x.contiguous() if x is not None and x.stride(-1) != 1 else x
+
+
+def _has_compatible_sgl_fa3_fwd() -> bool:
+    fa3_ns = getattr(torch.ops, "sgl_fa3", None)
+    fwd_packet = getattr(fa3_ns, "fwd", None)
+    fwd_op = getattr(fwd_packet, "default", None)
+    if fwd_op is None:
+        return False
+    schema = fwd_op._schema
+    arg_names = tuple(arg.name for arg in schema.arguments)
+    return (
+        arg_names == _SGL_FA3_FWD_ARG_NAMES
+        and bool(schema.returns)
+        and schema.returns[0].alias_info is not None
+    )
+
 
 def _call_fa3_kernel(kernel, *args, out=None, **kwargs):
     if out is None:
@@ -57,6 +257,7 @@ def _load_fa3_kernels():
         return {
             "flash_attn_with_kvcache": ops.flash_attn_with_kvcache,
             "flash_attn_varlen_func": ops.flash_attn_varlen_func,
+            "use_noalias_op": False,
         }
     except Exception as e:
         # When the kernels from the repo or the cache directory cannot be loaded
@@ -78,6 +279,7 @@ def _load_fa3_kernel_from_sgl_fa3():
     return {
         "flash_attn_with_kvcache": flash_attn_with_kvcache,
         "flash_attn_varlen_func": flash_attn_varlen_func,
+        "use_noalias_op": (not is_musa()) and _has_compatible_sgl_fa3_fwd(),
     }
 
 
@@ -149,8 +351,71 @@ def flash_attn_with_kvcache(
         assert k_cache.stride(-1) == 1, "k_cache must have contiguous last dimension"
     assert v_cache.stride(-1) == 1, "v_cache must have contiguous last dimension"
 
+    kernels = _load_fa3_kernels()
+    if (
+        torch.compiler.is_dynamo_compiling()
+        and kernels.get("use_noalias_op", False)
+        and out is None
+        and k is None
+        and v is None
+        and q is not None
+        and k_cache is not None
+        and v_cache is not None
+        and not return_softmax_lse
+        and not isinstance(cache_seqlens, int)
+    ):
+        if softmax_scale is None:
+            if only_qv:
+                if qv is None:
+                    raise ValueError("only_qv=True requires qv to be provided")
+                softmax_scale = (qv.shape[-1]) ** (-0.5)
+            else:
+                softmax_scale = (
+                    q.shape[-1] + (qv.shape[-1] if qv is not None else 0)
+                ) ** (-0.5)
+        v_contig = (
+            v_cache.contiguous()
+            if v_cache.stride(-1) != 1 and v_cache.stride(-3) != 1
+            else v_cache
+        )
+        return _fa3_fwd_noalias(
+            _maybe_contiguous(q),
+            _maybe_contiguous(k_cache),
+            v_contig,
+            qv,
+            _maybe_contiguous(cu_seqlens_q),
+            None,
+            _maybe_contiguous(cu_seqlens_k_new),
+            None,
+            cache_seqlens,
+            max_seqlen_q,
+            None,
+            _maybe_contiguous(page_table),
+            _maybe_contiguous(cache_batch_idx),
+            _maybe_contiguous(cache_leftpad),
+            _maybe_contiguous(rotary_cos),
+            _maybe_contiguous(rotary_sin),
+            _maybe_contiguous(rotary_seqlens),
+            q_descale,
+            k_descale,
+            v_descale,
+            softmax_scale,
+            bool(causal),
+            int(window_size[0]),
+            int(window_size[1]),
+            0 if attention_chunk is None else int(attention_chunk),
+            float(softcap),
+            bool(rotary_interleaved),
+            scheduler_metadata,
+            int(num_splits),
+            pack_gqa,
+            int(sm_margin),
+            sinks,
+            bool(only_qv),
+        )
+
     return _call_fa3_kernel(
-        _load_fa3_kernels()["flash_attn_with_kvcache"],
+        kernels["flash_attn_with_kvcache"],
         q,
         k_cache,
         v_cache,
@@ -283,8 +548,60 @@ def flash_attn_varlen_func(
             out=out,
         )
 
+    kernels = _load_fa3_kernels()
+    if (
+        torch.compiler.is_dynamo_compiling()
+        and kernels.get("use_noalias_op", False)
+        and out is None
+        and q is not None
+        and k is not None
+        and v is not None
+        and not return_softmax_lse
+    ):
+        if max_seqlen_q is None or max_seqlen_k is None:
+            raise ValueError("max_seqlen_q and max_seqlen_k are required for FA3")
+        if softmax_scale is None:
+            softmax_scale = (q.shape[-1] + (qv.shape[-1] if qv is not None else 0)) ** (
+                -0.5
+            )
+        return _fa3_fwd_noalias(
+            q,
+            k,
+            v,
+            qv,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            None,
+            seqused_q,
+            seqused_k,
+            max_seqlen_q,
+            max_seqlen_k,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            q_descale,
+            k_descale,
+            v_descale,
+            softmax_scale,
+            bool(causal),
+            int(window_size[0]),
+            int(window_size[1]),
+            0 if attention_chunk is None else int(attention_chunk),
+            float(softcap),
+            False,
+            None,
+            int(num_splits),
+            pack_gqa,
+            int(sm_margin),
+            sinks,
+            bool(only_qv),
+        )
+
     return _call_fa3_kernel(
-        _load_fa3_kernels()["flash_attn_varlen_func"],
+        kernels["flash_attn_varlen_func"],
         q=q,
         k=k,
         v=v,

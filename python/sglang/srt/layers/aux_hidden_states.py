@@ -106,4 +106,4 @@ def pack_aux_hidden_states(aux_hidden_states: AuxHiddenStates) -> torch.Tensor:
         return aux_hidden_states
     if len(aux_hidden_states) == 1:
         return aux_hidden_states[0]
-    return torch.cat(aux_hidden_states, dim=-1)
+    return torch.cat(list(aux_hidden_states), dim=-1)
