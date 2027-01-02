@@ -327,7 +327,13 @@ def apply_simulator_server_args(target) -> None:
                 if _has_server_option(target, name, supported):
                     overrides[name] = value
     if mode == "decode":
-        overrides.update(SIMULATOR_DECODE_OVERRIDES)
+        if _server_option(target, "disaggregation_decode_enable_radix_cache"):
+            from sglang_simulator.simulation.manager.env import Envs
+
+            if Envs.simulation_mode() != "OFFLINE":
+                raise ValueError("Decode radix cache simulation requires OFFLINE mode")
+        else:
+            overrides.update(SIMULATOR_DECODE_OVERRIDES)
 
     if isinstance(target, dict):
         target.update(overrides)
