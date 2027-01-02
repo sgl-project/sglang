@@ -31,13 +31,20 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _make_scheduler(
-    *, interval: int, min_bs: int, require_mlp_sync: bool = False
+    *,
+    interval: int,
+    min_bs: int,
+    require_mlp_sync: bool = False,
+    attn_dp_enabled: bool = False,
 ) -> Scheduler:
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.prefill_decode_interval = interval
     scheduler._prefill_decode_interval_remaining = 0
     scheduler.prefill_decode_interval_min_bs = min_bs
     scheduler.require_mlp_sync = require_mlp_sync
+    scheduler.attn_dp_enabled = attn_dp_enabled
+    scheduler._dp_any_rank_at_min_bs = None
+    scheduler._dp_local_at_min_bs = False
     return scheduler
 
 
@@ -74,6 +81,49 @@ class TestPrefillDecodeIntervalMinBs(unittest.TestCase):
         self.assertTrue(scheduler._should_defer_prefill(_make_running_batch(8)))
         self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(5)))
         self.assertEqual(scheduler._prefill_decode_interval_remaining, 0)
+
+
+class TestPrefillDecodeIntervalDpMinBs(unittest.TestCase):
+    def _make_dp_scheduler(self, *, min_bs: int = 6) -> Scheduler:
+        return _make_scheduler(
+            interval=2,
+            min_bs=min_bs,
+            require_mlp_sync=True,
+            attn_dp_enabled=True,
+        )
+
+    def test_admits_when_no_rank_was_at_min_bs(self):
+        scheduler = self._make_dp_scheduler()
+        scheduler._dp_any_rank_at_min_bs = False
+        _arm(scheduler)
+
+        # The local batch grew past min_bs after the gather; peers can't see that yet.
+        self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(9)))
+        self.assertEqual(scheduler._prefill_decode_interval_remaining, 0)
+
+    def test_both_spec_gathers_send_the_same_word(self):
+        # Spec gathers twice a step, with different batches.
+        scheduler = self._make_dp_scheduler()
+        scheduler._should_defer_prefill(_make_running_batch(5))
+        self.assertEqual(scheduler._dp_min_bs_word(None), 0)
+        self.assertEqual(scheduler._dp_min_bs_word(_make_running_batch(9)), 0)
+
+        scheduler._should_defer_prefill(_make_running_batch(6))
+        self.assertEqual(scheduler._dp_min_bs_word(None), 1)
+
+    def test_rank_below_min_bs_defers_with_peer_at_min_bs(self):
+        ranks = [self._make_dp_scheduler() for _ in range(2)]
+        batches = [_make_running_batch(5), _make_running_batch(6)]
+        for rank, batch in zip(ranks, batches):
+            rank._should_defer_prefill(batch)
+            _arm(rank)
+        words = torch.tensor([[rank._dp_min_bs_word(None)] for rank in ranks])
+        for rank in ranks:
+            rank._on_dp_min_bs_words(SimpleNamespace(words=words))
+        self.assertEqual(
+            [r._should_defer_prefill(b) for r, b in zip(ranks, batches)],
+            [True, True],
+        )
 
 
 class TestPrefillDecodeIntervalNothingDecodes(unittest.TestCase):
