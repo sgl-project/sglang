@@ -5,7 +5,16 @@ from __future__ import annotations
 
 import enum
 import importlib
-from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, Protocol, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Mapping,
+    Optional,
+    Protocol,
+    Sequence,
+    runtime_checkable,
+)
 
 import msgspec
 
@@ -141,6 +150,14 @@ class BuiltMonokernels(Protocol):
         padded rows included, and is capturable in a CUDA graph: no host sync, and
         shapes fixed by plan.key.
         """
+
+
+@runtime_checkable
+class NeedsOneStream(Protocol):
+    """A build whose launches wait for each other's workgroups, so all of them must be
+    resident: with it set, SGLang keeps its own GPU work on the forward stream."""
+
+    needs_one_stream: bool
 
 
 class MonoSpec(msgspec.Struct, frozen=True):

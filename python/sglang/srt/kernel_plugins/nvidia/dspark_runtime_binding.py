@@ -24,6 +24,7 @@ import msgspec
 import torch
 
 from sglang.kernels.plugin_kernels.megakernel.spec import SupportsDSparkRuntime
+from sglang.srt.kernel_plugins.amd.binding import built_monokernel
 from sglang.srt.kernel_plugins.megakernel import model_forward_enabled
 from sglang.srt.kernel_plugins.nvidia.binding import (
     active_flag,
@@ -102,6 +103,9 @@ BINDINGS: dict[str, WorkerMember] = {
     "set_draft_sampler_buffers": WorkerMember("set_draft_sampler_buffers", Callable),
     "draft_context": WorkerMember("_draft_context", Callable),
     "observe_acceptance": WorkerMember("_observe_acceptance", Callable),
+    # the stock round's verify-window inputs (alloc_verify_window)
+    "block_pos_offsets": WorkerMember("_block_pos_offsets", torch.Tensor),
+    "prepare_inputs_once": WorkerMember("_prepare_inputs_once", bool),
     "commit_target_mamba_states": WorkerMember(
         "_commit_target_mamba_states_after_verify", Callable
     ),
@@ -140,9 +144,13 @@ def bind_dspark_runtime(
     """The runtime the target's build names, bound to ``worker``, or None for SGLang's
     round (flag off, no build, a build naming none, or attention DP, whose ranks hold
     different batches). Collective."""
-    if not model_forward_enabled() and not megakernel_enabled():
-        return None
-    built = built_megakernel(target_model)
+    if model_forward_enabled() or megakernel_enabled():
+        built = built_megakernel(target_model)
+    else:
+        # An AMD monokernel build names its runtime the same way.
+        built = built_monokernel(target_model)
+        if not isinstance(built, SupportsDSparkRuntime):
+            return None
     offers = isinstance(built, SupportsDSparkRuntime)
     path = built.dspark_runtime if offers else ""
     attn_dp = get_parallel().attn_dp_enabled

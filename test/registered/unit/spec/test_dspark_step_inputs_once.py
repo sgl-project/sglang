@@ -206,5 +206,111 @@ class TestFusedRelayBonusGather(unittest.TestCase):
         self.assertIsNone(fm._pregathered_bonus)
 
 
+class TestPregatheredRelayRows(unittest.TestCase):
+    """A stream-ordered resolve takes the fresh new seq lens and bonus tensors the last
+    step published for the same req_pool_indices, and gathers in every other case."""
+
+    def _map(self):
+        from sglang.srt.managers import overlap_utils
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        device = torch.device(_device())
+        pool = SimpleNamespace(req_to_token=torch.zeros(10, 1, device=device))
+        relay = overlap_utils.FutureRelayBuffers(req_pool_size=10, device=device)
+        with patch.object(overlap_utils, "_offered_relay", relay):
+            fm = overlap_utils.FutureMap(
+                device=device,
+                spec_algo=SpeculativeAlgorithm.NONE,
+                req_to_token_pool=pool,
+            )
+        fm.publish_ready = SimpleNamespace(
+            record=lambda: None, synchronize=lambda: None, wait=lambda: None
+        )
+        fm.needs_cpu_seq_lens = False
+        return fm, relay, device
+
+    def _publish(self, fm, idx, seq):
+        """A speculative forward's publish, which arms the event a resolve consumes."""
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        with patch.object(fm, "spec_algo", SpeculativeAlgorithm.DSPARK):
+            fm.publish(idx, seq)
+
+    def _step(self, fm, relay, idx, seq, bonus, fresh=True):
+        """A step that wrote its rows of the relay buffers and published them."""
+        from sglang.srt.managers import overlap_utils
+
+        relay.published_seq_lens = seq
+        relay.published_fresh = fresh
+        self._publish(fm, idx, seq)
+        relay.published_bonus = bonus
+        fm.stash(idx, overlap_utils.RelayPayload(bonus_tokens=bonus))
+
+    def _resolve(self, fm, idx, stream_ordered=True):
+        from sglang.srt.managers import overlap_utils
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.runtime_context import get_context
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        gathered = (torch.tensor([-5]), torch.tensor([-6]))
+        batch = SimpleNamespace(
+            prefill_input_ids_cpu=None,
+            forward_mode=ForwardMode.DECODE,
+            req_pool_indices=idx,
+            seq_lens=None,
+        )
+        with (
+            get_context().override_server_args(disable_overlap_schedule=False),
+            # only for the resolve: the stash would read the spec config, absent here
+            patch.object(fm, "spec_algo", SpeculativeAlgorithm.DSPARK),
+            patch.object(
+                overlap_utils, "gather_seq_lens_and_bonus", lambda *a: gathered
+            ),
+        ):
+            fm.resolve_seq_lens_cpu(batch, stream_ordered=stream_ordered)
+        return batch, batch.seq_lens is gathered[0]
+
+    def test_the_published_rows_are_taken(self):
+        fm, relay, device = self._map()
+        idx = torch.tensor([3], device=device)
+        seq = torch.tensor([41], device=device)
+        bonus = torch.tensor([77], device=device)
+        self._step(fm, relay, idx, seq, bonus)
+        batch, gathered = self._resolve(fm, idx)
+        self.assertFalse(gathered)
+        self.assertIs(batch.seq_lens, seq)
+        self.assertIsNone(batch.seq_lens_cpu)
+        self.assertIs(fm._take_bonus_tokens(idx), bonus)
+        # taken once: a second resolve without a step gathers
+        self.assertTrue(self._resolve(fm, idx)[1])
+
+    def test_every_other_case_gathers(self):
+        from sglang.srt.managers import overlap_utils
+
+        for case in ("static", "other_rows", "scatter", "host_sync", "eager"):
+            fm, relay, device = self._map()
+            idx = torch.tensor([3], device=device)
+            seq = torch.tensor([41], device=device)
+            bonus = torch.tensor([77], device=device)
+            self._step(fm, relay, idx, seq, bonus, fresh=case != "static")
+            if case == "scatter":  # another publish of the same rows, scattered
+                self._publish(fm, idx, torch.tensor([42], device=device))
+            if case == "eager":  # a bonus stashed by the host after the step
+                eager = torch.tensor([78], device=device)
+                fm.stash(idx, overlap_utils.RelayPayload(bonus_tokens=eager))
+            rows = idx.clone() if case == "other_rows" else idx
+            batch, gathered = self._resolve(
+                fm, rows, stream_ordered=case != "host_sync"
+            )
+            if case == "eager":  # the stash also turns the fused gather off
+                self.assertFalse(gathered, case)
+                self.assertIsNot(batch.seq_lens, seq, case)
+            else:
+                self.assertTrue(gathered, case)
+            if case != "host_sync":  # only a stream-ordered resolve takes them
+                self.assertIsNone(fm._held_seq_lens, case)
+                self.assertIsNone(fm._held_bonus, case)
+
+
 if __name__ == "__main__":
     unittest.main()
