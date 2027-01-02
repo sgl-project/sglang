@@ -30,7 +30,7 @@ PP=1 and one DP rank.
 
 For each request with media, the router does two things:
 
-1. It sends the encoder its native `/encode` request, one per modality, with
+1. It sends the encoder an HTTP `/encode` request, one per modality, with
    `req_id` set to `{rid}_local_part_{index}` and `num_parts` set to the number
    of modalities. `/encode` returns after the embedding has been delivered, so
    the router keeps the call open.
@@ -55,6 +55,45 @@ name an encoder from that list. Without it, any address is accepted, so expose
 this listener to the router only. Requests with raw media are rejected with
 400. A request whose prompt holds media placeholders but no `encoder_handoff`
 is treated as text.
+
+### Send media to a selected encoder over native gRPC
+
+On Linux with a CUDA GPU, start a TP1 encoder with separate HTTP and native
+gRPC ports. This example uses Qwen2.5-VL for image and video inputs.
+
+```bash
+python -m sglang.launch_server \
+  --model-path Qwen/Qwen2.5-VL-3B-Instruct \
+  --encoder-only --encoder-transfer-backend zmq_to_scheduler \
+  --host 0.0.0.0 --port 30000 --grpc-port 30001
+```
+
+Send `sglang.api.v1.EncoderService/Encode` to the selected replica's gRPC port.
+Keep that replica's HTTP address in `encoder_handoff` for receive registration.
+Send Encode and Generate concurrently with the same `rid`. Each Encode part's
+`media` specifies one modality supported by the model (`image`, `video`, or
+`audio`) and lists its sources in prompt order within that modality. Use the
+matching `num_parts` and zero-based `part_idx` from `encoder_handoff.parts`.
+
+For a prompt with image A, video B, and image C, send one image part with A and
+C and one video part with B. Preserve the image, video, image placeholder order
+in Generate. Prefill receives the embeddings over ZMQ and the gRPC reply
+confirms transfer completion. A duplicate in-flight part receives `ALREADY_EXISTS`
+over gRPC or HTTP 409 from `/encode`.
+
+The encoder gRPC listener budgets 256 MiB for decoded parts waiting for the
+encoder runtime. Each part uses at least 1 MiB of the budget. Set
+`SGLANG_ENCODER_GRPC_HANDOFF_BUDGET_MB` to change the budget. `Encode` returns
+`RESOURCE_EXHAUSTED` when capacity is temporarily unavailable. The listener
+rejects new calls before decoding only when no budget units remain. If capacity
+remains, the listener decodes the part and checks its size so smaller parts can
+still fit. A decoded part larger than the entire budget receives
+`INVALID_ARGUMENT`.
+
+Each gRPC connection permits up to 200 concurrent streams, matching SGLang's
+HTTP/2 default. Set `SGLANG_ENCODER_GRPC_MAX_CONCURRENT_STREAMS` to change this
+limit. Clients queue additional streams on the same connection until a slot
+opens.
 
 ### Encoder transfer with Mooncake
 

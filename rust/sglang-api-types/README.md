@@ -1,21 +1,20 @@
 # sglang-api-types crate
 
 Rust bindings for SGLang's `sglang.api.v1` API: the prost messages, the tonic
-client and server for `SglangService`, and the JSON serde used by SGLang's HTTP
-API. The bindings are generated from `proto/sglang/api/v1` by `cargo gen-api`
-and checked in, so building the crate needs no `protoc` or build script.
+clients and servers for every service in `service.proto`, and the JSON serde
+used by SGLang's HTTP API. `cargo gen-api` generates checked-in bindings from
+`proto/sglang/api/v1`, so building the crate needs no `protoc` or build script.
 SGLang's own Rust server uses this same crate.
 
 ```toml
 [dependencies]
-sglang-api-types = "0.2"
+sglang-api-types = "0.3"
 ```
 
-The gRPC client lives at
-`sglang_api_types::api::v1::sglang_service_client::SglangServiceClient`, and
-the client of the scheduler's KV cache event stream at
-`sglang_api_types::api::v1::kv_events_client::KvEventsClient`; raise its
-receive limit above tonic's default 4 MiB, since a long prompt's batch is
+The gRPC clients live under `sglang_api_types::api::v1` in
+`sglang_service_client`, `encoder_service_client`, and `kv_events_client`.
+`KvEventsClient` is the client of the scheduler's KV cache event stream; raise
+its receive limit above tonic's default 4 MiB, since a long prompt's batch is
 one message.
 The public API uses tonic 0.14 and prost 0.14 types.
 
