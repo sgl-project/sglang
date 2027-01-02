@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
 import torch
@@ -444,6 +445,43 @@ def transfer_hicache_all_layer_mla(
     )
 
 
+def _staged_batches(
+    count: int,
+    capacity: int,
+    dst_indices: torch.Tensor,
+    page_size: int,
+    *destinations: torch.Tensor,
+    registered_ranges: list[tuple[int, int]] | None = None,
+) -> Iterator[tuple[int, int]]:
+    # Both JIT copy paths coalesce consecutive host pages. A run must fit
+    # inside one registration for every destination, including offset V views.
+    if dst_indices.numel() != count * page_size:
+        raise ValueError("Expected one destination per staged source token")
+    cuts = set()
+    for dst in destinations:
+        ranges = getattr(dst, "_sglang_cuda_host_registered_ranges", registered_ranges)
+        if not ranges or len(ranges) == 1 or count < 2:
+            continue
+        import numpy as np
+
+        # _cuda_host_register uses equal chunks except for the last.
+        base, chunk = ranges[0]
+        offset = dst.data_ptr() - base
+        stride = dst.stride(0) * dst.element_size()
+        if chunk % (page_size * stride) or offset % (page_size * stride):
+            raise ValueError("Host registration must align to whole cache pages")
+        starts = dst_indices[::page_size].numpy()
+        adjacent = starts[1:] == starts[:-1] + page_size
+        boundary = (starts[1:] * stride + offset) % chunk == 0
+        cuts.update((np.flatnonzero(adjacent & boundary) + 1).tolist())
+
+    start = 0
+    for stop in [*sorted(cuts), count]:
+        for begin in range(start, stop, capacity):
+            yield begin, min(begin + capacity, stop)
+        start = stop
+
+
 @debug_kernel_api
 def transfer_hicache_all_layer_staged_lf_pf(
     k_ptr_src: torch.Tensor,
@@ -456,6 +494,7 @@ def transfer_hicache_all_layer_staged_lf_pf(
     dst_v: torch.Tensor,
     *,
     page_size: int,
+    registered_ranges: list[tuple[int, int]] | None = None,
     element_size: int | None = None,
     unroll: int | None = None,
     block_quota: int | None = None,
@@ -470,23 +509,28 @@ def transfer_hicache_all_layer_staged_lf_pf(
         unroll=unroll,
         block_quota=block_quota,
     )
-    staging_page_capacity = staging_k.shape[0] // page_size
+    batches = _staged_batches(
+        src_page_indices.numel(),
+        staging_k.shape[0] // page_size,
+        dst_indices,
+        page_size,
+        dst_k,
+        dst_v,
+        registered_ranges=registered_ranges,
+    )
     staging_k = staging_k.view(staging_k.shape[0], staging_k.shape[1], -1)
     staging_v = staging_v.view(staging_v.shape[0], staging_v.shape[1], -1)
     dst_k = dst_k.view(dst_k.shape[0], dst_k.shape[1], -1)
     dst_v = dst_v.view(dst_v.shape[0], dst_v.shape[1], -1)
-    for page_begin in range(0, src_page_indices.numel(), staging_page_capacity):
-        chunk_pages = min(staging_page_capacity, src_page_indices.numel() - page_begin)
-        chunk_tokens = chunk_pages * page_size
+    for page_begin, page_end in batches:
+        chunk_tokens = (page_end - page_begin) * page_size
         module.launch_all_lf_pf_staged(
             dst_k,
             dst_v,
-            dst_indices[
-                page_begin * page_size : (page_begin + chunk_pages) * page_size
-            ],
+            dst_indices[page_begin * page_size : page_end * page_size],
             staging_k[:chunk_tokens],
             staging_v[:chunk_tokens],
-            src_page_indices[page_begin : page_begin + chunk_pages],
+            src_page_indices[page_begin:page_end],
             k_ptr_src,
             v_ptr_src,
             page_size,
@@ -516,19 +560,22 @@ def transfer_hicache_all_layer_mla_staged_lf_pf(
         unroll=unroll,
         block_quota=block_quota,
     )
-    staging_page_capacity = staging.shape[0] // page_size
+    batches = _staged_batches(
+        src_page_indices.numel(),
+        staging.shape[0] // page_size,
+        dst_indices,
+        page_size,
+        dst,
+    )
     staging = staging.view(staging.shape[0], staging.shape[1], -1)
     dst = dst.view(dst.shape[0], dst.shape[1], -1)
-    for page_begin in range(0, src_page_indices.numel(), staging_page_capacity):
-        chunk_pages = min(staging_page_capacity, src_page_indices.numel() - page_begin)
-        chunk_tokens = chunk_pages * page_size
+    for page_begin, page_end in batches:
+        chunk_tokens = (page_end - page_begin) * page_size
         module.launch_all_mla_lf_pf_staged(
             dst,
-            dst_indices[
-                page_begin * page_size : (page_begin + chunk_pages) * page_size
-            ],
+            dst_indices[page_begin * page_size : page_end * page_size],
             staging[:chunk_tokens],
-            src_page_indices[page_begin : page_begin + chunk_pages],
+            src_page_indices[page_begin:page_end],
             ptr_src,
             page_size,
         )
@@ -892,8 +939,13 @@ def _transfer_hicache_all_layer_staged_page_unified(
     page_elements = staging[0].numel()
     staging_flat = staging.view(capacity, page_elements)
     dst_flat = dst.view(dst.shape[0], page_elements)
-    for begin in range(0, src_pages.numel(), capacity):
-        end = min(begin + capacity, src_pages.numel())
+    for begin, end in _staged_batches(
+        src_pages.numel(),
+        capacity,
+        dst_pages,
+        1,
+        dst,
+    ):
         module.launch(
             dst_flat,
             staging_flat[: end - begin],

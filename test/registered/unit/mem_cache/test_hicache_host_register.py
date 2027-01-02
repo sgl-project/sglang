@@ -1,4 +1,5 @@
 import ctypes
+import resource
 import unittest
 from unittest import mock
 
@@ -189,6 +190,40 @@ class TestHiCacheHostRegister(unittest.TestCase):
         )
         for ptr, _, _ in cudart.registrations:
             self.assertEqual((ptr - base) % page_copy_bytes, 0)
+
+    def test_registration_boundaries_align_to_os_pages_and_copy_units(self):
+        """A copy unit can span a fractional number of system pages."""
+        unit = 64 * 11 * 656
+        base = 1 << 35
+        total = 3000 * unit
+        cudart = _FakeCudart()
+        with (
+            envs.SGLANG_HICACHE_HOST_REGISTER_CHUNK_GB.override(1),
+            mock.patch.object(host_common, "_mlock_host_buffer"),
+            mock.patch.object(torch.cuda, "cudart", return_value=cudart),
+        ):
+            _cuda_host_register(_FakeBuffer(base, total), unit)
+
+        self.assertEqual(len(cudart.registrations), 2)
+        first, last = cudart.registrations
+        self.assertEqual(last[0] % resource.getpagesize(), 0)
+        self.assertEqual((last[0] - base) % unit, 0)
+        self.assertEqual(first[1] + last[1], total)
+
+    def test_single_registration_does_not_need_a_shared_boundary(self):
+        """The allocation fits even if the first common boundary exceeds the limit."""
+        mib = 1024**2
+        base = 1 << 35
+        cudart = _FakeCudart()
+        with (
+            envs.SGLANG_HICACHE_HOST_REGISTER_CHUNK_GB.override(1),
+            envs.SGLANG_HUGEPAGE_SIZE.override("2MB"),
+            mock.patch.object(host_common, "tensor_uses_hugepage", return_value=True),
+            mock.patch.object(host_common, "_mlock_host_buffer"),
+            mock.patch.object(torch.cuda, "cudart", return_value=cudart),
+        ):
+            _cuda_host_register(_FakeBuffer(base, 513 * mib), 513 * mib)
+        self.assertEqual(cudart.registrations, [(base, 514 * mib, 0)])
 
     def test_hugepage_buffer_registers_the_rounded_mapping(self):
         mib = 1024**2
