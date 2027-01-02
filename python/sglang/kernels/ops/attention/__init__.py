@@ -715,3 +715,10 @@ register_op(
     spec.CUDA_SM9X_SM10X,
     module="clover_gdn_triton",
 )
+
+register_op(
+    "attention.fused_gemma3_qk_norm_rope",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.cuda(min_sm=(8, 0)), CapabilityRequirement.HIP}),
+    module="gemma3_qk_norm_rope",
+)

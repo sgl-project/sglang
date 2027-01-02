@@ -28,6 +28,11 @@ from transformers import (
     PreTrainedModel,
 )
 
+from sglang.kernels.ops.attention.gemma3_qk_norm_rope import (
+    can_use_fused_gemma3_qk_norm_rope,
+    fused_gemma3_qk_norm_rope,
+)
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.hf_transformers.common import _resolve_local_or_cached_file
 from sglang.srt.layers.activation import GeluAndMul
@@ -240,6 +245,11 @@ class Gemma3Attention(nn.Module):
         # Gemma3 adds normalization for q and k
         self.q_norm = Gemma3RMSNorm(dim=config.head_dim, eps=config.rms_norm_eps)
         self.k_norm = Gemma3RMSNorm(dim=config.head_dim, eps=config.rms_norm_eps)
+        self._can_fuse_qk_norm_rope = (
+            self.rotary_emb.is_neox_style
+            and self.rotary_dim == self.head_dim
+            and self.q_norm.eps == self.k_norm.eps
+        )
 
     def forward_cpu(
         self,
@@ -280,18 +290,43 @@ class Gemma3Attention(nn.Module):
         # [s, h * head_dim]
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
-        # [s, h, head_dim]
-        q = q.unflatten(-1, (self.num_heads, self.head_dim))
-        q = self.q_norm(q)
-        k = k.unflatten(-1, (self.num_kv_heads, self.head_dim))
-        k = self.k_norm(k)
-
         cos, sin = position_embeddings
         # Gemma3RotaryEmbedding preserves the leading position-id dimensions,
         # while SGLang represents the corresponding Q/K tensors token-major.
         cos = cos.reshape(-1, cos.shape[-1])
         sin = sin.reshape(-1, sin.shape[-1])
-        q, k = apply_rotary_pos_emb(q, k, cos, sin)
+        if (
+            self._can_fuse_qk_norm_rope
+            and not is_batch_invariant_mode_enabled()
+            and can_use_fused_gemma3_qk_norm_rope(
+                q,
+                k,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                cos,
+                sin,
+                self.head_dim,
+            )
+        ):
+            q, k = fused_gemma3_qk_norm_rope(
+                q,
+                k,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                cos,
+                sin,
+                self.q_norm.eps,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+            )
+        else:
+            # [s, h, head_dim]
+            q = q.unflatten(-1, (self.num_heads, self.head_dim))
+            q = self.q_norm(q)
+            k = k.unflatten(-1, (self.num_kv_heads, self.head_dim))
+            k = self.k_norm(k)
+            q, k = apply_rotary_pos_emb(q, k, cos, sin)
 
         attn_output = self.attn(q, k, v, forward_batch=forward_batch)
 
