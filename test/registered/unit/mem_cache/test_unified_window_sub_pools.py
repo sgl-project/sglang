@@ -757,5 +757,165 @@ class TestTritonWindowLengths(CustomTestCase):
                     self._lengths({"window_8": 8, "window_x": None}, model_window)
 
 
+class TestMultiWindowMambaCascadeEvict(CustomTestCase):
+    """REGRESSION: evicting an early-released shorter window while a wider
+    peer window still pins the node (and defers releasing Mamba's lock) must
+    spare locked Mamba instead of tripping the strand assertion."""
+
+    def _cache(self):
+        from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+        from sglang.srt.mem_cache.kv.decl import StateGeometry
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        setup_allocator_context()
+        decls = kv_layer_decls(
+            full_layer_ids=(0,),
+            full_geometry=_MHA,
+            windows=[
+                WindowLayers(layer_ids=(1,), geometry=_MHA, window=16),
+                WindowLayers(layer_ids=(2,), geometry=_MHA, window=8),
+            ],
+            state_layer_ids=(3,),
+            state_geometry=StateGeometry(
+                conv_state_shapes=((3, 8),),
+                conv_dtype=torch.bfloat16,
+                temporal_state_shape=(1, 4, 8),
+                temporal_dtype=torch.float32,
+            ),
+            checkpoint_interval=8,
+        )
+        plan = plan_kv_storage(decls, page_size=1)
+        sized = size_plan(
+            plan,
+            KVSizingInputs(
+                full_tokens=128,
+                window_tokens=64,
+                state_slots=16,
+                max_running_requests=3,
+                context_len=64,
+                req_to_token_row_width=64,
+                alignment=1,
+            ),
+        )
+        storage = build_kv_storage(
+            plan,
+            sized,
+            UnifiedBuildContext(
+                device="cpu",
+                start_layer=0,
+                end_layer=4,
+                enable_memory_saver=False,
+                need_sort=False,
+                max_num_reqs=3,
+                lazy_compaction=True,
+                state_cache_params=SimpleNamespace(layers=(3,)),
+            ),
+        )
+        cache = UnifiedRadixCache(
+            CacheInitParams(
+                disable=False,
+                req_to_token_pool=storage.requests,
+                token_to_kv_pool_allocator=storage.allocator,
+                page_size=1,
+                sliding_window_size=16,
+                tree_slots=storage.tree_slots(),
+                tree_core_backend="python",
+            )
+        )
+        return storage, cache
+
+    def test_early_window_evict_spares_mamba_while_wider_window_pinned(self):
+        from sglang.srt.managers.req import ReqKvInfo
+        from sglang.srt.mem_cache.base_prefix_cache import (
+            EvictParams,
+            InsertParams,
+            MatchPrefixParams,
+        )
+        from sglang.srt.mem_cache.radix_cache import RadixKey
+
+        storage, cache = self._cache()
+        a = storage.allocator
+        key = RadixKey(array("q", range(16)))
+        cache.insert(
+            InsertParams(
+                key=key,
+                value=a.alloc(16).clone(),
+                mamba_value=a.alloc_state_slots(1),
+            )
+        )
+        node_id = cache.match_prefix(MatchPrefixParams(key=key)).last_device_node
+        lock = cache.lock(node_id)
+
+        # Decode past window_8 while window_16 (and therefore Mamba) remain pinned.
+        req = SimpleNamespace(
+            session=None,
+            lock=lock,
+            decode_batch_idx=8,
+            kv=ReqKvInfo(req_pool_idx=1, cache_protected_len=16),
+        )
+        cache.release_swa_prefix_lock(req)
+        cache.sanity_check()
+
+        # Evicting window_8 must succeed and spare locked Mamba + window_16.
+        ev1 = cache.evict(EvictParams(window_num_tokens={"window_8": 16}))
+        self.assertEqual(ev1.window_num_tokens_evicted.get("window_8"), 16)
+        self.assertEqual(ev1.window_num_tokens_evicted.get("window_16", 0), 0)
+        self.assertEqual(cache.mamba_protected_size(), 1)
+        cache.sanity_check()
+
+        # Once window_16 also retires, dec_locks_below_windows unlocks Mamba;
+        # evicting window_16 then cascades to Mamba cleanly with zero leaks.
+        req.decode_batch_idx = 16
+        cache.release_swa_prefix_lock(req)
+        self.assertEqual(cache.mamba_protected_size(), 0)
+        self.assertEqual(cache.mamba_evictable_size(), 1)
+        ev2 = cache.evict(EvictParams(window_num_tokens={"window_16": 16}))
+        self.assertEqual(ev2.window_num_tokens_evicted.get("window_16"), 16)
+        self.assertEqual(cache.mamba_evictable_size(), 0)
+        cache.sanity_check()
+
+        cache.unlock(lock)
+        cache.sanity_check()
+        self.assertEqual(storage.accounting_violations(), [])
+
+    def test_genuine_mamba_strand_without_peer_window_lock_still_asserts(self):
+        from sglang.srt.mem_cache.base_prefix_cache import (
+            InsertParams,
+            MatchPrefixParams,
+        )
+        from sglang.srt.mem_cache.radix_cache import RadixKey
+        from sglang.srt.mem_cache.unified_cache.components.base import (
+            ComponentType,
+            EvictLayer,
+        )
+
+        storage, cache = self._cache()
+        a = storage.allocator
+        key = RadixKey(array("q", range(16)))
+        cache.insert(
+            InsertParams(
+                key=key,
+                value=a.alloc(16).clone(),
+                mamba_value=a.alloc_state_slots(1),
+            )
+        )
+        node_id = cache.match_prefix(MatchPrefixParams(key=key)).last_device_node
+        node = cache.tree_core.node_by_id(node_id)
+        w8 = cache.tree_core.components_by_type[cache.window_slot_of("window_8")]
+        mamba = cache.tree_core.components_by_type[ComponentType.MAMBA]
+
+        # Simulate a real strand: Mamba locked with zero peer window locks.
+        node.component_data[ComponentType.MAMBA].lock_ref = 1
+        with self.assertRaises(AssertionError):
+            cache.tree_core._should_cascade_evict_component(
+                node,
+                w8,
+                mamba,
+                EvictLayer.DEVICE,
+                is_leaf=False,
+                peer_device_locked=False,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
