@@ -73,6 +73,41 @@ class TestFusedAbsorbGate(CustomTestCase):
         self.assertFalse(_CAN_FUSE(_attn(dcp_size=2)))
 
 
+class TestFp8AbsorbInGraphCapture(CustomTestCase):
+    """gfx942 FP8 weights while a graph is captured."""
+
+    def setUp(self):
+        rng = torch.Generator().manual_seed(0)
+        self.q = torch.randn(3, 16, 32, generator=rng)
+        self.attn = SimpleNamespace(
+            w_kc=torch.randn(16, 32, 8, generator=rng).to(torch.float8_e4m3fnuz),
+            w_scale=torch.tensor([0.5], dtype=torch.bfloat16),
+        )
+
+    def absorb(self, use_aiter, kernel):
+        name = "batched_gemm_a8w8_a_per_token_group_prequant_w_per_batched_tensor_quant"
+        with (
+            mock.patch.object(forward_mla_rocm, "_use_aiter", use_aiter),
+            mock.patch.object(forward_mla_rocm, name, kernel, create=True),
+            mock.patch.object(forward_mla_rocm, "_absorb_bmm_num_cu", 304),
+        ):
+            return forward_mla_rocm.rocm_absorb_q_bmm(
+                self.attn, self.q, is_capture_mode=True
+            )
+
+    def test_without_aiter_uses_torch(self):
+        kernel = mock.Mock(side_effect=NameError)
+        out = self.absorb(False, kernel)
+        weight = self.attn.w_kc.to(torch.bfloat16) * self.attn.w_scale
+        expected = torch.bmm(self.q.to(torch.bfloat16).transpose(0, 1), weight)
+        self.assertTrue(torch.equal(out, expected))
+        kernel.assert_not_called()
+
+    def test_with_aiter_uses_the_fp8_kernel(self):
+        kernel = mock.Mock(return_value="fp8")
+        self.assertEqual(self.absorb(True, kernel), "fp8")
+
+
 _ROPE_HEAD_DIM = 64
 _LAYER_ID = 3
 _SENTINEL = 7.0
