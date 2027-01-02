@@ -39,6 +39,36 @@ import torch
 from sglang.srt.mem_cache.kv.alloc.signals import wait_signals
 
 
+def record_forward_writes(
+    storage, batch, forward_done, written_tokens: torch.Tensor | None
+) -> None:
+    """Register the slots that compaction must leave alone until this forward ends.
+
+    Speculation writes past the known token range and builds state indices
+    on another stream. Neither write set is safe to gather on this stream.
+    """
+    unknown = not batch.spec_algorithm.is_none()
+    state_slots = ()
+    if not unknown:
+        track = batch.mamba_track_indices
+        if track is not None and batch.forward_mode.is_decode():
+            plan = batch.decode_tracking
+            if plan is not None and plan.boundaries is not None:
+                if not any(plan.boundaries.mask):
+                    track = None
+        cow = batch.pending_state_init.cow_destinations
+        if track is not None or cow is not None:
+            state_slots = (track, cow)
+    storage.record_forward(
+        forward_done,
+        written_tokens=written_tokens,
+        token_writes_unknown=unknown,
+        req_pool_indices=batch.req_pool_indices,
+        state_slots=state_slots,
+        state_writes_unknown=unknown,
+    )
+
+
 class ForwardLaunch(NamedTuple):
     """A launched step's record, carried by its result to processing."""
 

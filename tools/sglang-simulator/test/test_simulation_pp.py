@@ -9,6 +9,7 @@ import time
 import types
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import requests
@@ -221,6 +222,29 @@ def test_model_runner_pp_overlap_and_bottleneck(monkeypatch):
     assert reconstructed.comm_duration == pytest.approx(0.002)
     assert reconstructed.batch.request_info() == [[16, 0]]
     assert reconstructed.batch.prefill is True
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_pp_hop_uses_largest_prefill_regardless_of_rank_order(reverse):
+    predictor = _StubPredictor([0.010, 0.015], pp_comm_ms=2.0)
+    predictor._decode_pp_comm_s = 0.001
+    r0, r1 = (
+        _make_hooked_runner(
+            predictor, mode=SimulationMode.BLOCKING, pp_rank=i, pp_size=2
+        )
+        for i in range(2)
+    )
+    batch = _fake_forward_batch([16], [0])
+    proxy = r0.forward(batch).logits_output
+    decode = ScheduleBatch(reqs=[ScheduleRequest(extend_length=1)], prefill=False)
+    small = ScheduleBatch(reqs=[ScheduleRequest(extend_length=2)], prefill=True)
+    predictor.predict_pp_comm_time = Mock(wraps=predictor.predict_pp_comm_time)
+    r1.simulation_coordinator.gather_batches = lambda local: (
+        (local, small, decode) if reverse else (decode, small, local)
+    )
+    result = r1.forward(batch, pp_proxy_tensors=proxy)
+    assert result.logits_output.simulation_timing.comm_duration == pytest.approx(0.002)
+    assert predictor.predict_pp_comm_time.call_args.args[0].num_context_tokens == 16
 
 
 def test_model_runner_blocking_overlaps_predictor_overhead(monkeypatch):

@@ -1,6 +1,7 @@
 import itertools
 import random
 import unittest
+from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
@@ -23,7 +24,6 @@ from sglang.kernels.ops.attention.prefill_attention import (
 from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import get_device
-from sglang.srt.utils.common import temp_set_env
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kernels.extend_attention import redundant_attention
 from sglang.test.test_utils import CustomTestCase, is_in_amd_ci
@@ -501,9 +501,9 @@ class TestTritonAttention(CustomTestCase):
         o_legacy = torch.empty_like(q_extend)
         o_compact = torch.empty_like(q_extend)
         for output, use_compact in ((o_legacy, False), (o_compact, True)):
-            with temp_set_env(
-                allow_sglang=True,
-                SGLANG_TRITON_COMPACT_EXTEND_ATTENTION=str(use_compact),
+            with patch(
+                "sglang.kernels.ops.attention.extend_attention._compact_extend_q_tiles_per_head",
+                _compact_extend_q_tiles_per_head if use_compact else lambda **_: None,
             ):
                 extend_attention_fwd(
                     q_extend,
@@ -1654,6 +1654,52 @@ class TestTritonAttention(CustomTestCase):
             return o
 
         self.assertTrue(torch.equal(run(prefix), run(0)[prefix:]))
+
+    def test_unified_swa_tile_visibility(self):
+        """Keep partially visible edge tiles and avoid reading fully masked NaN values."""
+        device = get_device()
+        prefix, width = 254, 3
+        total = prefix + width
+        q = torch.zeros(width, 1, 64, dtype=torch.bfloat16, device=device)
+        k = q.new_zeros((total, 1, 64))
+        v = torch.zeros_like(k)
+        v[0] = float("nan")
+        v[prefix - 1 :] = q.new_tensor([2, 4, 6, 8]).view(-1, 1, 1)
+
+        def i32(*values):
+            return torch.tensor(values, dtype=torch.int32, device=device)
+
+        # The last key starts a tile and its window ends exactly at INT32_MAX.
+        offset = i32(torch.iinfo(torch.int32).max - total)
+        mask = torch.zeros(width, total, dtype=torch.bool, device=device)
+        mask[:, prefix:].fill_diagonal_(True)
+        for causal, custom, expected in (
+            (True, None, [3, 5, 7]),
+            (False, None, [4, 6, 7]),
+            (True, mask.flatten(), [4, 6, 8]),
+        ):
+            with self.subTest(causal=causal, custom=custom is not None):
+                out = torch.empty_like(q)
+                extend_attention_fwd_unified(
+                    q,
+                    out,
+                    k,
+                    v,
+                    1.0,
+                    1.0,
+                    i32(0, width),
+                    i32(0, total),
+                    torch.arange(total, device=device),
+                    i32(prefix),
+                    width,
+                    is_causal=causal,
+                    sliding_window_size=1,
+                    window_start_pos=offset if custom is None else None,
+                    custom_mask=custom,
+                    mask_indptr=i32(0, mask.numel()) if custom is not None else None,
+                )
+                want = q.new_tensor(expected).view(-1, 1, 1).expand_as(out)
+                torch.testing.assert_close(out, want, rtol=0, atol=0)
 
     def test_unified_sliding_window_tree_mask_matches_reference(self):
         """A speculative tree mask has full-length rows. On a sliding-window layer

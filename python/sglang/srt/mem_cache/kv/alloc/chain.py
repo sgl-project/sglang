@@ -278,8 +278,9 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
     # initial tracking slots); the storage binds it from the state policy.
     fresh_request_state_slots = 1
     # Bound at construction: the sizing plan, and (once the storage binds
-    # them) each window's retained tail by sub-pool.
+    # them) the KVStorage handle and each window's retained tail by sub-pool.
     plan = None
+    storage = None
     retained_windows: Optional[Dict[str, int]] = None
     # Under pipeline parallelism, every stage's geometry, which every capacity
     # question is asked of (`install_stage_capacity`); None on a single stage.
@@ -417,6 +418,8 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             )
             if b is not None
         )
+        self._request_bands = frozenset(self.request_allocators.values())
+        self._token_band_count = 1 + len(self.window_allocators)
         # A lazy chain hands a freed page out again from the schedule stream
         # (zeroing, compaction), so its freed pages wait for the steps in flight.
         self.forward_steps: Optional[ForwardSteps] = (
@@ -1176,6 +1179,9 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         reprefill_tail_tokens: int = 0,
         chunk_align: int | None = None,
         shares_prefixes: bool = True,
+        prompt_alignment: int | None = None,
+        window_growth_clip: int | None = None,
+        window_growth_floor: int | None = None,
     ) -> int | None:
         """The most new tokens, at most ``max_new_tokens``, a lone request of
         ``input_tokens`` can be admitted with in an empty pool; None when even
@@ -1185,7 +1191,12 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         admission may cut its prompt to (`smallest_admissible_chunk`).
 
         ``token_capacity`` is not read: the bands share one memory, so the
-        sizing's nominal full-band share does not bound one request."""
+        sizing's nominal full-band share does not bound one request.
+        Demand also owns prompt rounding, independent of the fixed pool's
+        `prompt_alignment`. With ``window_growth_clip`` each window keeps,
+        beside its tail, the decode growth of the budget tried, clipped to it
+        and at least ``window_growth_floor`` (the decode reservation), in place
+        of ``prefill_retire_lag`` (a PD decode binding window tails)."""
         windows = self._ceiling_windows(sliding_window_size)
         state_slots = (
             0 if self.mamba_allocator is None else self.fresh_request_state_slots
@@ -1206,6 +1217,8 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             decode_retire_lag,
             reprefill_tail_tokens,
             shares_prefixes,
+            window_growth_clip,
+            window_growth_floor,
         )
         memo = self._max_new_tokens_memo
         if key in memo:
@@ -1226,7 +1239,14 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
                     windows=windows,
                     page_size=page,
                     chunk_limit=chunk,
-                    prefill_retire_lag=prefill_retire_lag,
+                    prefill_retire_lag=(
+                        prefill_retire_lag
+                        if window_growth_clip is None
+                        else max(
+                            window_growth_floor or 0,
+                            min(new_tokens, window_growth_clip),
+                        )
+                    ),
                     eviction_interval=eviction_interval,
                     checkpoint_interval=checkpoint_interval,
                     decode_retire_lag=decode_retire_lag,
@@ -1589,7 +1609,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         state_writes_unknown: bool = False,
         state_slots_owned: bool = False,
     ) -> None:
-        """Hand the forward's metadata to every member; token bands translate the
+        """Publish the latest forward and its writes together to every member; token bands translate the
         write set through their own v2p. The state band, written in place by
         state kernels rather than through `out_cache_loc`, takes the virtual
         state slots the forward writes; a request band takes the batch's request
@@ -1599,16 +1619,14 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         hands ``state_slots_virtual`` over, so the state band keeps it as its
         ledger's copy. Bands that record the same ids share one copy."""
         with record_function("ChainAllocator.set_inflight_forward"):
-            requests = set(self.request_allocators.values())
-            token_bands = sum(
-                member is not self.mamba_allocator and member not in requests
-                for member in self.members
-            )
+            requests = self._request_bands
             tokens, copy_tokens = _shared_copy(
-                None if token_writes_unknown else out_cache_loc_virtual, token_bands
+                None if token_writes_unknown else out_cache_loc_virtual,
+                self._token_band_count,
             )
             rows, copy_rows = _shared_copy(request_rows, len(requests))
             for member in self.members:
+                member.set_latest_forward_done_event(forward_done)
                 if member in requests:
                     member.set_inflight_forward(
                         forward_done, rows, writes_unknown=False, copy=copy_rows
@@ -2093,9 +2111,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
     def _paged_take(
         self,
         prefix_lens: torch.Tensor,
-        prefix_lens_cpu: torch.Tensor,
         seq_lens: torch.Tensor,
-        seq_lens_cpu: torch.Tensor,
         last_loc: torch.Tensor,
         extend_num_tokens: int,
         num_new_pages: int,
@@ -2154,9 +2170,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
                 num_owner_pages=num_new_pages,
                 owner_take=self._paged_take(
                     prefix_lens,
-                    prefix_lens_cpu,
                     seq_lens,
-                    seq_lens_cpu,
                     last_loc,
                     extend_num_tokens,
                     num_new_pages,
@@ -2227,9 +2241,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
                 num_owner_pages=num_new_pages,
                 owner_take=self._paged_take(
                     prefix_lens,
-                    prefix_lens_cpu,
                     seq_lens,
-                    seq_lens_cpu,
                     last_loc,
                     extend_num_tokens,
                     num_new_pages,

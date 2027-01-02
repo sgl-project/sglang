@@ -39,7 +39,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.layers.radix_attention import RadixAttention, init_tp_attention_heads
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.sampler import create_sampler
 from sglang.srt.layers.vocab_parallel_embedding import (
@@ -261,19 +261,7 @@ class HunYuanAttention(nn.Module):
         super().__init__()
         self.hidden_size = hidden_size
         tp_size = get_parallel().tp_size
-        self.total_num_heads = num_heads
-        assert self.total_num_heads % tp_size == 0
-        self.num_heads = self.total_num_heads // tp_size
-        self.total_num_kv_heads = num_kv_heads
-        if self.total_num_kv_heads >= tp_size:
-            # Number of KV heads is greater than TP size, so we partition
-            # the KV heads across multiple tensor parallel GPUs.
-            assert self.total_num_kv_heads % tp_size == 0
-        else:
-            # Number of KV heads is less than TP size, so we replicate
-            # the KV heads across multiple tensor parallel GPUs.
-            assert tp_size % self.total_num_kv_heads == 0
-        self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
+        init_tp_attention_heads(self, num_heads, num_kv_heads, tp_size)
         # MistralConfig has an optional head_dim introduced by Mistral-Nemo
         # Prioritize `head_dim` but fall back to `attention_head_dim` for Hunyuan models.
         self.head_dim = get_head_dim(config)
@@ -343,6 +331,12 @@ class HunYuanAttention(nn.Module):
             self.query_layernorm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
             self.key_layernorm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
 
+    def _qk_norm(self, q: torch.Tensor, k: torch.Tensor):
+        # Per-head norm on 2D views; attention and o_proj expect [tokens, heads * head_dim].
+        q = self.query_layernorm(q.reshape(-1, self.head_dim).contiguous())
+        k = self.key_layernorm(k.reshape(-1, self.head_dim).contiguous())
+        return q.reshape(-1, self.q_size), k.reshape(-1, self.kv_size)
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -356,10 +350,7 @@ class HunYuanAttention(nn.Module):
             q, k = self.rotary_emb(positions, q, k)
             ori_k = k
             if self.use_qk_norm:
-                # q = self.query_layernorm(q.view(-1, self.num_heads, self.head_dim).contiguous())
-                # k = self.key_layernorm(k.view(-1, self.num_kv_heads, self.head_dim).contiguous())
-                q = self.query_layernorm(q.reshape(-1, self.head_dim).contiguous())
-                k = self.key_layernorm(k.reshape(-1, self.head_dim).contiguous())
+                q, k = self._qk_norm(q=q, k=k)
         elif self.attention_type == "cross":
             assert kv_states is not None
             ori_k, v = kv_states  # use last layer kv,
@@ -368,12 +359,7 @@ class HunYuanAttention(nn.Module):
             k_tmp = torch.empty_like(k)  # Todo: reduant rotary embedding
             q, _ = self.rotary_emb(positions, q, k_tmp)
             if self.use_qk_norm:
-                q = self.query_layernorm(
-                    q.view(-1, self.num_heads, self.head_dim).contiguous()
-                )
-                k = self.key_layernorm(
-                    k.view(-1, self.num_kv_heads, self.head_dim).contiguous()
-                )
+                q, k = self._qk_norm(q=q, k=k)
         else:
             raise RuntimeError("Not support attnention type")
 
@@ -596,6 +582,7 @@ class HunYuanMoEV1ForCausalLM(nn.Module):
         self.logits_processor = LogitsProcessor(config, logit_scale=logit_scale)
         self.sampler = create_sampler()
 
+    @torch.no_grad()
     def forward(
         self,
         input_ids: torch.Tensor,

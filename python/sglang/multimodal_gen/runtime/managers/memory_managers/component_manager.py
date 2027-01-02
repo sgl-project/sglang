@@ -8,13 +8,20 @@ import torch
 import torch.nn as nn
 
 from sglang.multimodal_gen import envs
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
+    HostPinBudget,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
+    is_layerwise_offloaded_module,
+    is_resident_layerwise_module,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     COMPONENT_OFFLOAD,
     LAYERWISE_OFFLOAD,
     SNAPSHOT_OFFLOAD,
     ComponentResidencyError,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
     ComponentOffloadStrategy,
     ComponentResidencyStrategy,
     LayerwiseOffloadStrategy,
@@ -22,17 +29,12 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_
     SnapshotOffloadStrategy,
     is_fsdp_managed_module,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
-    HostPinBudget,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
-    is_layerwise_offloaded_module,
-    is_resident_layerwise_module,
+from sglang.multimodal_gen.runtime.observability.nvtx_pytorch_hooks import (
+    DiffusionNvtxHooks,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.nvtx_pytorch_hooks import DiffusionNvtxHooks
 
 logger = init_logger(__name__)
 
@@ -294,16 +296,12 @@ class ComponentResidencyManager:
             for stage in stages
         )
 
-    def components_with_mixed_use_dtypes(
+    def component_use_dtypes(
         self,
         stages: Sequence[ComponentResidencyStage] | None = None,
         server_args: ServerArgs | None = None,
-    ) -> set[str]:
-        """Components whose uses request more than one dtype.
-
-        Layerwise stores keep one fixed dtype while resident placement honors
-        each use's dtype, so switching such a component changes its numerics.
-        """
+    ) -> dict[str, set[torch.dtype | None]]:
+        """Distinct requested dtypes declared across each component's uses."""
         if stages is None:
             ordered_uses = self._ordered_uses
         else:
@@ -318,9 +316,23 @@ class ComponentResidencyManager:
             dtypes_by_component.setdefault(use.component_name, set()).add(
                 use.target_dtype
             )
+        return dtypes_by_component
+
+    def components_with_mixed_use_dtypes(
+        self,
+        stages: Sequence[ComponentResidencyStage] | None = None,
+        server_args: ServerArgs | None = None,
+    ) -> set[str]:
+        """Components whose uses request more than one dtype.
+
+        Layerwise stores keep one fixed dtype while resident placement honors
+        each use's dtype, so switching such a component changes its numerics.
+        """
         return {
             component_name
-            for component_name, dtypes in dtypes_by_component.items()
+            for component_name, dtypes in self.component_use_dtypes(
+                stages, server_args
+            ).items()
             if len(dtypes) > 1
         }
 
@@ -879,7 +891,7 @@ class ComponentResidencyManager:
                 # requests is page cache the next request's streamed encoder cannot use.
                 torch.get_device_module().empty_cache()
                 if envs.SGLANG_DIFFUSION_DEBUG_HOST_MEMORY:
-                    from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_breakdown import (
+                    from sglang.multimodal_gen.runtime.managers.memory_managers.budget.breakdown import (
                         log_host_memory_breakdown,
                     )
 

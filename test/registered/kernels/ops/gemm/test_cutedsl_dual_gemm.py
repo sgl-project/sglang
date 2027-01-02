@@ -20,6 +20,13 @@ _HIDDEN_SIZE = 2048
 _INTERMEDIATE_SIZE = 2048
 
 
+def _random_matrix(rows, cols, dtype, generator):
+    return (
+        torch.randn((rows, cols), device="cuda", dtype=dtype, generator=generator)
+        * 0.25
+    )
+
+
 def _make_inputs(
     num_tokens,
     seed,
@@ -29,23 +36,11 @@ def _make_inputs(
 ):
     generator = torch.Generator(device="cuda").manual_seed(seed)
     x, x_scale = scaled_fp8_quant(
-        torch.randn(
-            (num_tokens, hidden_size),
-            device="cuda",
-            dtype=torch.bfloat16,
-            generator=generator,
-        )
-        * 0.25,
+        _random_matrix(num_tokens, hidden_size, torch.bfloat16, generator),
         use_per_token_if_dynamic=input_per_token,
     )
     gate_up_weight, gate_up_weight_scale = scaled_fp8_quant(
-        torch.randn(
-            (2 * intermediate_size, hidden_size),
-            device="cuda",
-            dtype=torch.bfloat16,
-            generator=generator,
-        )
-        * 0.25,
+        _random_matrix(2 * intermediate_size, hidden_size, torch.bfloat16, generator),
         use_per_token_if_dynamic=True,
     )
     return (
@@ -92,20 +87,8 @@ def _make_float_inputs(
 ):
     generator = torch.Generator(device="cuda").manual_seed(seed)
     return (
-        torch.randn(
-            (num_tokens, hidden_size),
-            device="cuda",
-            dtype=dtype,
-            generator=generator,
-        )
-        * 0.25,
-        torch.randn(
-            (2 * intermediate_size, hidden_size),
-            device="cuda",
-            dtype=dtype,
-            generator=generator,
-        )
-        * 0.25,
+        _random_matrix(num_tokens, hidden_size, dtype, generator),
+        _random_matrix(2 * intermediate_size, hidden_size, dtype, generator),
     )
 
 
@@ -136,7 +119,7 @@ class TestCuteDSLDualGemm(CustomTestCase):
                 _dual_gemm_swiglu_fp8_with_tactic,
             )
 
-        x, gate_up_weight, x_scale, gate_up_weight_scale = _make_inputs(
+        inputs = _make_inputs(
             num_tokens,
             seed,
             hidden_size=hidden_size,
@@ -144,17 +127,9 @@ class TestCuteDSLDualGemm(CustomTestCase):
         )
         output_scale = None
         if not quant_mode.is_dynamic:
-            _, calibrated_scale = _reference(
-                x,
-                gate_up_weight,
-                x_scale,
-                gate_up_weight_scale,
-                None,
-                quant_mode.is_per_token,
-            )
-            output_scale = calibrated_scale
+            _, output_scale = _reference(*inputs, None, quant_mode.is_per_token)
 
-        args = (x, gate_up_weight, x_scale, gate_up_weight_scale, output_scale)
+        args = (*inputs, output_scale)
         actual, actual_scale = (
             dual_gemm_swiglu_fp8(
                 *args,
@@ -167,14 +142,7 @@ class TestCuteDSLDualGemm(CustomTestCase):
                 tactic,
             )
         )
-        expected, expected_scale = _reference(
-            x,
-            gate_up_weight,
-            x_scale,
-            gate_up_weight_scale,
-            output_scale,
-            quant_mode.is_per_token,
-        )
+        expected, expected_scale = _reference(*args, quant_mode.is_per_token)
         expected_scale_shape = (
             (num_tokens, 1) if quant_mode.is_per_token and num_tokens > 1 else (1,)
         )

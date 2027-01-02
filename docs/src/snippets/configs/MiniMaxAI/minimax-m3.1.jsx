@@ -29,17 +29,17 @@ const DFLASH2_NOTE =
   "DFlash2 loads its draft from RadixArk/Minimax-M3.1-Flash-Dflash2 and runs in colocated serving only "
   + "(no PD disaggregation).";
 
-// B300 Low-Latency: the MSA-V1 MonoKernel serves single-request DSpark steps
-// The plugin declares sm_100 and sm_103 at TP4 only. B300 is measured; the GB300,
-// B200 and GB200 cells run the same command (final verification of B200 and GB200
-// is in progress).
-// SGLANG_FORCE_COARSE_WAR_BARRIER=1 enables canonical
-// MegaAttention placement (~3-4% faster), which traps if another process holds SMs.
-// Measured on 4x B300 at batch size 1, acceptance fixed at 5: 1028 tok/s at 1K, 919 at
-// 256K, 723 at 1M; GSM8K 0.97 with real acceptance.
+// B300 Low-Latency: sgl-nvidia-mega's minimax_m31 MonoKernel serves DSpark verify
+// steps of 1-16 requests at TP4 on sm_103 only. B300 is measured; the GB300 cell runs
+// the same command. B200 and GB200 (sm_100) are not offered for now.
+// SGLANG_FORCE_COARSE_WAR_BARRIER=1 is required: MegaAttention keeps all its CTAs
+// resident, so no kernel of the next batch may run beside it.
+// Measured with the earlier MSA plugin on 4x B300 at batch size 1, acceptance fixed at
+// 5: 1028 tok/s at 1K, 919 at 256K, 723 at 1M; GSM8K 0.97 with real acceptance.
+// minimax_m31 runs the same core kernels at batch size 1.
 const MONOKERNEL_NOTE =
-  "The MonoKernel serves batch-size-1 steps only (larger batches take the standard path), and canonical "
-  + "MegaAttention placement needs the GPUs to itself; see [MonoKernel](#monokernel).";
+  "The MonoKernel serves decode steps of 1 to 16 requests (prefill takes the standard path) and needs "
+  + "the GPUs to itself; see [MonoKernel](#monokernel).";
 
 const cfg = {
   modelName: "MiniMax-M3.1-Flash",
@@ -57,7 +57,7 @@ const cfg = {
       disabled: (s) => !["mi355x", "mi350x"].includes(s.hw),
       disableReason: "The Quark MXFP4 checkpoint is for AMD MI350X / MI355X only." },
   ],
-  // Low-Latency: AMD, plus the B300 / GB300 / B200 / GB200 MonoKernel recipe. Balanced + High-Throughput elsewhere.
+  // Low-Latency: AMD, plus the B300 / GB300 MonoKernel recipe. Balanced + High-Throughput elsewhere.
   strategies: [
     { id: "low-latency",     label: "Low-Latency"     },
     { id: "balanced",        label: "Balanced"        },
@@ -90,7 +90,7 @@ const cfg = {
           disableReason: (s) => !BLACKWELL_HW.includes(s.hw)
             ? "M3.1 NVFP4 DFlash2 requires NVIDIA Blackwell (B300 / GB300 / B200 / GB200)."
             : cellMonokernel(s)
-              ? "The MonoKernel runs the DSpark draft and verify steps; DFlash2 is not supported with --enable-nvidia-megakernel."
+              ? "The MonoKernel runs the DSpark draft and verify steps; DFlash2 is not supported with --enable-megakernel."
               : "DFlash2 does not support DP attention, and this recipe runs --attn-dp-size "
                 + cellAttnDp(s) + ". Pick Balanced, or GB300 / GB200 High-Throughput." },
       ],
@@ -242,7 +242,7 @@ const cfg = {
           env: [
             "NCCL_MNNVL_ENABLE=1",
             "NCCL_CUMEM_ENABLE=1",
-            "SGLANG_MOONCAKE_CUSTOM_MEM_POOL=True",
+            "SGLANG_CUSTOM_MEM_POOL=True",
             "MC_FORCE_MNNVL=1",
           ],
           envWhen: { hw: ["gb200", "gb300"] } },
@@ -316,7 +316,7 @@ const cfg = {
       match: { hw: "b300", variant: "flash", quant: "nvfp4", strategy: "low-latency", nodes: "single" },
       verified: true,
       warn: MONOKERNEL_NOTE,
-      env: ["FMHA_SM100_ALLOW_JIT=1", "ALLOW_JIT=1", "SGLANG_FORCE_COARSE_WAR_BARRIER=1"],
+      env: ["FMHA_SM100_ALLOW_JIT=1", "SGLANG_FORCE_COARSE_WAR_BARRIER=1"],
       flags: [
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
@@ -331,7 +331,7 @@ const cfg = {
         "--speculative-eagle-topk 1",
         "--speculative-num-draft-tokens 8",
         "--speculative-dspark-block-size 7",
-        "--enable-nvidia-megakernel",
+        "--enable-megakernel",
         "--disable-attn-tp-gather",
         "--max-running-requests 8",
         "--mem-fraction-static 0.8",
@@ -399,7 +399,7 @@ const cfg = {
       match: { hw: "gb300", variant: "flash", quant: "nvfp4", strategy: "low-latency", nodes: "single" },
       verified: true,
       warn: MONOKERNEL_NOTE,
-      env: ["FMHA_SM100_ALLOW_JIT=1", "ALLOW_JIT=1", "SGLANG_FORCE_COARSE_WAR_BARRIER=1"],
+      env: ["FMHA_SM100_ALLOW_JIT=1", "SGLANG_FORCE_COARSE_WAR_BARRIER=1"],
       flags: [
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
@@ -414,7 +414,7 @@ const cfg = {
         "--speculative-eagle-topk 1",
         "--speculative-num-draft-tokens 8",
         "--speculative-dspark-block-size 7",
-        "--enable-nvidia-megakernel",
+        "--enable-megakernel",
         "--disable-attn-tp-gather",
         "--max-running-requests 8",
         "--mem-fraction-static 0.8",
@@ -457,9 +457,7 @@ const cfg = {
     // GPU memory with B300's settings, first capturing the 32k-token prefill
     // CUDA graphs, then in multimodal image preprocessing on GPU 0, hence
     // --cuda-graph-max-bs-prefill 16384 and --mem-fraction-static 0.75.
-    // Low-Latency is the B300 MonoKernel command unchanged; it serves batch-1
-    // AgentX traffic on 4x B200 (SemiAnalysisAI/InferenceX#4509), and its final
-    // verification is in progress. ----
+    // Low-Latency is not offered for now: the MonoKernel does not run on sm_100. ----
     {
       match: { hw: "b200", variant: "flash", quant: "nvfp4", strategy: "balanced", nodes: "single" },
       verificationStatus: "in-progress",
@@ -486,30 +484,10 @@ const cfg = {
     },
     {
       match: { hw: "b200", variant: "flash", quant: "nvfp4", strategy: "low-latency", nodes: "single" },
-      verificationStatus: "in-progress",
-      warn: MONOKERNEL_NOTE,
-      env: ["FMHA_SM100_ALLOW_JIT=1", "ALLOW_JIT=1", "SGLANG_FORCE_COARSE_WAR_BARRIER=1"],
-      flags: [
-        "--trust-remote-code",
-        "--model-path {{MODEL_NAME}}",
-        "--reasoning-parser minimax-m3",
-        "--tool-call-parser minimax-m3",
-        "--tp 4",
-        "--moe-runner-backend flashinfer_trtllm_routed",
-        "--page-size 128",
-        "--speculative-algorithm DSPARK",
-        "--speculative-use-block-verification",
-        "--speculative-num-steps 1",
-        "--speculative-eagle-topk 1",
-        "--speculative-num-draft-tokens 8",
-        "--speculative-dspark-block-size 7",
-        "--enable-nvidia-megakernel",
-        "--disable-attn-tp-gather",
-        "--max-running-requests 8",
-        "--mem-fraction-static 0.8",
-        "--host {{HOST_IP}}",
-        "--port {{PORT}}",
-      ],
+      redirect: true,
+      warn: "Not offered on B200 for now: the [MonoKernel](#monokernel) recipe runs on B300 and GB300 only. Pick Balanced.",
+      env: [],
+      flags: [],
     },
     {
       match: { hw: "b200", variant: "flash", quant: "nvfp4", strategy: "high-throughput", nodes: "single" },
@@ -546,9 +524,8 @@ const cfg = {
     // they fit one 4-GPU node. Balanced is B200's command. B200's High-Throughput
     // (--tp 8 --attn-dp-size 2) needs 8 GPUs, so GB200 runs the GB300 TP4 + EP4
     // recipe with B200's 16K prefill-graph cap (--cuda-graph-max-bs-prefill 16384).
-    // Low-Latency is the B300 MonoKernel command unchanged, as run for batch-1
-    // AgentX traffic (SemiAnalysisAI/InferenceX#4509). Final verification of all
-    // three is in progress. ----
+    // Low-Latency is not offered for now: the MonoKernel does not run on sm_100.
+    // Final verification of both recipes is in progress. ----
     {
       match: { hw: "gb200", variant: "flash", quant: "nvfp4", strategy: "balanced", nodes: "single" },
       verificationStatus: "in-progress",
@@ -575,30 +552,10 @@ const cfg = {
     },
     {
       match: { hw: "gb200", variant: "flash", quant: "nvfp4", strategy: "low-latency", nodes: "single" },
-      verificationStatus: "in-progress",
-      warn: MONOKERNEL_NOTE,
-      env: ["FMHA_SM100_ALLOW_JIT=1", "ALLOW_JIT=1", "SGLANG_FORCE_COARSE_WAR_BARRIER=1"],
-      flags: [
-        "--trust-remote-code",
-        "--model-path {{MODEL_NAME}}",
-        "--reasoning-parser minimax-m3",
-        "--tool-call-parser minimax-m3",
-        "--tp 4",
-        "--moe-runner-backend flashinfer_trtllm_routed",
-        "--page-size 128",
-        "--speculative-algorithm DSPARK",
-        "--speculative-use-block-verification",
-        "--speculative-num-steps 1",
-        "--speculative-eagle-topk 1",
-        "--speculative-num-draft-tokens 8",
-        "--speculative-dspark-block-size 7",
-        "--enable-nvidia-megakernel",
-        "--disable-attn-tp-gather",
-        "--max-running-requests 8",
-        "--mem-fraction-static 0.8",
-        "--host {{HOST_IP}}",
-        "--port {{PORT}}",
-      ],
+      redirect: true,
+      warn: "Not offered on GB200 for now: the [MonoKernel](#monokernel) recipe runs on B300 and GB300 only. Pick Balanced.",
+      env: [],
+      flags: [],
     },
     {
       match: { hw: "gb200", variant: "flash", quant: "nvfp4", strategy: "high-throughput", nodes: "single" },
@@ -843,10 +800,10 @@ function cellAttnDp(s) {
   return flag ? parseInt(flag.split(/\s+/)[1], 10) : 1;
 }
 
-// Whether the showing cell runs the MSA-V1 MonoKernel (--enable-nvidia-megakernel).
+// Whether the showing cell runs the MonoKernel (--enable-megakernel).
 function cellMonokernel(s) {
   const cell = cfg.cells.find((c) => Object.entries(c.match).every(([k, v]) => s[k] === v));
-  return !!cell && cell.flags.some((f) => f === "--enable-nvidia-megakernel");
+  return !!cell && cell.flags.some((f) => f === "--enable-megakernel");
 }
 
 return cfg;

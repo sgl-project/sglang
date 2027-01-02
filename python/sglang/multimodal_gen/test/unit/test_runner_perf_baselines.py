@@ -19,7 +19,7 @@ from sglang.multimodal_gen.test.server.testcase_configs import (
 def test_default_runner_baseline(monkeypatch, runner):
     monkeypatch.setenv("RUNNER_NAME", runner)
     config = BaselineConfig.load(get_perf_baseline_path("b200"))
-    assert config.scenarios["flux2_modelopt_nvfp4_t2i"].expected_e2e_ms == 1990.84
+    assert config.scenarios["flux2_modelopt_nvfp4_t2i"].expected_e2e_ms == 1400.0
     assert (
         config.scenarios["qwen_image_2512_modelopt_nvfp4_t2i"].expected_e2e_ms
         == 9650.06

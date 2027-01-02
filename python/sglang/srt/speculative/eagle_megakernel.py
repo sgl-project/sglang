@@ -52,8 +52,13 @@ class EagleDraftRuntime:
         runner: str,
         *,
         batch_sizes: frozenset[int],
-    ) -> Any:
-        return megakernel_graph_variants(model, runner, batch_sizes=batch_sizes)
+        attn_backend: Any,
+    ) -> tuple[Any, Optional[frozenset[int]]]:
+        variants = megakernel_graph_variants(model, runner, batch_sizes=batch_sizes)
+        if variants is not None:
+            return variants, batch_sizes
+        # Stock attention variants apply to all captured batch sizes.
+        return getattr(attn_backend, "draft_graph_variants", None), None
 
     def run_draft_loop(
         self,
@@ -107,50 +112,53 @@ def _offers_eagle_entries(*, draft_model: Any) -> bool:
     )
 
 
-def _unservable_reasons(draft: Any) -> list[str]:
-    """Why the EAGLE entries cannot run on this draft worker."""
+def has_eagle_megakernel(*, draft_model: Any) -> bool:
+    """Whether --enable-megakernel is on and the draft offers an EAGLE entry."""
+    return megakernel_enabled() and _offers_eagle_entries(draft_model=draft_model)
+
+
+def _unservable_reasons(worker: Any) -> list[str]:
+    """Why the EAGLE entries cannot run on this worker."""
     reasons = []
-    if draft.topk != 1:
+    if worker.topk != 1:
         reasons.append("the entries run a chain draft (topk 1)")
     # None for speculative_num_steps <= 1 (DraftBackendFactory.create_decode_backend)
-    multi_step = draft.draft_attn_backend
+    multi_step = worker.draft_attn_backend
     if multi_step is None:
         reasons.append("the entries run a multi-step draft (speculative_num_steps > 1)")
     if get_spec().speculative_use_rejection_sampling:
         reasons.append("the entries do not run rejection sampling")
     # the draft's top-1 would be a hot-vocab index, and the entries get no map
-    if draft.hot_token_id is not None:
+    if worker.hot_token_id is not None:
         reasons.append("the entries do not run a speculative token map")
     if get_parallel().attn_dp_enabled:
         # the graph runners would pad to other DP ranks' batches, which _bucket does
         # not see
         reasons.append("the entries do not run under DP attention")
     return reasons + _backend_reasons(
-        target=draft.target_worker.model_runner.attn_backend,
+        target=worker.target_worker.model_runner.attn_backend,
         draft=(
             *(() if multi_step is None else multi_step.attn_backends),
-            draft.draft_extend_attn_backend or draft.draft_runner.attn_backend,
+            worker.draft_extend_attn_backend or worker.draft_runner.attn_backend,
         ),
     )
 
 
-def init_eagle_megakernel(*, draft_worker: Any) -> Optional[EagleMegakernel]:
-    """With --enable-nvidia-megakernel, SGLang's side of the entries the draft's
+def init_eagle_megakernel(*, worker: Any) -> Optional[EagleMegakernel]:
+    """With --enable-megakernel, SGLang's side of the entries the draft's
     megakernel offers; called once the pools and both attention backends exist, before
     any graph is captured."""
-    if not megakernel_enabled() or not _offers_eagle_entries(
-        draft_model=draft_worker.draft_runner.model
-    ):
+    if not has_eagle_megakernel(draft_model=worker.draft_runner.model):
         return None
-    reasons = _unservable_reasons(draft_worker)
+    reasons = _unservable_reasons(worker)
     if reasons:
         raise ValueError("the EAGLE entries cannot run: " + "; ".join(reasons))
-    return EagleMegakernel(draft_worker=draft_worker)
+    return EagleMegakernel(worker=worker)
 
 
-def init_eagle_draft_runtime(*, draft_worker: Any) -> EagleDraftRuntime:
+def init_eagle_draft_runtime(*, worker: Any) -> EagleDraftRuntime:
     """Resolve draft dispatch once and always return a strategy."""
-    specialized = init_eagle_megakernel(draft_worker=draft_worker)
+    specialized = init_eagle_megakernel(worker=worker)
     return STOCK_EAGLE_DRAFT_RUNTIME if specialized is None else specialized
 
 
@@ -159,9 +167,9 @@ class EagleMegakernel(EagleDraftRuntime):
     captured graphs run each entry, their SGLang-owned outputs, and where each draft
     round's input came from."""
 
-    def __init__(self, *, draft_worker: Any):
-        self._draft_worker = draft_worker
-        draft_runner = draft_worker.draft_runner
+    def __init__(self, *, worker: Any):
+        self._worker = worker
+        draft_runner = worker.draft_runner
         self._draft_runner = draft_runner
         self._draft_config = draft_runner.model_config
         self._draft_loop = megakernel_entry(draft_runner.model, "draft_loop")
@@ -239,7 +247,7 @@ class EagleMegakernel(EagleDraftRuntime):
                 draft_tokens_out=draft_tokens,
             )
         )
-        worker = self._draft_worker
+        worker = self._worker
         # a topk-1 chain's tree is constant: the worker's preallocated parents
         return (
             worker._topk1_parents_prealloc[:bs],
@@ -299,7 +307,7 @@ class EagleMegakernel(EagleDraftRuntime):
 
         if not spec_relay_bypass_enabled() or get_parallel().moe_ep_size != 1:
             return None
-        draft_runner = self._draft_worker.cuda_graph_runner
+        draft_runner = self._worker.cuda_graph_runner
         if draft_runner is None:
             return None
         b = draft_runner.buffers

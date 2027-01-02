@@ -26,6 +26,7 @@ from sglang.srt.disaggregation.mode import (
     DisaggregationMode,
     current_disaggregation_mode,
 )
+from sglang.srt.elastic_ep.topology import response_dp_rank
 from sglang.srt.environ import envs
 from sglang.srt.managers.incremental_detokenize import build_detokenize_header
 from sglang.srt.managers.io_struct import (
@@ -34,7 +35,7 @@ from sglang.srt.managers.io_struct import (
     CachedTokensDetails,
     DetokenizeReleaseReq,
     RequestOutputStats,
-    wrap_as_pickle,
+    encode_customized_info,
 )
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import BaseFinishReason
@@ -337,7 +338,7 @@ class SchedulerOutputStreamer:
 
         # Send to detokenizer
         payload = acc.to_payload(
-            dp_rank=get_parallel().dp_rank,
+            dp_rank=response_dp_rank(),
             is_idle_batch=is_idle_batch,
         )
         if payload is not None:
@@ -520,6 +521,7 @@ class _GenerationStreamAccumulator:
     has_input_top_logprobs_flat: bool = False
     input_top_logprobs_weights: Optional[list] = None
     has_input_top_logprobs_weights: bool = False
+    input_logprob_columns: Optional[list] = None
     output_top_logprobs_val: Optional[list] = None
     output_top_logprobs_idx: Optional[list] = None
     input_token_ids_logprobs_val: Optional[list] = None
@@ -760,6 +762,15 @@ class _GenerationStreamAccumulator:
                 self.input_top_logprobs_weights.append(
                     req.logprob.input_top_logprobs_weights
                 )
+                if (
+                    req.logprob.input_logprob_columns is not None
+                    and self.input_logprob_columns is None
+                ):
+                    self.input_logprob_columns = [None] * (
+                        len(self.input_top_logprobs_weights) - 1
+                    )
+                if self.input_logprob_columns is not None:
+                    self.input_logprob_columns.append(req.logprob.input_logprob_columns)
                 if req.logprob.input_top_logprobs_weights is not None:
                     self.has_input_top_logprobs_weights = True
                 self.input_token_ids_logprobs_val.append(
@@ -778,6 +789,8 @@ class _GenerationStreamAccumulator:
                 self.input_top_logprobs_idx_flat.append(None)
                 self.input_top_logprobs_flat_null_prefix.append(None)
                 self.input_top_logprobs_weights.append(None)
+                if self.input_logprob_columns is not None:
+                    self.input_logprob_columns.append(None)
                 self.input_token_ids_logprobs_val.append([])
                 self.input_token_ids_logprobs_idx.append([])
 
@@ -956,6 +969,7 @@ class _GenerationStreamAccumulator:
                 if self.has_input_top_logprobs_weights
                 else None
             ),
+            input_logprob_columns=self.input_logprob_columns,
             output_top_logprobs_val=self.output_top_logprobs_val,
             output_top_logprobs_idx=self.output_top_logprobs_idx,
             input_token_ids_logprobs_val=self.input_token_ids_logprobs_val,
@@ -972,7 +986,7 @@ class _GenerationStreamAccumulator:
                 (
                     customized_info
                     if self.output_sink is OutputSink.RUST
-                    else wrap_as_pickle(customized_info)
+                    else encode_customized_info(customized_info)
                 )
                 if customized_info
                 else None

@@ -16,7 +16,7 @@ import torch.nn.functional as F
 
 from sglang.multimodal_gen.runtime.layers.linear import LinearBase
 from sglang.multimodal_gen.runtime.layers.quantization.fp8 import Fp8LinearMethod
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_fp8_step_precision import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.step_precision import (
     MODELOPT_FP8_LINEAR_METHODS,
 )
 

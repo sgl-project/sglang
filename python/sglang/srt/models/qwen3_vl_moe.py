@@ -16,6 +16,7 @@
 
 import logging
 import re
+from functools import cached_property
 from typing import Iterable, Optional, Tuple, Union
 
 import torch
@@ -29,6 +30,7 @@ from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils import get_layer_id
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_loader.auto_loader import VL_STACKED_MAPPING
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen3_moe import Qwen3MoeDecoderLayer, Qwen3MoeModel
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
@@ -167,20 +169,101 @@ class Qwen3MoeLLMModel(Qwen3MoeModel):
         return hidden_states, aux_hidden_states
 
 
-def load_fused_expert_weights(
-    name: str,
-    params_dict: dict,
-    loaded_weight: torch.Tensor,
-    shard_id: str,
-):
-    """Load a checkpoint tensor that stacks every expert on its leading dim."""
-    FusedMoE.load_stacked_expert_weights(
-        param=params_dict[name],
-        loaded_weight=loaded_weight,
-        weight_name=name,
-        shard_id=shard_id,
+class Qwen3MoeWeightLoader:
+    """Route VL and Omni checkpoint tensors without assuming one MoE layout per file."""
+
+    _stacked = VL_STACKED_MAPPING
+    _optional = (
+        ".bias",
+        "_bias",
+        ".k_scale",
+        "_k_scale",
+        ".v_scale",
+        "_v_scale",
+        ".weight_scale",
+        "_weight_scale",
+        ".input_scale",
+        "_input_scale",
     )
-    return True
+    _expert = re.compile(r"experts\.\d+\.[^.]+\.")
+
+    def __init__(
+        self, model: nn.Module, num_experts: int, *, skip_missing_experts: bool = False
+    ):
+        self.params = dict(model.named_parameters())
+        self.skip_missing_experts = skip_missing_experts
+        self.num_experts = num_experts
+
+    @cached_property
+    def _expert_mapping(self):
+        # fused checkpoints never need the per-expert table
+        return {
+            source: (target, expert_id, shard)
+            for target, source, expert_id, shard in FusedMoE.make_expert_params_mapping(
+                ckpt_gate_proj_name="gate_proj",
+                ckpt_down_proj_name="down_proj",
+                ckpt_up_proj_name="up_proj",
+                num_experts=self.num_experts,
+            )
+        }
+
+    def load_stacked(self, name: str, weight: torch.Tensor, shard_id: str) -> None:
+        FusedMoE.load_stacked_expert_weights(self.params[name], weight, name, shard_id)
+
+    def _load_expert(self, name: str, weight: torch.Tensor) -> bool:
+        if "experts.gate_up_proj" in name:
+            target = name.replace("experts.gate_up_proj", "experts.w13_weight")
+            gate, up = weight.transpose(-1, -2).chunk(2, dim=-2)
+            self.load_stacked(target, gate, "w1")
+            self.load_stacked(target, up, "w3")
+            return True
+        if "experts.down_proj" in name:
+            target = name.replace("experts.down_proj", "experts.w2_weight")
+            self.load_stacked(target, weight.transpose(-1, -2), "w2")
+            return True
+
+        match = self._expert.search(name)
+        if not match or match[0] not in self._expert_mapping:
+            return False
+        target, expert_id, shard = self._expert_mapping[match[0]]
+        name = name.replace(match[0], target)
+        if name not in self.params and (
+            self.skip_missing_experts or name.endswith(self._optional)
+        ):
+            return True
+        param = self.params[name]
+        param.weight_loader(param, weight, name, shard_id=shard, expert_id=expert_id)
+        return True
+
+    def load(
+        self, name: str, weight: torch.Tensor, *, encoder_only: bool = False
+    ) -> Optional[str]:
+        """Return the missing parameter name only when the caller should report it."""
+        name = name.replace("model.language_model.", "model.")
+        if "visual" in name:
+            name = name.replace("model.visual.", "visual.")
+        elif "mlp.experts" in name:
+            # expert gate/up must not go through the dense gate_up mapping
+            if not encoder_only and self._load_expert(name, weight):
+                return None
+        else:
+            target = self._stacked.try_load(name, weight, self.params)
+            if target is not None:
+                if target in self.params or target.endswith(self._optional):
+                    return None
+                return target
+
+        if "visual" in name or "audio_tower" in name:
+            name = name.replace("attn.qkv.", "attn.qkv_proj.")
+        param = self.params.get(name)
+        if param is None:
+            return None if name.endswith(self._optional) else name
+        try:
+            loader = param.weight_loader
+        except AttributeError:
+            loader = default_weight_loader
+        loader(param, weight)
+        return None
 
 
 class Qwen3VLMoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
@@ -201,176 +284,24 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
         return bool(self._lora_pattern_moe.match(module_name))
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            (".qkv_proj", ".q_proj", "q"),
-            (".qkv_proj", ".k_proj", "k"),
-            (".qkv_proj", ".v_proj", "v"),
-            ("gate_up_proj", "up_proj", 1),
-            ("gate_up_proj", "gate_proj", 0),
-        ]
-
-        expert_params_mapping = FusedMoE.make_expert_params_mapping(
-            ckpt_gate_proj_name="gate_proj",
-            ckpt_down_proj_name="down_proj",
-            ckpt_up_proj_name="up_proj",
-            num_experts=self.config.num_experts,
-        )
-
-        # Skip loading extra parameters for GPTQ/modelopt models.
-        ignore_suffixes = (
-            ".bias",
-            "_bias",
-            ".k_scale",
-            "_k_scale",
-            ".v_scale",
-            "_v_scale",
-            ".weight_scale",
-            "_weight_scale",
-            ".input_scale",
-            "_input_scale",
-        )
-
-        is_fused_expert = False
-        fused_expert_params_mapping = [
-            ("experts.w13_weight", "experts.gate_up_proj", 0, "w1"),
-            ("experts.w2_weight", "experts.down_proj", 0, "w2"),
-        ]
-
-        # Pre-define `params_dict` to avoid repeated expensive traversal of model parameters.
-        params_dict = dict(self.named_parameters())
-
-        for name, loaded_weight in weights:
-            name = name.replace(r"model.language_model.", r"model.")
-            layer_id = get_layer_id(name)
-            if (
-                "visual" not in name
-                and layer_id is not None
-                and hasattr(self, "model")
-                and hasattr(self.model, "start_layer")
-                and (
-                    layer_id < self.model.start_layer
-                    or layer_id >= self.model.end_layer
-                )
-            ):
+        loader = Qwen3MoeWeightLoader(self, self.config.num_experts)
+        encoder_only = self.config.encoder_only
+        for name, weight in weights:
+            if "visual" in name and self.visual is None:
                 continue
-
-            for param_name, weight_name, shard_id in stacked_params_mapping:
-                if "experts.gate_up_proj" in name or "experts.down_proj" in name:
-                    is_fused_expert = True
-                    expert_params_mapping = fused_expert_params_mapping
-
-                # Skip non-stacked layers and experts (experts handled below).
-                if weight_name not in name:
-                    continue
-                if "visual" in name:
+            if not encoder_only and "visual" not in name:
+                layer = get_layer_id(name)
+                if (
+                    layer is not None
+                    and hasattr(self, "model")
+                    and hasattr(self.model, "start_layer")
+                    and not self.model.start_layer <= layer < self.model.end_layer
+                ):
                     continue
 
-                # We have mlp.experts[0].gate_proj in the checkpoint.
-                # Since we handle the experts below in expert_params_mapping,
-                # we need to skip here BEFORE we update the name, otherwise
-                # name will be updated to mlp.experts[0].gate_up_proj, which
-                # will then be updated below in expert_params_mapping
-                # for mlp.experts[0].gate_gate_up_proj, which breaks load.
-                if "mlp.experts" in name:
-                    continue
-                name = name.replace(weight_name, param_name)
-                # Skip loading extra parameters for GPTQ/modelopt models.
-                if name.endswith(ignore_suffixes) and name not in params_dict:
-                    continue
-
-                if name not in params_dict:
-                    continue
-
-                param = params_dict[name]
-                weight_loader = param.weight_loader
-                weight_loader(param, loaded_weight, shard_id)
-                break
-            else:
-                # Track if this is an expert weight to enable early skipping
-                is_expert_weight = False
-
-                for mapping in expert_params_mapping:
-                    param_name, weight_name, expert_id, shard_id = mapping
-                    if weight_name not in name:
-                        continue
-                    if "visual" in name or self.config.encoder_only:
-                        continue
-                    # Anyway, this is an expert weight and should not be
-                    # attempted to load as other weights later
-                    is_expert_weight = True
-                    name_mapped = name.replace(weight_name, param_name)
-                    if is_fused_expert:
-                        loaded_weight = loaded_weight.transpose(-1, -2)  # no bias
-                        if "experts.gate_up_proj" in name:
-                            loaded_weight = loaded_weight.chunk(2, dim=-2)
-                            load_fused_expert_weights(
-                                name_mapped,
-                                params_dict,
-                                loaded_weight[0],
-                                "w1",
-                            )
-                            load_fused_expert_weights(
-                                name_mapped,
-                                params_dict,
-                                loaded_weight[1],
-                                "w3",
-                            )
-                        else:
-                            load_fused_expert_weights(
-                                name_mapped,
-                                params_dict,
-                                loaded_weight,
-                                shard_id,
-                            )
-                    else:
-                        # Skip loading extra parameters for GPTQ/modelopt models.
-                        if (
-                            name_mapped.endswith(ignore_suffixes)
-                            and name_mapped not in params_dict
-                        ):
-                            continue
-                        param = params_dict[name_mapped]
-                        # We should ask the weight loader to return success or
-                        # not here since otherwise we may skip experts with
-                        # # other available replicas.
-                        weight_loader = param.weight_loader
-                        weight_loader(
-                            param,
-                            loaded_weight,
-                            name_mapped,
-                            shard_id=shard_id,
-                            expert_id=expert_id,
-                        )
-                    name = name_mapped
-                    break
-                else:
-                    if is_expert_weight:
-                        # This is an expert weight but not mapped to this rank, skip all remaining processing
-                        continue
-                    if "visual" in name:
-                        # adapt to VisionAttention
-                        name = name.replace(r"attn.qkv.", r"attn.qkv_proj.")
-                        name = name.replace(r"model.visual.", r"visual.")
-
-                    # Skip loading extra parameters for GPTQ/modelopt models.
-                    if name.endswith(ignore_suffixes) and name not in params_dict:
-                        continue
-
-                    # Skip loading mm/language parameters
-                    if (
-                        self.config.encoder_only or self.config.language_only
-                    ) and name not in params_dict:
-                        continue
-
-                    if name in params_dict.keys():
-                        param = params_dict[name]
-                        weight_loader = getattr(
-                            param, "weight_loader", default_weight_loader
-                        )
-                        weight_loader(param, loaded_weight)
-                    else:
-                        logger.warning(f"Parameter {name} not found in params_dict")
+            missing = loader.load(name, weight, encoder_only=encoder_only)
+            if missing and not (encoder_only or self.config.language_only):
+                logger.warning("Parameter %s not found in params_dict", missing)
 
     @classmethod
     def get_model_config_for_expert_location(cls, config):
