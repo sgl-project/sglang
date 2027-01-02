@@ -125,6 +125,7 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
         )
 
     _validate_decode_admission_cap(server_args)
+    _validate_decode_prealloc_bypass(server_args)
 
     if cfg.disaggregation_mode == "decode":
         if cfg.disaggregation_decode_enable_radix_cache:
@@ -273,6 +274,41 @@ def _validate_decode_admission_cap(server_args: ServerArgs) -> None:
         raise ValueError(
             "--disaggregation-decode-admission-cap does not support decode host "
             "receive (--disaggregation-decode-host-receive-threshold "
+            f"{cfg.disaggregation_decode_host_receive_threshold})"
+        )
+
+
+def _validate_decode_prealloc_bypass(server_args: ServerArgs) -> None:
+    cfg = resolving_view(server_args)
+    limit = cfg.disaggregation_decode_prealloc_bypass_limit
+    if limit < 0:
+        raise ValueError(
+            f"--disaggregation-decode-prealloc-bypass-limit must be >= 0, got {limit}"
+        )
+    if limit == 0:
+        return
+    if cfg.disaggregation_mode != "decode" and not (
+        cfg.disaggregation_mode == "prefill" and cfg.enable_pd_role_switch
+    ):
+        raise ValueError(
+            "--disaggregation-decode-prealloc-bypass-limit requires "
+            "--disaggregation-mode decode (or prefill with --enable-pd-role-switch)"
+        )
+    if cfg.pp_size > 1:
+        raise ValueError(
+            "--disaggregation-decode-prealloc-bypass-limit does not support pipeline "
+            f"parallelism (--pp-size {cfg.pp_size})"
+        )
+    if cfg.enable_priority_scheduling:
+        raise ValueError(
+            "--disaggregation-decode-prealloc-bypass-limit does not support "
+            "--enable-priority-scheduling: a request would pass ahead of one "
+            "with a higher priority"
+        )
+    if cfg.disaggregation_decode_host_receive_threshold < 1:
+        raise ValueError(
+            "--disaggregation-decode-prealloc-bypass-limit does not support decode "
+            "host receive (--disaggregation-decode-host-receive-threshold "
             f"{cfg.disaggregation_decode_host_receive_threshold})"
         )
 

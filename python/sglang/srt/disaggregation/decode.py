@@ -288,6 +288,47 @@ class _ReceiveScan:
         self.restore_tokens += restore_tokens
 
 
+class _PreallocBypass(msgspec.Struct):
+    """Later requests preallocated ahead of one the KV cache could not fit,
+    counted per blocked request until it leaves the queue."""
+
+    limit: int
+    blocked_rid: Optional[str] = None
+    blocked_fill_len: int = 0
+    admitted: Dict[str, int] = msgspec.field(default_factory=dict)
+
+    def start_pass(self, queued_rids: set[str]) -> None:
+        self.admitted = {
+            rid: count for rid, count in self.admitted.items() if rid in queued_rids
+        }
+        self.blocked_rid = None
+
+    def spent(self) -> bool:
+        return (
+            self.blocked_rid is not None
+            and self.admitted[self.blocked_rid] >= self.limit
+        )
+
+    def may_pass(self, decode_req: DecodeRequest) -> bool:
+        return self.blocked_rid is None or (
+            not decode_req.is_rebootstrap
+            and pre_alloc_fill_len(decode_req.req) < self.blocked_fill_len
+        )
+
+    def note_blocked(self, decode_req: DecodeRequest) -> None:
+        if self.blocked_rid is None:
+            self.blocked_rid = decode_req.req.rid
+            self.blocked_fill_len = pre_alloc_fill_len(decode_req.req)
+            self.admitted.setdefault(decode_req.req.rid, 0)
+
+    def note_admitted(self) -> int:
+        # The count after this admission; 0 when no blocked request was passed.
+        if self.blocked_rid is None:
+            return 0
+        self.admitted[self.blocked_rid] += 1
+        return self.admitted[self.blocked_rid]
+
+
 def _bootstrap_addr(req: Req) -> str:
     # FIXME: make a property of a req
     return NetworkAddress(req.bootstrap_host, req.bootstrap_port).to_host_port_str()
@@ -689,6 +730,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     corrector_on_wire: bool = False
 
     _defer_publish: bool = False
+    # None keeps the preallocation scan strict FIFO; see _PreallocBypass.
+    _prealloc_bypass: Optional[_PreallocBypass] = None
 
     # Destinations published, and those starting past a cached prefix
     # (decode_prefix_len > 0) with their prefix tokens: /server_info reports
@@ -779,6 +822,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             bind_window_tails=binds_window_tails(
                 self.token_to_kv_pool, token_to_kv_pool_allocator
             ),
+        )
+        bypass_limit = get_disagg().disaggregation_decode_prealloc_bypass_limit
+        self._prealloc_bypass = (
+            _PreallocBypass(limit=bypass_limit) if bypass_limit > 0 else None
         )
         self.transfer_backend = transfer_backend
         # Queue for requests pending pre-allocation
@@ -1708,6 +1755,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             preallocated_reqs.extend(batched_preallocated)
             scan.device_count += len(batched_preallocated)
             queue = []
+        bypass = self._prealloc_bypass
+        if bypass is not None:
+            bypass.start_pass({decode_req.req.rid for decode_req in queue})
         for i, decode_req in enumerate(queue):
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
                 continue
@@ -1716,6 +1766,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 continue
 
             if not decode_req.waiting_for_input:
+                continue
+
+            if bypass is not None and bypass.spent():
+                break
+            if bypass is not None and not bypass.may_pass(decode_req):
                 continue
 
             if max_prealloc_per_step > 0 and scan.device_count >= max_prealloc_per_step:
@@ -1771,7 +1826,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     self.tree_cache.unlock(decode_req.req.lock)
                     decode_req.req.lock = None
                 if result is ReceiveStatus.NO_ROOM:
-                    break
+                    if bypass is None or bypass.spent():
+                        break
+                    bypass.note_blocked(decode_req)
+                    continue
                 logger.error(result.reason)
                 prepare_abort(
                     decode_req.req,
@@ -1863,6 +1921,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             scan.device_count += 1
             preallocated_reqs.append(decode_req)
             indices_to_remove.add(i)
+            if bypass is not None:
+                passed = bypass.note_admitted()
+                if passed:
+                    logger.info(
+                        "Decode prealloc passes %s (%d prompt tokens) ahead of %s "
+                        "(%d prompt tokens): %d of at most %d",
+                        decode_req.req.rid,
+                        pre_alloc_fill_len(decode_req.req),
+                        bypass.blocked_rid,
+                        bypass.blocked_fill_len,
+                        passed,
+                        bypass.limit,
+                    )
             if self.scheduler.enable_lora:
                 running_loras.add(decode_req.req.lora_id)
 
