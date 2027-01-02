@@ -155,8 +155,7 @@ _TRITON_W4A16_NUM_WARPS = 8
 # The most rows gfx942 runs in moe.w4a16_experts_gfx942, which takes no more a call;
 # it measured faster than triton_kernels on MI300X at 1, 2, 4 ... 64 rows.
 _W4A16_EXPERTS_GFX942_MAX_ROWS = 64
-# An expert's w13 rows as _process_weights_triton_w4a16 swizzles them: as loaded,
-# its gate rows, then its up rows. moe.w4a16_experts_gfx942 takes this order alone.
+# The loaded order, and the only order moe.w4a16_experts_gfx942 can read.
 _W4A16_W13_ROWS = "gate rows first"
 
 # gfx942 (MI300X / MI325X) tile overrides for the two W4A16 grouped GEMMs, keyed by
@@ -341,11 +340,37 @@ def _clamped_swiglu_oai(
     gate_up: torch.Tensor, intermediate_size: int, alpha: float, limit: float
 ) -> torch.Tensor:
     """Clamped SwiGLU-OAI (gpt-oss / MiniMax-M3) over split gate/up halves.
-    Mirrors aiter.fused_moe.swiglu(); assumes gemm1_beta == 1."""
+    Mirrors aiter.fused_moe.swiglu(); assumes gemm1_beta == 1. Also the reference
+    for the fused W4A16 gate-up GEMM epilogue."""
     gate_up = gate_up.view(-1, 2 * intermediate_size)
     gate = gate_up[..., :intermediate_size].clamp(max=limit)
     up = gate_up[..., intermediate_size:].clamp(min=-limit, max=limit)
     return gate * torch.sigmoid(alpha * gate) * (up + 1)
+
+
+def _fused_swiglu_oai(alpha: float, limit: float):
+    """triton_kernels' fused swiglu for the gate-up GEMM epilogue: clamp, then
+    gate * sigmoid(alpha * gate) * (up + 1), the same as _clamped_swiglu_oai. None
+    when the installed triton_kernels has no swiglu."""
+    try:
+        from triton_kernels.matmul import FnSpecs, FusedActivation
+        from triton_kernels.swiglu import swiglu_fn
+    except ImportError:
+        return None
+    return FusedActivation(
+        FnSpecs("swiglu", swiglu_fn, ("alpha", "limit"), reduction_n=2), (alpha, limit)
+    )
+
+
+def _interleave_gate_up_(t: torch.Tensor) -> None:
+    """[E, 2I, ...] gate rows then up rows -> gate, up, gate, up, ... along dim 1,
+    the layout triton_kernels' fused swiglu reads. MX scales run along K, so the
+    same row permutation keeps every scale with its weights. In place, so loading
+    needs one expert of extra memory and not a second copy of the layer's W13."""
+    intermediate_size = t.shape[1] // 2
+    for expert in t:
+        gate, up = expert[:intermediate_size], expert[intermediate_size:]
+        expert.copy_(torch.stack((gate, up), dim=1).flatten(0, 1))
 
 
 def _clamped_silu_and_mul(
@@ -408,6 +433,8 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         self.with_bias = False
         # Set where the W4A16 weights are processed, on gfx942, for a covered layer.
         self._w4a16_experts = None
+        # The same, for a clamped SwiGLU-OAI layer the kernel above does not cover.
+        self._w4a16_fused_act = None
 
         if not self.is_checkpoint_mxfp4_serialized:
             if not is_gfx95_supported():
@@ -1566,39 +1593,80 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         self._w4a16_tile_table = _w4a16_opt_flags_table(
             self.num_experts, layer.w2_weight.shape[1], self.intermediate_size
         )
-        # A change of the w13 row order below names its order here: the kernel reads
-        # the rows in place and cannot tell one order from another.
-        w13_rows = _W4A16_W13_ROWS
-        precision_configs = []
-        for name in ("w13", "w2"):
+
+        def swizzle(name):
             weight, flex, scale = _swizzle_mxfp4(
                 getattr(layer, f"{name}_weight").data,
                 getattr(layer, f"{name}_weight_scale").data,
                 _TRITON_W4A16_NUM_WARPS,
             )
-            setattr(self, f"{name}_triton_weight", weight)
-            precision_configs.append(
-                PrecisionConfig(
-                    b_mx_scale=scale,
-                    b_microblock_size=OCP_MX_BLOCK_SIZE,
-                    flex_ctx=FlexCtx(rhs_data=flex),
-                    # w2's scattered rows are summed over top_k below; keep them
-                    # in fp32 until then.
-                    out_dtype=torch.float32 if name == "w2" else None,
-                )
+            return weight, PrecisionConfig(
+                b_mx_scale=scale,
+                b_microblock_size=OCP_MX_BLOCK_SIZE,
+                flex_ctx=FlexCtx(rhs_data=flex),
+                # Keep w2's scattered rows in fp32 until the top_k sum.
+                out_dtype=torch.float32 if name == "w2" else None,
             )
-        self.w13_precision_config, self.w2_precision_config = precision_configs
-        # Holds the swizzled tensors' addresses: build it again if one is replaced.
-        self._w4a16_experts = self._prepare_w4a16_experts_gfx942(
-            layer, w13_rows=w13_rows
-        )
+
+        # The gfx942 small-batch kernel holds addresses into the gate-first weights,
+        # and its Triton fallback shares that order at every batch size. The fused
+        # activation reads them interleaved. Choose before converting: on some
+        # triton_kernels versions every conversion copies the weights.
+        self._w4a16_experts = self._w4a16_fused_act = None
+        small_batch_kernel = self._covered_by_w4a16_experts_gfx942(layer)
+        if not small_batch_kernel:
+            self._w4a16_fused_act = self._fuse_w4a16_swiglu(layer)
+        self.w13_triton_weight, self.w13_precision_config = swizzle("w13")
+        self.w2_triton_weight, self.w2_precision_config = swizzle("w2")
+        if small_batch_kernel:
+            self._w4a16_experts = self._prepare_w4a16_experts_gfx942(
+                layer, w13_rows=_W4A16_W13_ROWS
+            )
+            if self._w4a16_experts is None:
+                # Only a layout the kernel cannot read gets here. Free the gate-first
+                # W13 before the interleaved one is made.
+                self.w13_triton_weight = self.w13_precision_config = None
+                self._w4a16_fused_act = self._fuse_w4a16_swiglu(layer)
+                self.w13_triton_weight, self.w13_precision_config = swizzle("w13")
         # The swizzled copies above own the data now; drop the loaded tensors.
         for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
             delattr(layer, name)
         torch.cuda.empty_cache()
 
-    def _prepare_w4a16_experts_gfx942(self, layer: torch.nn.Module, *, w13_rows: str):
-        cfg = self.moe_runner_config
+    def _fuse_w4a16_swiglu(self, layer: torch.nn.Module):
+        """The gate-up GEMM's fused SwiGLU-OAI, with the layer's loaded W13 put in the
+        row order it reads; None, with W13 untouched, where it does not apply."""
+        # Measured on gfx942 alone. swiglu_fn is SwiGLU-OAI, which needs an alpha.
+        if (
+            _arch != "gfx942"
+            or not self._w4a16_clamp_limit
+            or self._w4a16_alpha is None
+        ):
+            return None
+        fused_act = _fused_swiglu_oai(self._w4a16_alpha, self._w4a16_clamp_limit)
+        if fused_act is None:
+            logger.warning_once(
+                "triton_kernels has no swiglu module; the W4A16 MoE runs the clamped "
+                "SwiGLU-OAI as a separate kernel instead of fused in the gate-up GEMM."
+            )
+            return None
+        _interleave_gate_up_(layer.w13_weight.data)
+        _interleave_gate_up_(layer.w13_weight_scale.data)
+        return fused_act
+
+    def _w4a16_experts_gfx942_args(self, layer: torch.nn.Module) -> dict:
+        return dict(
+            num_experts=self.num_experts,
+            # fp4x2: two K a byte
+            hidden_size=2 * layer.w13_weight.shape[2],
+            intermediate_size=self.intermediate_size,
+            top_k=self.moe_runner_config.top_k,
+            alpha=self._w4a16_alpha,
+            limit=self._w4a16_clamp_limit,
+        )
+
+    def _covered_by_w4a16_experts_gfx942(self, layer: torch.nn.Module) -> bool:
+        """Whether the small-batch kernel takes this layer, from the loaded tensors."""
         # The kernel has only the clamped SwiGLU-OAI and takes top_k routed columns
         # alone; its sums follow the batch's routing, so deterministic inference
         # skips it.
@@ -1606,10 +1674,20 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             _arch != "gfx942"
             or not self._w4a16_clamp_limit
             or self._w4a16_alpha is None
-            or cfg.num_fused_shared_experts
+            or self.moe_runner_config.num_fused_shared_experts
             or batch_invariant_or_deterministic()
         ):
-            return None
+            return False
+        from sglang.kernels.ops.moe.w4a16_experts_gfx942 import covers
+
+        return covers(
+            s13=layer.w13_weight_scale.data,
+            s2=layer.w2_weight_scale.data,
+            w13_rows=_W4A16_W13_ROWS,
+            **self._w4a16_experts_gfx942_args(layer),
+        )
+
+    def _prepare_w4a16_experts_gfx942(self, layer: torch.nn.Module, *, w13_rows: str):
         from sglang.kernels.ops.moe.w4a16_experts_gfx942 import MAX_ROWS, prepare
 
         assert _W4A16_EXPERTS_GFX942_MAX_ROWS <= MAX_ROWS
@@ -1619,13 +1697,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             w2=self.w2_triton_weight.storage.data,
             s2=self.w2_precision_config.b_mx_scale.storage.data,
             w13_rows=w13_rows,
-            num_experts=self.num_experts,
-            # fp4x2: two K a byte
-            hidden_size=2 * layer.w13_weight.shape[2],
-            intermediate_size=self.intermediate_size,
-            top_k=cfg.top_k,
-            alpha=self._w4a16_alpha,
-            limit=self._w4a16_clamp_limit,
+            **self._w4a16_experts_gfx942_args(layer),
         )
         if experts is not None:
             logger.info_once(
@@ -1700,8 +1772,11 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             a_ragged_metadata=ragged,
             gather_indx=gather,
             precision_config=self.w13_precision_config,
+            fused_activation=self._w4a16_fused_act,
         )
-        if self._w4a16_clamp_limit and self._w4a16_alpha is None:
+        if self._w4a16_fused_act is not None:
+            act = gate_up
+        elif self._w4a16_clamp_limit and self._w4a16_alpha is None:
             act = _clamped_silu_and_mul(
                 gate_up, self.intermediate_size, self._w4a16_clamp_limit
             ).to(x.dtype)
