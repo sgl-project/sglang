@@ -44,14 +44,15 @@ void fused_qkvzba_split_reshape_cat_impl(
       const scalar_t* __restrict__ q_in_ptr = mixed_qkvz + bi * qkvz_strideB + hi * qkvz_stride_per_head;
       scalar_t* __restrict__ k_out_ptr = q_out_ptr + num_heads_qk * head_qk;
       const scalar_t* __restrict__ k_in_ptr = q_in_ptr + head_qk;
-      scalar_t* __restrict__ v_out_ptr = k_out_ptr + num_heads_qk * head_qk + hi * head_qk * (group - 1);
+      scalar_t* __restrict__ v_out_ptr =
+          mixed_qkv + bi * qkv_strideB + 2 * num_heads_qk * head_qk + hi * group * head_v;
       const scalar_t* __restrict__ v_in_ptr = k_in_ptr + head_qk;
       scalar_t* __restrict__ z_out_ptr = z + bi * num_heads_v * head_v + hi * group * head_v;
-      const scalar_t* __restrict__ z_in_ptr = v_in_ptr + head_qk * group;
+      const scalar_t* __restrict__ z_in_ptr = v_in_ptr + group * head_v;
       copy_stub(q_out_ptr, q_in_ptr, head_qk);
       copy_stub(k_out_ptr, k_in_ptr, head_qk);
-      copy_stub(v_out_ptr, v_in_ptr, head_qk * group);
-      copy_stub(z_out_ptr, z_in_ptr, head_qk * group);
+      copy_stub(v_out_ptr, v_in_ptr, group * head_v);
+      copy_stub(z_out_ptr, z_in_ptr, group * head_v);
       scalar_t* __restrict__ b_out_ptr = b + bi * num_heads_v + hi * group;
       const scalar_t* __restrict__ b_in_ptr = mixed_ba + bi * ba_strideB + hi * group * 2;
       scalar_t* __restrict__ a_out_ptr = a + bi * num_heads_v + hi * group;
