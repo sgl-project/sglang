@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import json
 import os
 import shutil
 from dataclasses import replace
@@ -8,6 +9,9 @@ from dataclasses import replace
 import torch
 
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.minimax_h3_metadata import (
+    validate_minimax_h3_sigma_shift_scales,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
     MiniMaxH3PipelineConfig,
 )
@@ -20,8 +24,14 @@ from sglang.multimodal_gen.configs.sample.minimax_h3_image import (
 )
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.loader.weights.hub import (
+    hf_hub_download,
     maybe_download_model,
+    snapshot_download,
     verify_model_config_and_directory,
+)
+from sglang.multimodal_gen.runtime.loader.weights.overlay import (
+    is_model_overlay,
+    maybe_load_overlay_model_index,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
@@ -49,6 +59,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.task_profiles import (
     MINIMAX_H3_DUAL_VARIANT,
+    MINIMAX_H3_IMAGE_PARTITION,
     MINIMAX_H3_TASK_PARTITIONS,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
@@ -128,6 +139,48 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
                 f"unsupported MiniMax H3 model variant {variant!r}; "
                 f"supported: {sorted(subfolders)!r}"
             ) from exc
+
+    def _preflight_model_config(self, model_subfolder: str | None) -> None:
+        # FastH3/VDN-H3 source repos obtain their root index from overlay
+        # metadata, which can be fetched without downloading or materializing
+        # weights.
+        if model_subfolder is None:
+            model_index = maybe_load_overlay_model_index(
+                self.model_path,
+                revision=self.server_args.revision,
+                snapshot_download_fn=snapshot_download,
+                hf_hub_download_fn=hf_hub_download,
+            )
+            if model_index is not None:
+                self._validate_sigma_metadata(model_index)
+                return
+        elif is_model_overlay(self.model_path):
+            # An overlay partition's index (e.g. pi-H3's 2step) exists only
+            # after materialization; its release metadata validates it there.
+            return
+        filename = (
+            f"{model_subfolder}/model_index.json"
+            if model_subfolder is not None
+            else "model_index.json"
+        )
+        if os.path.exists(self.model_path):
+            index_path = os.path.join(self.model_path, filename)
+        else:
+            index_path = hf_hub_download(
+                repo_id=self.model_path,
+                filename=filename,
+                revision=self.server_args.revision,
+            )
+        with open(index_path) as f:
+            self._validate_sigma_metadata(json.load(f))
+
+    @staticmethod
+    def _validate_sigma_metadata(model_index: dict) -> None:
+        raw = model_index.get("_minimax_h3") if isinstance(model_index, dict) else None
+        if isinstance(raw, dict) and raw.get("partition") == MINIMAX_H3_IMAGE_PARTITION:
+            # Image releases declare no sigma shifts.
+            return
+        validate_minimax_h3_sigma_shift_scales(model_index)
 
     @classmethod
     def partition_for_variant(cls, variant: str) -> str:
