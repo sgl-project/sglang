@@ -11,13 +11,21 @@ Covers the pieces that are easy to regress and cheap to check on CPU:
   ``build_verbose_response`` (no segments, per-model default language).
 """
 
+import asyncio
 import unittest
 
-from sglang.srt.entrypoints.openai.protocol import TranscriptionRequest
+from sglang.srt.entrypoints.openai.protocol import (
+    TranscriptionRequest,
+    TranscriptionUsage,
+)
 from sglang.srt.entrypoints.openai.transcription_adapters import (
     GlmAsrAdapter,
     GraniteSpeechAdapter,
     Qwen2AudioAdapter,
+    Qwen3ASRAdapter,
+)
+from sglang.srt.entrypoints.openai.transcription_adapters.qwen3_word_alignment import (
+    Qwen3WordAligner,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -36,6 +44,57 @@ _SPEECH_LM_CASES = [
     ("Qwen2AudioForConditionalGeneration", Qwen2AudioAdapter, 448, None),
     ("GraniteSpeechForConditionalGeneration", GraniteSpeechAdapter, 448, None),
 ]
+
+
+class TestQwen3WordAlignment(CustomTestCase):
+    def test_qwen_word_timestamps_budget_covers_one_alignment_chunk(self):
+        adapter = Qwen3ASRAdapter()
+        for duration, granularities, expected in [
+            (10, ["word"], 256),
+            (60, ["word"], 900),
+            (220, ["word", "segment"], 2700),
+            (220, ["segment"], 256),
+            (220, None, 256),
+        ]:
+            request = TranscriptionRequest(
+                audio_duration_s=duration, timestamp_granularities=granularities
+            )
+            self.assertEqual(
+                adapter.build_sampling_params(request)["max_new_tokens"], expected
+            )
+
+    def test_qwen_alignment_rejects_incomplete_or_unidentified_transcripts(self):
+        aligner = Qwen3WordAligner("unused")
+        request = TranscriptionRequest(timestamp_granularities=["word"])
+        usage = TranscriptionUsage(seconds=5)
+        for result, message in [
+            (
+                {"text": "partial", "meta_info": {"finish_reason": {"type": "length"}}},
+                "decoding limit",
+            ),
+            ({"text": "transcript without a language"}, "detect a language"),
+        ]:
+            with self.assertRaisesRegex(ValueError, message):
+                asyncio.run(aligner.align(request, [result], usage))
+        silent = asyncio.run(
+            aligner.align(request, [{"text": "language None<asr_text>"}], usage)
+        )
+        self.assertEqual(silent.words, [])
+        self.assertIsNone(aligner.model)
+
+    def test_qwen_alignment_reserves_audio_and_decoder_context(self):
+        for available in [512, 2048, 4096, 65536]:
+            adapter = Qwen3ASRAdapter()
+            adapter.configure_word_alignment(available)
+            seconds = adapter.word_alignment_clip_s
+            budget = adapter.build_sampling_params(
+                TranscriptionRequest(
+                    audio_duration_s=500, timestamp_granularities=["word"]
+                )
+            )["max_new_tokens"]
+            self.assertGreater(seconds, 1)
+            self.assertLessEqual(13 * seconds + budget, available)
+            self.assertEqual(seconds == 180, available == 65536)
 
 
 class TestSpeechLMAdapterContract(CustomTestCase):

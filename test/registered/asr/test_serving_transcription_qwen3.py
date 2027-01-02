@@ -20,6 +20,7 @@ class TestServingTranscriptionQwen3(ASRTestBase):
 
     model = "Qwen/Qwen3-ASR-0.6B"
     served_model_name = "Qwen/Qwen3-ASR-0.6B"
+    extra_args = ["--asr-word-aligner", "Qwen/Qwen3-ForcedAligner-0.6B-hf"]
     streaming_exact_match = False
     audio_cases = [
         AudioTestCase(
@@ -35,6 +36,24 @@ class TestServingTranscriptionQwen3(ASRTestBase):
             local_cache_path="/tmp/test_qwen3_asr_zh.wav",
         ),
     ]
+
+    def test_word_timestamps(self):
+        case = self.audio_cases[0]
+        response = self._post_transcribe(
+            case,
+            language="en",
+            response_format="verbose_json",
+            timestamp_granularities=["word"],
+        )
+        response.raise_for_status()
+        result = response.json()
+        words = result["words"]
+        self.assertGreater(len(words), 5)
+        self.assertTrue(any(word["word"].lower() in case.keywords for word in words))
+        boundaries = [word[boundary] for word in words for boundary in ("start", "end")]
+        self.assertEqual(boundaries, sorted(boundaries))
+        self.assertGreater(boundaries[-1], 1)
+        self.assertLessEqual(boundaries[-1], result["duration"] + 0.08)
 
 
 if __name__ == "__main__":
