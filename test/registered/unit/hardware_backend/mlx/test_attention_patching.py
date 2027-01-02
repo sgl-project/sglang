@@ -101,6 +101,18 @@ def _set_dummy_server_args_for_auxiliary_state_tests() -> None:
     set_global_server_args_for_scheduler(server_args)
 
 
+def _auxiliary_component_params(pool, tree_slots):
+    """The CacheInitParams fields MambaComponent.__init__ reads."""
+    return SimpleNamespace(
+        req_to_token_pool=pool,
+        enable_mamba_extra_buffer=False,
+        tree_slots=tree_slots,
+        page_size=1,
+        disable=False,
+        eviction_policy="lru",
+    )
+
+
 @unittest.skipUnless(_HAS_MLX, _SKIP_REASON)
 class TestMlxAttentionPatching(unittest.TestCase):
     def test_standard_attention_is_patched_once(self):
@@ -973,9 +985,10 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
         req.kv.mamba_next_track_idx = 0
         req.kv.mamba_last_track_seqlen = 64
         tree_slots = tree_slots_of((ComponentType.MAMBA,), checkpoint_interval=64)
+        _set_dummy_server_args_for_auxiliary_state_tests()
         component = MlxAuxiliaryStateComponent(
             SimpleNamespace(req_to_token_pool=pool),
-            SimpleNamespace(enable_mamba_extra_buffer=False, tree_slots=tree_slots),
+            _auxiliary_component_params(pool, tree_slots),
             tree_slots[0],
         )
         insert_params = InsertParams()
@@ -1015,9 +1028,10 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
         req.kv.mamba_next_track_idx = 0
         req.kv.mamba_last_track_seqlen = 64
         tree_slots = tree_slots_of((ComponentType.MAMBA,), checkpoint_interval=64)
+        _set_dummy_server_args_for_auxiliary_state_tests()
         component = MlxAuxiliaryStateComponent(
             SimpleNamespace(req_to_token_pool=pool),
-            SimpleNamespace(enable_mamba_extra_buffer=False, tree_slots=tree_slots),
+            _auxiliary_component_params(pool, tree_slots),
             tree_slots[0],
         )
         insert_params = InsertParams()
@@ -1057,9 +1071,10 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
         req.kv.mamba_ping_pong_track_buffer = pool.auxiliary_state_pool.alloc(1)
         req.kv.mamba_next_track_idx = 0
         tree_slots = tree_slots_of((ComponentType.MAMBA,), checkpoint_interval=64)
+        _set_dummy_server_args_for_auxiliary_state_tests()
         component = MlxAuxiliaryStateComponent(
             SimpleNamespace(req_to_token_pool=pool),
-            SimpleNamespace(enable_mamba_extra_buffer=False, tree_slots=tree_slots),
+            _auxiliary_component_params(pool, tree_slots),
             tree_slots[0],
         )
         insert_params = InsertParams()
@@ -1096,9 +1111,10 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
         req = FakeRequest()
         pool.alloc([req])
         tree_slots = tree_slots_of((ComponentType.MAMBA,), checkpoint_interval=64)
+        _set_dummy_server_args_for_auxiliary_state_tests()
         component = MlxAuxiliaryStateComponent(
             SimpleNamespace(req_to_token_pool=pool),
-            SimpleNamespace(enable_mamba_extra_buffer=False, tree_slots=tree_slots),
+            _auxiliary_component_params(pool, tree_slots),
             tree_slots[0],
         )
         insert_params = InsertParams()
