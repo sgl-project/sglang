@@ -297,16 +297,28 @@ async def benchmark(
 
     lora_name = args.lora_name[0] if args.lora_name else None
 
+    warmup_output_len = min(test_request.output_len, 32)
+    warmup_request_body = extra_request_body.copy()
+    if api_url.endswith("/completions"):
+        # Explicit completion limits override RequestFuncInput.output_len.
+        for field in ("max_tokens", "max_completion_tokens"):
+            if field in warmup_request_body:
+                limit = warmup_request_body[field]
+                if limit is None or (
+                    isinstance(limit, int) and limit > warmup_output_len
+                ):
+                    warmup_request_body[field] = warmup_output_len
+
     # Create the test input once
     test_input = RequestFuncInput(
         model=model_id,
         prompt=test_request.prompt,
         api_url=api_url,
         prompt_len=test_request.prompt_len,
-        output_len=min(test_request.output_len, 32),
+        output_len=warmup_output_len,
         lora_name=lora_name,
         image_data=test_request.image_data,
-        extra_request_body=extra_request_body,
+        extra_request_body=warmup_request_body,
         args=args,
     )
 
