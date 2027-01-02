@@ -31,13 +31,19 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _make_scheduler(
-    *, interval: int, min_bs: int, require_mlp_sync: bool = False
+    *,
+    interval: int,
+    min_bs: int,
+    require_mlp_sync: bool = False,
+    attn_dp_enabled: bool = False,
 ) -> Scheduler:
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.prefill_decode_interval = interval
     scheduler._prefill_decode_interval_remaining = 0
     scheduler.prefill_decode_interval_min_bs = min_bs
-    scheduler.require_mlp_sync = require_mlp_sync
+    scheduler.attn_dp_enabled = attn_dp_enabled
+    scheduler.require_mlp_sync = require_mlp_sync or attn_dp_enabled
+    scheduler.running_reqs = []
     return scheduler
 
 
@@ -79,9 +85,83 @@ class TestPrefillDecodeIntervalMinBs(unittest.TestCase):
 class TestPrefillDecodeIntervalNothingDecodes(unittest.TestCase):
     # These use the default min_bs=0, where the interval applies at any batch size.
 
+    def test_no_global_lookup_on_unchanged_paths(self):
+        # Fail on any attempt to read the cross-slot request list.
+        for interval, minimum, rows, dp, expected in (
+            (0, 0, 0, False, False),
+            (4, 0, 1, False, True),
+            (4, 2, 0, False, False),
+            (4, 0, 0, True, True),
+        ):
+            with self.subTest(interval=interval, minimum=minimum, rows=rows, dp=dp):
+                s = _make_scheduler(
+                    interval=interval,
+                    min_bs=minimum,
+                    require_mlp_sync=True,
+                    attn_dp_enabled=dp,
+                )
+                del s.running_reqs
+                _arm(s)
+                self.assertEqual(
+                    s._should_defer_prefill(_make_running_batch(rows)), expected
+                )
+
+    def test_idle_moe_sync_is_not_attention_dp(self):
+        for rows in (0, 3):
+            with self.subTest(rows=rows):
+                s = _make_scheduler(interval=4, min_bs=0, require_mlp_sync=True)
+                _arm(s)
+                self.assertEqual(s._prefill_decode_interval_remaining, 4)
+                batch = _make_running_batch(rows, prefill_only=rows > 0)
+                self.assertFalse(s._should_defer_prefill(batch))
+                self.assertEqual(s._prefill_decode_interval_remaining, 0)
+
+    def test_idle_pipeline_skips_interval(self):
+        for require_mlp_sync in (False, True):
+            with self.subTest(require_mlp_sync=require_mlp_sync):
+                s = _make_scheduler(
+                    interval=4, min_bs=0, require_mlp_sync=require_mlp_sync
+                )
+                empty = _make_running_batch(0)
+                s.running_reqs = [SimpleNamespace(is_prefill_only=True)]
+                _arm(s)
+                self.assertFalse(s._should_defer_prefill(empty))
+                self.assertEqual(s._prefill_decode_interval_remaining, 0)
+
+    def test_pipeline_preserves_decode_in_another_slot(self):
+        for require_mlp_sync in (False, True):
+            with self.subTest(require_mlp_sync=require_mlp_sync):
+                s = _make_scheduler(
+                    interval=4, min_bs=0, require_mlp_sync=require_mlp_sync
+                )
+                empty = _make_running_batch(0)
+                # A mixed step can own the decode row while running batches are empty.
+                s.running_mbs = [empty, _make_running_batch(0)]
+                s.running_reqs = [
+                    SimpleNamespace(is_prefill_only=True),
+                    SimpleNamespace(is_prefill_only=False),
+                ]
+                _arm(s)
+                for _ in range(4):
+                    self.assertTrue(s._should_defer_prefill(empty))
+                self.assertFalse(s._should_defer_prefill(empty))
+
+    def test_moe_sync_preserves_local_decode(self):
+        s = _make_scheduler(interval=4, min_bs=0, require_mlp_sync=True)
+        _arm(s)
+        self.assertTrue(s._should_defer_prefill(_make_running_batch(1)))
+        self.assertEqual(s._prefill_decode_interval_remaining, 3)
+
+    def test_moe_sync_preserves_minimum_batch_threshold(self):
+        s = _make_scheduler(interval=4, min_bs=2, require_mlp_sync=True)
+        s.running_reqs = [SimpleNamespace(is_prefill_only=False)]
+        _arm(s)
+        self.assertFalse(s._should_defer_prefill(_make_running_batch(1)))
+        self.assertEqual(s._prefill_decode_interval_remaining, 0)
+
     def test_dp_defers_without_local_decode(self):
         # Under DP attention, peer ranks may still be decoding.
-        scheduler = _make_scheduler(interval=2, min_bs=0, require_mlp_sync=True)
+        scheduler = _make_scheduler(interval=2, min_bs=0, attn_dp_enabled=True)
         _arm(scheduler)
 
         self.assertTrue(scheduler._should_defer_prefill(_make_running_batch(0)))
@@ -157,7 +237,7 @@ class _DecodingBatch:
 def _make_dp_rank(group, *, min_bs, delayer, waiting=0) -> Scheduler:
     """A DP-attention rank whose prefill planning only talks to the delayer:
     with `waiting` requests it asks to prefill and admits when allowed."""
-    s = _make_scheduler(interval=2, min_bs=min_bs, require_mlp_sync=True)
+    s = _make_scheduler(interval=2, min_bs=min_bs, attn_dp_enabled=True)
     s.scheduler_stage_metrics = None
     s.process_pending_chunked_abort = Mock()
     s._process_hicache_events = Mock()
