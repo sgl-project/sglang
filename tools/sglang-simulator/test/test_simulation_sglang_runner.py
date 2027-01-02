@@ -2,6 +2,7 @@ import atexit
 import json
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -115,7 +116,12 @@ def _assert_cache_tier_hits(runner, benchmark_config):
     assert metrics["kv_cache_device_hit_ratio"] > 0.95
 
     runner.benchmark(benchmark_config, dataset=evict_l1_ds)
-    metrics = runner.benchmark(benchmark_config, dataset=cached_ds)
+    assert runner.get_iteration_stats() == []
+    assert not (Path(runner.output_dir) / "iteration.jsonl").exists()
+    metrics = runner.benchmark(
+        replace(benchmark_config, profile=True), dataset=cached_ds
+    )
+    assert (Path(runner.output_dir) / "iteration.jsonl").stat().st_size > 0
     assert metrics["kv_cache_host_hit_ratio"] > 0.95
     assert metrics["kv_cache_storage_hit_ratio"] == 0
     restored = [
@@ -186,7 +192,9 @@ def test_benchmark_sglang_runs_paged_decode(
     if speculative_offline:
         dataset[1].custom_params["created_time"] = 0
 
-    benchmark_config = BenchmarkConfig(request_rate=10, ignore_request_timestamp=False)
+    benchmark_config = BenchmarkConfig(
+        request_rate=10, ignore_request_timestamp=False, profile=speculative
+    )
     try:
         if attention_dp_size == 1 and not speculative:
             _assert_cache_tier_hits(runner, benchmark_config)
@@ -228,10 +236,20 @@ def test_benchmark_sglang_runs_paged_decode(
             assert verify_rows[:4] == [(4, 1022, 2)] * 2 + [(4, 1025, 1)] * 2
             # Overlap can profile one more launch per row before retirement.
             assert verify_rows[4:] in ([], [(4, 1027, 0)], [(4, 1027, 0)] * 2)
-        if attention_dp_size > 1:
+        else:
             assert runner.get_iteration_stats() == []
-            assert not list((tmp_path / "output").glob("*.json*"))
+        assert not (tmp_path / "output" / "request.jsonl").exists()
+        if attention_dp_size > 1:
+            assert "iterations" not in metrics and "avg_iter_latency_ms" not in metrics
+            for rank in range(attention_dp_size):
+                (path,) = Path(runner.output_dir).glob(
+                    f"*-TP-{rank}-DP-{rank}.iteration.jsonl"
+                )
+                steps = [json.loads(line) for line in path.read_text().splitlines()]
+                assert any("num_correct_drafts_per_req" in step for step in steps)
             assert all(req["ttft"] > 0 for req in request_stats)
+        elif not speculative_offline:
+            assert all(len(req["gen_token_latencies"]) == 2 for req in request_stats)
     finally:
         with patch.object(atexit, "unregister", wraps=atexit.unregister) as unregister:
             runner.shutdown()

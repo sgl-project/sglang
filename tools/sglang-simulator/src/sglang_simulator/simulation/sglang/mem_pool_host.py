@@ -353,6 +353,7 @@ def _sim_backup_from_device_all_layer_impl(
     *,
     physical: bool = False,
 ) -> None:
+    # This also validates index counts and pool-specific page alignment.
     segment_lengths, page_indexed = _transfer_segment_lengths(
         self,
         host_indices,

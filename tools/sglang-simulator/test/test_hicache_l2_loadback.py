@@ -30,7 +30,7 @@ from sglang_simulator.simulation.sglang.model_runner import C_ModelRunnerHook
 from sglang_simulator.simulation.sglang.req_stats_manager import request_stats_manager
 from sglang_simulator.simulation.sglang.scheduler import C_SchedulerHook
 from sglang_simulator.simulation.types import PlatformConfig, SimulationMode
-from sglang_simulator.simulation.utils import calc_iteration_metrics
+from sglang_simulator.simulation.utils import calc_iteration_metrics, calc_metrics
 from sglang_simulator.time_predictor.base import ScheduleBatch, ScheduleRequest
 
 
@@ -559,7 +559,6 @@ def test_compute_pipelined_step_timing_attn_dp_sync(monkeypatch):
 def test_profile_metrics_use_visible_l2_load_latency(
     tmp_path, monkeypatch, fwd_s, load_s, layers, exp_ms
 ):
-    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_DIR", str(tmp_path))
     monkeypatch.setattr(
         ConfigManager, "ignore_cpu_overhead", classmethod(lambda cls: True)
     )
@@ -590,7 +589,9 @@ def test_profile_metrics_use_visible_l2_load_latency(
             monkeypatch.setitem(sys.modules, name, mod)
 
     class ProfileReq:
-        req_type = SimpleNamespace(name="STOP_PROFILE")
+        def __init__(self, name):
+            self.req_type = SimpleNamespace(name=name)
+            self.output_dir = str(tmp_path)
 
     class _FakeScheduler:
         def _create_generation_req(self, *args, **kwargs):
@@ -624,7 +625,7 @@ def test_profile_metrics_use_visible_l2_load_latency(
     monkeypatch.setattr(C_SchedulerHook, "SIM_MODE", SimulationMode.OFFLINE)
     C_SchedulerHook.hook(_FakeScheduler)
     C_SchedulerHook.ITERATION_STATS.clear()
-    request_stats_manager.reset()
+    monkeypatch.setattr(request_stats_manager, "stats", {})
 
     sched = _FakeScheduler.__new__(_FakeScheduler)
     sched.server_args = SimpleNamespace(disaggregation_mode="null")
@@ -634,8 +635,9 @@ def test_profile_metrics_use_visible_l2_load_latency(
     )
     sched.init_request_dispatcher()
 
-    req_stats = request_stats_manager.get_req_stats("r0")
-    req_stats.rid = "r0"
+    profile = sched._request_dispatcher._mapping[ProfileReq]
+    assert profile(ProfileReq("START_PROFILE")).success
+    req_stats = request_stats_manager.start("r0")
     req_stats.input_length = 128
     req_stats.output_length = 1
     req_stats.created_time = 0.0
@@ -662,7 +664,7 @@ def test_profile_metrics_use_visible_l2_load_latency(
         ignore_cpu_overhead=True,
     )
     batch = SimpleNamespace(
-        reqs=[SimpleNamespace(rid="r0", output_ids=[])],
+        reqs=[SimpleNamespace(rid="r0", output_ids=[], spec_verify_ct=0)],
         forward_mode=SimpleNamespace(is_decode=lambda: False),
     )
     result = SimpleNamespace(
@@ -672,17 +674,18 @@ def test_profile_metrics_use_visible_l2_load_latency(
         simulation_preprocess=0.0,
     )
     sched.process_batch_result(batch, result)
-    out = sched._request_dispatcher._mapping[ProfileReq](ProfileReq())
+    out = profile(ProfileReq("STOP_PROFILE"))
     assert out.success
 
-    metrics = json.loads((tmp_path / "metrics.json").read_text())
+    metrics = calc_metrics([req_stats])
     iter_row = json.loads((tmp_path / "iteration.jsonl").read_text().splitlines()[0])
 
     assert iter_row["l2_load_latency"] == pytest.approx(load_s)
     assert iter_row["l2_visible_load_latency"] == pytest.approx(visible_load)
     assert metrics["mean_ttft_ms"] == pytest.approx(exp_ms)
-    assert metrics["avg_iter_latency_ms"] == pytest.approx(exp_ms)
-    assert metrics["avg_iters_per_req"] == pytest.approx(1.0)
+    assert json.loads(out.message)["avg_iter_latency_ms"] == pytest.approx(exp_ms)
+    iterations = calc_iteration_metrics([iter_row], metrics)
+    assert iterations["avg_iters_per_req"] == pytest.approx(1.0)
 
     # Legacy iteration records without l2_visible_load_latency fall back to l2_load_latency.
     legacy = calc_iteration_metrics(

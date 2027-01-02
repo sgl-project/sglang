@@ -6,18 +6,19 @@ import json
 import os
 import time
 from contextlib import nullcontext
+from copy import deepcopy
+from pathlib import Path
 from typing import Iterator, Optional
 
 import numpy as np
 from sglang_simulator.dataset import BaseDataset, GenericRequest
 from sglang_simulator.simulation.benchmark import BaseBenchmarkRunner, BenchmarkConfig
 from sglang_simulator.simulation.manager import Envs
-from sglang_simulator.utils.logger import get_logger
-
-SGLANG_SIMULATOR_OUTPUT_DIR = os.getenv(
-    "SGLANG_SIMULATOR_OUTPUT_DIR", "/tmp/sglang_simulator/output"
+from sglang_simulator.simulation.utils import (
+    calc_iteration_metrics,
+    summarize_request_outputs,
 )
-os.environ["SGLANG_SIMULATOR_OUTPUT_DIR"] = SGLANG_SIMULATOR_OUTPUT_DIR
+from sglang_simulator.utils.logger import get_logger
 
 if os.getenv("SGLANG_SIMULATOR_OUTPUT_MODE") is None:
     os.environ["SGLANG_SIMULATOR_OUTPUT_MODE"] = "OFFLINE"
@@ -29,6 +30,7 @@ from sglang_simulator.simulation.sglang.engine import (  # noqa: E402
 
 # isort: split
 # Import SGLang after engine.py installs the simulator hooks.
+from sglang.srt.managers.io_struct import ProfileReq  # noqa: E402
 from sglang.srt.server_args import ServerArgs  # noqa: E402
 from sglang.srt.utils.common import temp_set_env  # noqa: E402
 
@@ -61,14 +63,12 @@ class SGLangBenchmarkRunner(BaseBenchmarkRunner):
         return super().__new__(cls)
 
     def __init__(self, server_args: ServerArgs, output_dir: Optional[str] = None):
-        # A spawned scheduler reads its output directory from the environment as
-        # it starts, so set it per runner: a PD run has several in one process.
-        self.output_dir = output_dir or SGLANG_SIMULATOR_OUTPUT_DIR
-        self.metrics_path = f"{self.output_dir}/metrics.json"
+        self.output_dir = output_dir or Envs.output_dir()
+        self._request_stats = []
+        self._iteration_stats = []
 
         with temp_set_env(
             allow_sglang=True,
-            SGLANG_SIMULATOR_OUTPUT_DIR=self.output_dir,
             SGLANG_SIMULATOR_OUTPUT_MODE="BLOCKING" if self.blocking else "OFFLINE",
         ):
             self.engine = SGLangSimulationEngine(server_args=server_args)
@@ -121,13 +121,34 @@ class SGLangBenchmarkRunner(BaseBenchmarkRunner):
         benchmark_config: BenchmarkConfig,
         dataset: BaseDataset,
     ):
-        await self.engine.tokenizer_manager.start_profile()
+        self._request_stats = []
+        self._iteration_stats = []
+        if not benchmark_config.profile:
+            return await self._run_workload(benchmark_config, dataset)
 
-        if os.path.exists(self.metrics_path):
-            with open(self.metrics_path, "w") as metrics_file:
-                # Clear data from a previous benchmark in the same process.
-                pass
+        manager = self.engine.tokenizer_manager
+        await manager.start_profile(ProfileReq(output_dir=str(self.output_dir)))
+        try:
+            metrics = await self._run_workload(benchmark_config, dataset)
+        finally:
+            profile = await manager.stop_profile()
 
+        # BLOCKING exports one trace per rank for analysis on the server.
+        if self.blocking:
+            return metrics
+
+        summary = json.loads(profile.message)
+        path = Path(summary.pop("output_directory")) / "iteration.jsonl"
+        with path.open() as f:
+            self._iteration_stats = [json.loads(line) for line in f]
+        metrics.update(summary)
+        metrics.update(calc_iteration_metrics(self._iteration_stats, metrics))
+        return metrics
+
+    async def _run_workload(
+        self, benchmark_config: BenchmarkConfig, dataset: BaseDataset
+    ):
+        started = time.perf_counter()
         tasks = []
         logger.info(f"Created {len(dataset)} request tasks.")
         for req, simulation_params in self.get_request(
@@ -135,38 +156,30 @@ class SGLangBenchmarkRunner(BaseBenchmarkRunner):
             ignore_timestamp=benchmark_config.ignore_request_timestamp,
             request_rate=benchmark_config.request_rate,
         ):
-            task = asyncio.create_task(
-                self.engine.async_generate(
-                    prompt=req.prompt,
-                    input_ids=req.token_ids,
-                    sampling_params={
-                        "ignore_eos": True,
-                        "max_new_tokens": req.output_length,
-                        "custom_params": {
-                            # Transfer simulation arguments through sampling params.
-                            "simulation": simulation_params
-                        },
+            task = self.engine.async_generate(
+                prompt=req.prompt,
+                input_ids=req.token_ids,
+                sampling_params={
+                    "ignore_eos": True,
+                    "max_new_tokens": req.output_length,
+                    "custom_params": {
+                        # Transfer simulation arguments through sampling params.
+                        "simulation": simulation_params
                     },
-                    **req.extra_args,
-                )
+                },
+                **req.extra_args,
             )
             tasks.append(task)
 
-        await _gather_with_cleanup(*tasks)
-
-        # Trigger the simulator's profile handler to flush final metrics.
-        await self.engine.tokenizer_manager.start_profile()
-
-        if os.path.exists(self.metrics_path):
-            with open(self.metrics_path) as metrics_file:
-                metrics = json.load(metrics_file)
-        else:
-            logger.error(
-                f"Failed to load metrics from serving backend. The metrics file "
-                f"should be loaded from {self.metrics_path}."
-            )
-            return None
-
+        responses = await _gather_with_cleanup(*tasks)
+        outputs = []
+        for response in responses:
+            meta = response["meta_info"]
+            if (meta.get("finish_reason") or {}).get("type") == "abort":
+                raise RuntimeError(f"Engine aborted request: {meta['finish_reason']}")
+            outputs.append(meta["output"][-1])
+        metrics, self._request_stats = summarize_request_outputs(outputs)
+        metrics["time_cost"] = time.perf_counter() - started
         return metrics
 
     def benchmark(self, benchmark_config: BenchmarkConfig, dataset: BaseDataset):
@@ -175,30 +188,10 @@ class SGLangBenchmarkRunner(BaseBenchmarkRunner):
         )
 
     def get_iteration_stats(self) -> list[dict]:
-        data = []
-        file_path = f"{self.output_dir}/iteration.jsonl"
-        if os.path.exists(file_path):
-            with open(file_path) as stats_file:
-                line = stats_file.readline()
-                while line:
-                    data.append(json.loads(line))
-                    line = stats_file.readline()
-        else:
-            logger.error(f"The iteration statistics data({file_path}) does not exist.")
-        return data
+        return self._iteration_stats
 
     def get_request_stats(self) -> list[dict]:
-        data = []
-        file_path = f"{self.output_dir}/request.jsonl"
-        if os.path.exists(file_path):
-            with open(file_path) as stats_file:
-                line = stats_file.readline()
-                while line:
-                    data.append(json.loads(line))
-                    line = stats_file.readline()
-        else:
-            logger.error(f"The request statistics data({file_path}) does not exist.")
-        return data
+        return deepcopy(self._request_stats)
 
     def shutdown(self):
         if self._shutdown:
@@ -221,7 +214,7 @@ class SGLangBlockingBenchmarkRunner(SGLangBenchmarkRunner):
         super().__init__(server_args, output_dir)
         self._client_requests = []
 
-    async def async_benchmark(
+    async def _run_workload(
         self, benchmark_config: BenchmarkConfig, dataset: BaseDataset
     ):
         arrivals = sorted(
@@ -324,9 +317,6 @@ class SGLangBlockingBenchmarkRunner(SGLangBenchmarkRunner):
                     np.percentile(ms, percentile)
                 )
         return metrics
-
-    def get_iteration_stats(self) -> list[dict]:
-        return []
 
     def get_request_stats(self) -> list[dict]:
         return self._client_requests
