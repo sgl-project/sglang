@@ -1031,6 +1031,7 @@ class ExecMoe(msgspec.Struct):
             "ascend_ops",
             "pplx",
             "flashinfer_megamoe",
+            "flashinfer_rdma",
             "mscclpp",
             "mlu",
         ]
@@ -1052,6 +1053,7 @@ class ExecMoe(msgspec.Struct):
                 "pplx",
                 "ascend_ops",
                 "flashinfer_megamoe",
+                "flashinfer_rdma",
                 "mscclpp",
                 "mlu",
             ],
@@ -1059,6 +1061,12 @@ class ExecMoe(msgspec.Struct):
             fallback="none",
         ),
     ] = None
+    flashinfer_rdma_max_tokens_per_rank: A[
+        int,
+        "Physical decode/verify token capacity per rank for flashinfer_rdma. "
+        "Includes speculative draft tokens per request; prefill uses a separate "
+        "collective path. Increase this value for larger decode batches.",
+    ] = 256
     enable_w4a4_mxfp4_megamoe: A[
         bool,
         "Enable the W4A4 MXFP4 MegaMoE path: DeepGEMM's mxf4xmxf4 MMA type "
