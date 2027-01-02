@@ -83,15 +83,6 @@ endif()
 
 option(ENABLE_BELOW_SM90 "Enable gencode below SM90" ${DEFAULT_ENABLE_BELOW_SM90})
 
-# sm_90a gencode for the common ops; off by default on aarch64.
-set(DEFAULT_SGL_KERNEL_ENABLE_SM90A OFF)
-if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
-    message(STATUS "For aarch64, disable SM90A by default")
-endif()
-if (NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
-    set(DEFAULT_SGL_KERNEL_ENABLE_SM90A ON)
-endif()
-
 include_directories(
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/csrc
@@ -151,7 +142,7 @@ list(APPEND SGL_KERNEL_CUDA_FLAGS
 
 option(SGL_KERNEL_ENABLE_BF16             "Enable BF16"             ON)
 option(SGL_KERNEL_ENABLE_FP8              "Enable FP8"              ON)
-option(SGL_KERNEL_ENABLE_SM90A            "Enable SM90A"            ${DEFAULT_SGL_KERNEL_ENABLE_SM90A})
+option(SGL_KERNEL_ENABLE_SM90A            "Enable SM90A"            ON)
 
 if (SGL_KERNEL_ENABLE_BF16)
     list(APPEND SGL_KERNEL_CUDA_FLAGS
