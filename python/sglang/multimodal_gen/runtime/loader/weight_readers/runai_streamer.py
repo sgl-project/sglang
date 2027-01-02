@@ -39,6 +39,7 @@ class RunaiStreamerReader:
         clone_tensors: bool = True,
         show_progress: bool = True,
         load_group: dist.ProcessGroup | None = None,
+        target_dtype: Callable[[str], torch.dtype | None] | None = None,
     ) -> Iterator[tuple[str, torch.Tensor]]:
         logger.info(
             "Loading safetensors with Run:ai Model Streamer to %s",

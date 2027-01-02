@@ -1,3 +1,4 @@
+import gc
 import re
 import unittest
 from types import SimpleNamespace
@@ -101,8 +102,14 @@ class TestTransformerLoaderFallbackAdmission(unittest.TestCase):
             use_fsdp_inference=True,
         )
         customized_load, native_load, available_memory = self._mocked_load(loader)
+        gc.enable()
+
+        def load_without_collections(*args):
+            self.assertFalse(gc.isenabled())
+            return mock.DEFAULT
 
         with customized_load, native_load as native, available_memory:
+            native.side_effect = load_without_collections
             component, consumed = loader.load(
                 "/model/transformer_2",
                 server_args,

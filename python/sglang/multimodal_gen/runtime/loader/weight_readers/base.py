@@ -45,9 +45,13 @@ class WeightReader(Protocol):
         clone_tensors: bool = True,
         show_progress: bool = True,
         load_group: dist.ProcessGroup | None = None,
+        target_dtype: Callable[[str], torch.dtype | None] | None = None,
     ) -> Iterator[tuple[str, torch.Tensor]]:
         """Iterate the weights, in whatever order the reader finds them.
 
         `load_group`, when given, is a device group whose ranks all read these
         files at the same time; a reader may split the reads across it.
+
+        `target_dtype` names the dtype a tensor will be used in. A reader may convert
+        floating-point tensors to it while loading, or keep the file's dtype.
         """

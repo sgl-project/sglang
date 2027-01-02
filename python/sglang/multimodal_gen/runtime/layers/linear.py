@@ -422,17 +422,19 @@ def apply_unquantized_linear(
 def pack_rows_into_one_buffer(params: list[torch.Tensor]) -> None:
     """Move the tensors into consecutive rows of one new buffer and leave each a
     view of its rows, so one GEMM can read them all (``rows_of_one_buffer``).
+    Tensors that already lie like this stay where they are.
     Only the views hold the buffer: moving or offloading a layer frees it."""
     if any(isinstance(param, DTensor) for param in params):
         # FSDP-sharded: FSDP owns the shard storage and gathers it per forward
         return
-    with torch.no_grad():
-        packed = torch.cat([param.data for param in params])
-    offset = 0
-    for param in params:
-        rows = param.shape[0]
-        param.data = packed[offset : offset + rows]
-        offset += rows
+    if rows_of_one_buffer(params) is not None:
+        return
+    counts = [param.shape[0] for param in params]
+    packed = params[0].data.new_empty((sum(counts), *params[0].shape[1:]))
+    # The loader runs this while its host memory is at its peak. The first torch.cat
+    # would load a GPU kernel through host memory, a copy needs none.
+    for param, rows in zip(params, packed.split(counts)):
+        param.data = rows.copy_(param.data)
 
 
 def rows_of_one_buffer(parts: list[torch.Tensor]) -> torch.Tensor | None:

@@ -5,6 +5,7 @@
 
 import bisect
 import contextlib
+import functools
 import glob
 import json
 import os
@@ -150,7 +151,9 @@ def get_param_names_mapping(
     Returns:
         Callable[[str], str]: A function that maps parameter names from source to target format
     """
+    compiled = {pattern: re.compile(pattern) for pattern in mapping_dict}
 
+    @functools.cache
     def mapping_fn(name: str) -> tuple[str, Any, Any]:
         # support chained conversions, e.g.:
         # transformer.xxx.lora_down -> xxx.lora_down -> xxx.proj_down
@@ -167,7 +170,7 @@ def get_param_names_mapping(
                 # avoid re-applying the same rule on its own output
                 if pattern in applied_patterns:
                     continue
-                if re.match(pattern, name) is None:
+                if compiled[pattern].match(name) is None:
                     continue
 
                 curr_merge_index = None

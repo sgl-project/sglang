@@ -111,14 +111,15 @@ def _worker() -> int:
     )
 
     class InMemoryTextEncoderLoader(TextEncoderLoader):
-        def _get_all_weights(self, model, model_path, to_cpu):
-            del model, model_path, to_cpu
+        def _get_all_weights(self, model, model_path, **kwargs):
+            del model, model_path, kwargs
             yield from _clip_checkpoint_weights(state_dict)
 
     config.parallel_folding_mode = "world"
     server_args = SimpleNamespace(
         pipeline_config=SimpleNamespace(),
         should_start_component_on_cpu=lambda component_name: False,
+        may_read_in_parallel=lambda component_name: False,
         residency_mode=lambda component_name: "resident",
     )
     folded = InMemoryTextEncoderLoader().load_model(

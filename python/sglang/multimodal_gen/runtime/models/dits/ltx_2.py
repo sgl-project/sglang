@@ -2415,8 +2415,7 @@ class LTX2VideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         return video_timestep, audio_timestep_for_ca
 
     @torch.no_grad()
-    def post_load_weights(self) -> None:
-        super().post_load_weights()
+    def pack_weights(self) -> None:
         for block in self.transformer_blocks:
             for attn in (
                 block.attn1,

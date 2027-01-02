@@ -6,8 +6,11 @@
 # Copyright 2024 The TorchTune Authors.
 # Copyright 2025 The sglang-diffusion Authors.
 
+import contextlib
 from collections import Counter, defaultdict
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterable
+from dataclasses import replace
+from functools import partial
 from types import MethodType
 from typing import Any
 
@@ -26,12 +29,15 @@ from torch.distributed.fsdp import (
 )
 from torch.nn.modules.module import _IncompatibleKeys
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.models.fsdp import is_module_list_entry_in
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_dp_world_size,
     get_fsdp_device_mesh,
     get_pp_group,
+    get_tp_group,
     get_tp_world_size,
+    get_world_group,
     model_parallel_is_initialized,
 )
 from sglang.multimodal_gen.runtime.distributed.parallelism.pipeline import (
@@ -46,11 +52,16 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
     UnquantizedLinearMethod,
+    pack_rows_into_one_buffer,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.bitsandbytes import (
     attach_bitsandbytes_4bit_quant_states,
     build_bitsandbytes_4bit_quant_states,
     split_bitsandbytes_4bit_state,
+)
+from sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding import (
+    UnquantizedEmbeddingMethod,
+    VocabParallelEmbedding,
 )
 from sglang.multimodal_gen.runtime.loader.checkpoints import (
     rank_local as rank_local_checkpoint,
@@ -75,10 +86,25 @@ from sglang.multimodal_gen.runtime.loader.utils import (
     initialize_model,
     iter_hf_to_custom_state_dict,
 )
+from sglang.multimodal_gen.runtime.loader.weight_destinations import ReadInPlace
 from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
+from sglang.multimodal_gen.runtime.loader.weight_preprocessing import (
+    Rehearsal,
+    rehearse_preprocessing,
+)
+from sglang.multimodal_gen.runtime.loader.weight_readers.parallel_safetensors import (
+    ALLOCATE_AHEAD_BYTES,
+    FileRange,
+    checkpoint_metadata_check,
+    filling_page_cache,
+    plan_stream,
+    read_safetensors_header,
+    reason_for_default_reader,
+)
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     safetensors_weights_iterator,
 )
+from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import set_mixed_precision_policy
@@ -86,6 +112,8 @@ from sglang.multimodal_gen.runtime.utils.precision import set_mixed_precision_po
 logger = init_logger(__name__)
 
 _DTYPE_MISMATCH_EXAMPLE_LIMIT = 3
+# A load returns unused GPU memory in steps of this size.
+_UNUSED_BYTES = 1 << 30
 
 
 def _is_bitsandbytes_quant_config(quant_config: Any | None) -> bool:
@@ -131,7 +159,6 @@ def _can_assign_tensor_without_copy(
     full_tensor: torch.Tensor,
     target_param: torch.Tensor,
 ) -> bool:
-    """Return whether a TP=1 linear loader would only copy this tensor."""
     weight_loader = actual_param.__dict__.get("weight_loader")
     if not isinstance(weight_loader, MethodType):
         return False
@@ -143,16 +170,30 @@ def _can_assign_tensor_without_copy(
         MergedColumnParallelLinear.weight_loader,
         QKVParallelLinear.weight_loader,
         RowParallelLinear.weight_loader,
+        VocabParallelEmbedding.weight_loader,
     ):
         return False
 
     owner = weight_loader.__self__
     if not isinstance(
         owner,
-        (ReplicatedLinear, ColumnParallelLinear, RowParallelLinear),
+        (
+            ReplicatedLinear,
+            ColumnParallelLinear,
+            RowParallelLinear,
+            VocabParallelEmbedding,
+        ),
     ):
         return False
-    if not isinstance(owner.quant_method, UnquantizedLinearMethod):
+    if not isinstance(
+        owner.quant_method, (UnquantizedLinearMethod, UnquantizedEmbeddingMethod)
+    ):
+        return False
+    # Rows that pad the vocabulary are not in the checkpoint.
+    if (
+        isinstance(owner, VocabParallelEmbedding)
+        and owner.org_vocab_size != owner.num_embeddings_padded
+    ):
         return False
     if not isinstance(owner, ReplicatedLinear) and owner.tp_size != 1:
         return False
@@ -285,6 +326,42 @@ def _cast_device_tensor_as_read(
     return cast
 
 
+def _pack_device_tensors_as_read(
+    meta_sd: dict[str, torch.Tensor],
+) -> Callable[[str, torch.Tensor], torch.Tensor]:
+    # Casts each tensor, and packs those that share a buffer in meta_sd once the last
+    # of them is read. The weights read next take the memory that this frees. After
+    # the load nothing takes it, and the gaps are too small for the next buffer.
+    cast = _cast_device_tensor_as_read(meta_sd)
+    read: dict[tuple, dict[int, torch.Tensor]] = defaultdict(dict)
+
+    def cast_and_pack(target_param_name: str, tensor: torch.Tensor) -> torch.Tensor:
+        tensor = cast(target_param_name, tensor)
+        target = meta_sd.get(target_param_name)
+        if (
+            target is None
+            or tensor.device.type == "cpu"
+            or tensor.dtype != target.dtype
+            or tensor.shape != target.shape
+            or not target.shape
+            or target.nbytes >= target.untyped_storage().nbytes()
+        ):
+            return tensor
+        # The reader yields views, and the base of a view keeps the old memory.
+        tensor = tensor.detach()
+        buffer = target.untyped_storage()
+        parts = read[buffer._cdata, target.dtype, target.shape[1:]]
+        parts[target.storage_offset()] = tensor
+        if sum(part.nbytes for part in parts.values()) == buffer.nbytes():
+            # A rank that failed here would leave the others waiting for it in the
+            # reader. post_load_weights packs what is still apart.
+            with contextlib.suppress(torch.OutOfMemoryError):
+                pack_rows_into_one_buffer([parts[offset] for offset in sorted(parts)])
+        return tensor
+
+    return cast_and_pack
+
+
 def _move_to_device_preserving_meta(model: nn.Module, device: torch.device) -> None:
     # Buffers absent from the checkpoint (e.g. cosmos3's RoPE inv_freq) are
     # still on the meta device here and .to() cannot copy out of meta; leave
@@ -327,6 +404,225 @@ def register_fsdp_entrypoints(model: torch.nn.Module) -> None:
     """
     for name in model._fsdp_forward_methods:
         register_fsdp_forward_method(model, name)
+
+
+def _checkpoint_target_dtype(
+    model: nn.Module,
+    param_names_mapping: Callable[[str], tuple[str, Any, Any]],
+    rehearsal: Rehearsal | None,
+) -> Callable[[str], torch.dtype | None]:
+    dtypes = {name: tensor.dtype for name, tensor in model.state_dict().items()}
+
+    def target_dtype(name: str) -> torch.dtype | None:
+        if rehearsal is not None:
+            if name not in rehearsal.passed_on:
+                return None
+            name = rehearsal.passed_on[name]
+        return dtypes.get(param_names_mapping(name)[0])
+
+    return target_dtype
+
+
+def _loaded_keys_filter(
+    model: nn.Module,
+    param_names_mapping: Callable[[str], tuple[str, Any, Any]],
+    key_filter: Callable[[str], bool] | None,
+) -> Callable[[str], bool]:
+    model_names = model.state_dict().keys()
+
+    def is_loaded(name: str) -> bool:
+        if key_filter is not None and not key_filter(name):
+            return False
+        if name in model_names:
+            return True
+        # A name that is unknown to the mapping stays, since a preprocessor may rename
+        # it and the load reports it otherwise.
+        target_name = param_names_mapping(name)[0]
+        return bool(target_name) and not owned_by_other_stage(model, target_name)
+
+    return is_loaded
+
+
+def _bytes_to_load(model: nn.Module) -> int:
+    return sum(
+        tensor.nbytes
+        for tensor in (*model.parameters(), *model.buffers())
+        if tensor.is_meta
+    )
+
+
+def _returning_unused_memory(
+    weights: Iterable[tuple[str, torch.Tensor]], model_bytes: int, device: torch.device
+) -> Generator[tuple[str, torch.Tensor], None, None]:
+    # A merged weight does not fit into the memory of its parts, which the allocator
+    # keeps. The load returns it once it holds more than the model takes.
+    limit = torch.cuda.memory_reserved(device) + model_bytes
+    passed_bytes = 0
+    for name, tensor in weights:
+        passed_bytes += tensor.nbytes
+        yield name, tensor
+        del tensor
+        if passed_bytes < _UNUSED_BYTES:
+            continue
+        passed_bytes = 0
+        reserved = torch.cuda.memory_reserved(device)
+        unused = reserved - torch.cuda.memory_allocated(device)
+        if reserved > limit and unused > _UNUSED_BYTES:
+            torch.cuda.empty_cache()
+
+
+def _reason_for_default_reader(
+    model: nn.Module,
+    files: list[str],
+    key_filter: Callable[[str], bool] | None,
+    target_dtype: Callable[[str], torch.dtype | None] | None,
+    device: torch.device,
+    group: dist.ProcessGroup | None,
+    is_quantized: bool = False,
+    rehearsal: Rehearsal | None = None,
+) -> str | None:
+    ranks = dist.get_world_size(group) if group is not None else 1
+    model_bytes = _bytes_to_load(model)
+
+    def ranges_to_read() -> list[FileRange]:
+        headers = [read_safetensors_header(path) for path in sorted(files)]
+        return plan_stream(headers, key_filter, target_dtype)[1]
+
+    # The first operation of a group creates its communicator, which takes as long as
+    # several GB from an NVMe disk.
+    with (
+        (
+            filling_page_cache(sorted(files), ranges_to_read, group)
+            if group is not None
+            else contextlib.nullcontext()
+        ),
+        checkpoint_metadata_check(device, group),
+    ):
+        reason = reason_for_default_reader(
+            files,
+            key_filter=key_filter,
+            target_dtype=target_dtype,
+            ranks=ranks,
+            model_bytes=model_bytes + (rehearsal.freed_bytes if rehearsal else 0),
+            is_quantized=is_quantized,
+        )
+    if (
+        reason is None
+        and rehearsal is not None
+        and rehearsal.changed
+        and rehearsal.peak_bytes + ALLOCATE_AHEAD_BYTES > model_bytes
+    ):
+        return "its preprocessing takes more memory than the model"
+    return reason
+
+
+def _host_copy_bytes(
+    model: nn.Module,
+    files: list[str],
+    key_filter: Callable[[str], bool],
+    param_names_mapping: Callable[[str], tuple[str, Any, Any]],
+    rehearsal: Rehearsal | None,
+) -> int:
+    # The default reader merges and computes weights in host memory, on every rank. All
+    # the results exist once the last file has been read.
+    targets = model.state_dict().keys()
+    copies: dict[Any, int] = {}
+    if rehearsal is None:
+        weights = [
+            (name, entry["data_offsets"][1] - entry["data_offsets"][0])
+            for path in files
+            for name, entry in read_safetensors_header(path)[1].items()
+            if key_filter(name)
+        ]
+    else:
+        weights = [
+            (rehearsal.passed_on[name], tensor.nbytes)
+            for name, tensor in rehearsal.tensors
+            if name in rehearsal.passed_on
+        ]
+        for name, (storage, size) in rehearsal.computed.items():
+            if param_names_mapping(name)[0] in targets:
+                copies[storage] = size
+    for name, size in weights:
+        target, merge_index, _ = param_names_mapping(name)
+        if merge_index is not None and target in targets:
+            copies[target, merge_index] = size
+    return sum(copies.values())
+
+
+def _read_tp_shards(
+    model: nn.Module,
+    files: list[str],
+    key_filter: Callable[[str], bool] | None,
+    preprocess: Callable[..., Iterable[tuple[str, torch.Tensor]]] | None,
+    param_names_mapping: Callable[[str], tuple[str, Any, Any]],
+    param_dtype: torch.dtype,
+    device: torch.device,
+    group: dist.ProcessGroup | None,
+) -> (
+    tuple[
+        dict[str, rank_local_checkpoint.LocalTPShard],
+        dict[str, tuple[str, Any, Any]],
+    ]
+    | None
+):
+    # The model's own preprocessing and weight loaders decide which parts of the weights
+    # this rank reads. None if it, or another rank of the group, needs the default reader.
+    meta_sd = model.state_dict()
+    param_dict = dict(model.named_parameters())
+    shards: dict[str, torch.Tensor] = {}
+    source_names: dict[str, tuple[str, Any, Any]] = {}
+
+    def load_weights(weights: Iterable[tuple[str, torch.Tensor]]) -> None:
+        full_sd, new_source_names = hf_to_custom_state_dict(
+            weights if preprocess is None else preprocess(weights),
+            param_names_mapping,
+            valid_target_names=set(meta_sd),
+        )
+        source_names.update(new_source_names)
+        for name, full_tensor in full_sd.items():
+            if name not in shards:
+                shards[name] = torch.empty_like(meta_sd[name], device=device)
+            param = rank_local_checkpoint.get_param_for_weight_loading(
+                model, param_dict, name
+            )
+            weight_loader = (
+                None if param is None else param.__dict__.get("weight_loader")
+            )
+            if weight_loader is not None:
+                target = _make_param_like(param, shards[name])
+                weight_loader(target, full_tensor)
+                shards[name] = target.data
+            elif full_tensor.shape == shards[name].shape:
+                shards[name].copy_(full_tensor)
+            else:
+                raise ValueError(f"{name} has shape {tuple(full_tensor.shape)}")
+
+    in_place = ReadInPlace(group or get_tp_group().device_group)
+    load = in_place.read(
+        load_weights, files, key_filter or (lambda name: True), param_dtype
+    )
+    can_read = torch.tensor(int(bool(load.parts)))
+    if group is not None:
+        # The ranks of the group run the default reader together.
+        dist.all_reduce(
+            can_read, op=dist.ReduceOp.MIN, group=get_world_group().cpu_group
+        )
+    if not can_read.item():
+        return None
+    with in_place, torch.no_grad():
+        load_weights(
+            load.weights(
+                lambda names: safetensors_weights_iterator(files, key_filter=names)
+            )
+        )
+    return (
+        {
+            name: rank_local_checkpoint.LocalTPShard(shard)
+            for name, shard in shards.items()
+        },
+        source_names,
+    )
 
 
 # TODO(PY): add compile option
@@ -474,9 +770,92 @@ def maybe_load_fsdp_model(
 
     # 2. load model from disk
     preprocess_loaded_state_dict = getattr(model, "preprocess_loaded_state_dict", None)
-    bnb_quant_states = None
-    preconverted_state_dict = None
     is_bnb_quantized = _is_bitsandbytes_quant_config(init_params.get("quant_config"))
+    target_dtype = None
+    # FSDP keeps a slice of each tensor, and a quantized model gets smaller.
+    reads_in_parallel = bool(
+        envs.SGLANG_DIFFUSION_PARALLEL_SAFETENSORS
+        and not use_fsdp
+        and init_params.get("quant_config") is None
+    )
+    loaded_keys_filter = _loaded_keys_filter(
+        model, param_names_mapping_fn, checkpoint_key_filter
+    )
+    preconverted_state_dict = None
+    if weight_load_plan.may_read_in_parallel and get_tp_world_size() > 1:
+        if (
+            weights_iterator is None
+            and init_params.get("quant_config") is None
+            and not rank_local_checkpoint.has_quantized_weights(model, weight_dir_list)
+        ):
+            preconverted_state_dict = _read_tp_shards(
+                model,
+                weight_dir_list,
+                loaded_keys_filter,
+                preprocess_loaded_state_dict,
+                param_names_mapping_fn,
+                default_torch_dtype,
+                weight_load_plan.checkpoint_load_device,
+                replicated_group,
+            )
+        weight_load_plan = replace(weight_load_plan, may_read_in_parallel=False)
+    rehearsal = None
+    # The other readers of a direct load use neither the plan nor the dtypes.
+    if weights_iterator is None and (
+        weight_load_plan.may_read_in_parallel
+        or (
+            weight_load_plan.load_full_state_dict_on_device
+            and envs.SGLANG_DIFFUSION_PARALLEL_SAFETENSORS
+        )
+    ):
+        if preprocess_loaded_state_dict is not None:
+            rehearsal = rehearse_preprocessing(
+                preprocess_loaded_state_dict, weight_dir_list, loaded_keys_filter
+            )
+            if rehearsal is not None:
+                loaded_keys_filter = rehearsal.is_needed
+        # A preprocessor or bitsandbytes reads the values in the file dtype.
+        if not is_bnb_quantized and (
+            preprocess_loaded_state_dict is None or rehearsal is not None
+        ):
+            target_dtype = _checkpoint_target_dtype(
+                model, param_names_mapping_fn, rehearsal
+            )
+    if weight_load_plan.may_read_in_parallel and weights_iterator is None:
+        reason = _reason_for_default_reader(
+            model,
+            weight_dir_list,
+            loaded_keys_filter,
+            target_dtype,
+            weight_load_plan.checkpoint_load_device,
+            replicated_group,
+            init_params.get("quant_config") is not None,
+            rehearsal,
+        )
+        if (
+            reason is None
+            and preprocess_loaded_state_dict is not None
+            and rehearsal is None
+        ):
+            reason = "its preprocessing needs more than the shapes of the weights"
+        if reason is None:
+            reads_in_parallel = True
+            with checkpoint_metadata_check(
+                weight_load_plan.checkpoint_load_device, replicated_group
+            ):
+                host_copy_bytes = _host_copy_bytes(
+                    model,
+                    weight_dir_list,
+                    loaded_keys_filter,
+                    param_names_mapping_fn,
+                    rehearsal,
+                )
+            weight_load_plan = weight_load_plan.reading_in_parallel(host_copy_bytes)
+        else:
+            logger.info(
+                "Reading %s through host memory: %s", model_cls.__name__, reason
+            )
+    bnb_quant_states = None
     if (
         not weight_load_plan.load_full_state_dict_on_device
         and use_fsdp
@@ -494,7 +873,8 @@ def maybe_load_fsdp_model(
             )
         )
     elif (
-        not weight_load_plan.load_full_state_dict_on_device
+        preconverted_state_dict is None
+        and not weight_load_plan.load_full_state_dict_on_device
         and not use_fsdp
         and weight_dir_list
         and weights_iterator is None
@@ -515,12 +895,30 @@ def maybe_load_fsdp_model(
         if weights_iterator is not None:
             weight_iterator = weights_iterator
         elif weight_load_plan.load_full_state_dict_on_device:
-            weight_iterator = safetensors_weights_iterator(
+            if reads_in_parallel:
+                if isinstance(model, BaseDiT) and not init_params.get("quant_config"):
+                    model.pack_weights()
+            read = partial(
+                safetensors_weights_iterator,
                 weight_dir_list,
-                key_filter=checkpoint_key_filter,
                 weight_load_plan=weight_load_plan,
                 load_group=None if use_fsdp else replicated_group,
+                target_dtype=target_dtype,
             )
+            if reads_in_parallel and rehearsal is not None:
+                weight_iterator = rehearsal.perform(
+                    preprocess_loaded_state_dict,
+                    lambda key_filter: read(key_filter=key_filter),
+                )
+                preprocess_loaded_state_dict = None
+            else:
+                weight_iterator = read(
+                    key_filter=(
+                        loaded_keys_filter
+                        if reads_in_parallel
+                        else checkpoint_key_filter
+                    )
+                )
         else:
             weight_iterator = safetensors_weights_iterator(
                 weight_dir_list,
@@ -528,6 +926,12 @@ def maybe_load_fsdp_model(
             )
         if preprocess_loaded_state_dict is not None:
             weight_iterator = preprocess_loaded_state_dict(weight_iterator)
+        if reads_in_parallel and weight_load_plan.load_full_state_dict_on_device:
+            weight_iterator = _returning_unused_memory(
+                weight_iterator,
+                _bytes_to_load(model),
+                weight_load_plan.checkpoint_load_device,
+            )
         if is_bnb_quantized:
             normal_weights, raw_quant_state = split_bitsandbytes_4bit_state(
                 weight_iterator
@@ -826,7 +1230,7 @@ def load_model_from_full_model_state_dict(
             param_names_mapping,
             valid_target_names=set(meta_sd.keys()),
             fused_tensor_factory=(None if host_spill is None else host_spill.tensor),
-            cast=_cast_device_tensor_as_read(meta_sd),
+            cast=_pack_device_tensors_as_read(meta_sd),
         )  # type: ignore
         if host_spill is not None:
             for name, tensor in custom_param_sd.items():

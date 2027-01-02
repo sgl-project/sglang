@@ -1479,10 +1479,10 @@ class CausalLingBotWorldTransformer3DModel(CausalWanTransformer3DModel):
             ]
         )
 
-    def post_load_weights(self) -> None:
-        super().post_load_weights()
+    def pack_weights(self) -> None:
         for block in self.blocks:
-            block.fuse_qkv_projection()
+            if block._can_fuse_qkv_projection():
+                block.repack_qkv_projection()
 
     def refresh_weight_derived_caches(self, *, weights_path: str | None) -> None:
         super().refresh_weight_derived_caches(weights_path=weights_path)

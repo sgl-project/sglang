@@ -1,6 +1,9 @@
+import copy
 import json
+import os
 import tempfile
 import unittest
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -13,6 +16,7 @@ from torch import nn
 
 from sglang.multimodal_gen.configs.models.encoders.qwen3 import Qwen3TextConfig
 from sglang.multimodal_gen.configs.models.encoders.t5 import T5Config
+from sglang.multimodal_gen.runtime.distributed import get_tp_group
 from sglang.multimodal_gen.runtime.layers.linear import (
     LinearBase,
     UnquantizedLinearMethod,
@@ -42,6 +46,8 @@ from sglang.multimodal_gen.runtime.layers.rotary_embedding.factory import _ROPE_
 from sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
+from sglang.multimodal_gen.runtime.loader import weight_destinations
+from sglang.multimodal_gen.runtime.loader.component_loaders import text_encoder_loader
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     ComponentCheckpointUnsupportedError,
     NativeComponentLoaderRequired,
@@ -58,12 +64,20 @@ from sglang.multimodal_gen.runtime.loader.quantization import (
     inspect_comfy_quant_markers,
     process_model_weights_after_loading,
 )
+from sglang.multimodal_gen.runtime.loader.weight_destinations import (
+    ReadInPlace,
+    plan_load,
+)
+from sglang.multimodal_gen.runtime.loader.weight_readers import parallel_safetensors
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     checkpoint_weights_iterator,
 )
 from sglang.multimodal_gen.runtime.models.encoders.base import (
     EncoderTensorParallelMixin,
     TextEncoder,
+)
+from sglang.multimodal_gen.runtime.models.encoders.gemma_3 import (
+    Gemma3ForConditionalGeneration,
 )
 from sglang.multimodal_gen.runtime.models.encoders.minimax_h3_qwen3vl import (
     MiniMaxH3ConditioningProjection,
@@ -74,49 +88,230 @@ from sglang.srt.layers.linear import LinearBase as SrtLinearBase
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("starts_on_cpu", [False, True])
-def test_encoder_load_copies_host_checkpoint_into_final_parameters(
-    tmp_path, single_process_model_parallel, starts_on_cpu
+@pytest.mark.parametrize(
+    "starts_on_cpu,direct_gpu,parallel_reader,tp_size",
+    [
+        (False, False, False, 1),
+        (True, False, False, 1),
+        (False, True, False, 1),
+        (False, True, True, 1),
+        (False, True, True, 2),
+        (False, False, None, 1),
+        (False, False, None, 2),
+    ],
+)
+def test_encoder_load_copies_checkpoint_into_final_parameters(
+    tmp_path,
+    monkeypatch,
+    single_process_model_parallel,
+    starts_on_cpu,
+    direct_gpu,
+    parallel_reader,
+    tp_size,
 ):
-    """GPU-resident encoders must not stage a second full GPU weight tensor."""
+    """GPU-resident encoders must not stage a second full GPU weight tensor;
+    a direct GPU load reads the checkpoint on the device and fills the same
+    parameters, which the parallel reader writes in place, also those of a split
+    encoder. Without any option, a load that costs no extra memory picks the parallel
+    reader, and only a weight that the encoder changes goes through the host. The
+    weights may be in several folders."""
+    automatic = parallel_reader is None
+    changed_weight = "encoder.final_layer_norm.weight"
+
+    def plan_all_but_one_weight(*args):
+        load = plan_load(*args)
+        name = changed_weight.removeprefix("encoder.")
+        if load.parts.pop(name, None):
+            load.others.add(name)
+        return load
+
+    monkeypatch.setattr(parallel_safetensors, "BOOKKEEPING_BYTES", -(64 << 20))
+    if automatic:
+        monkeypatch.delenv("SGLANG_DIFFUSION_PARALLEL_SAFETENSORS", raising=False)
+        monkeypatch.setattr(weight_destinations, "plan_load", plan_all_but_one_weight)
+    else:
+        monkeypatch.setenv(
+            "SGLANG_DIFFUSION_PARALLEL_SAFETENSORS", str(int(parallel_reader))
+        )
     hf_config = transformers.T5Config(
         vocab_size=64, d_model=32, d_kv=8, d_ff=64, num_layers=1, num_heads=4
     )
     reference = transformers.T5EncoderModel(hf_config)
     weights = {name: p.detach().clone() for name, p in reference.named_parameters()}
-    save_file(weights, tmp_path / "model.safetensors")
+    folders = {str(tmp_path / "shared"): "", str(tmp_path / "rest"): "encoder."}
+    for folder, prefix in folders.items():
+        os.mkdir(folder)
+        part = {
+            name.removeprefix(prefix): weight
+            for name, weight in weights.items()
+            if name.startswith("encoder.") == bool(prefix)
+        }
+        save_file(part, f"{folder}/model.safetensors")
+    monkeypatch.setattr(TextEncoderLoader, "weight_folders", lambda *args: folders)
     config = T5Config()
     config.update_model_arch(hf_config.to_dict())
     config.arch_config.architectures = ["T5EncoderModel"]
     read_weights = TextEncoderLoader._get_all_weights
+    tp_group = copy.copy(get_tp_group())
+    tp_group.world_size = tp_size
 
-    def check_checkpoint_device(self, *args, **kwargs):
-        for name, tensor in read_weights(self, *args, **kwargs):
-            assert tensor.device.type == "cpu"
-            torch.testing.assert_close(tensor, weights[name], rtol=0, atol=0)
+    def check_checkpoint_device(self, model, *args, **kwargs):
+        for name, tensor in read_weights(self, model, *args, **kwargs):
+            if parallel_reader or (automatic and name != changed_weight):
+                assert tensor.is_meta
+            else:
+                assert tensor.device.type == ("cuda" if direct_gpu else "cpu")
+                torch.testing.assert_close(
+                    tensor.cpu(), weights[name].to(tensor.dtype), rtol=0, atol=0
+                )
             yield name, tensor
 
-    with mock.patch.object(
-        TextEncoderLoader, "_get_all_weights", check_checkpoint_device
+    with (
+        mock.patch.object(
+            TextEncoderLoader, "_get_all_weights", check_checkpoint_device
+        ),
+        mock.patch.object(
+            text_encoder_loader, "get_folding_tp_group", return_value=tp_group
+        ),
     ):
         loaded = TextEncoderLoader().load_model(
             str(tmp_path),
             config,
-            SimpleNamespace(pipeline_config=None),
+            SimpleNamespace(
+                pipeline_config=None,
+                residency_mode=lambda component: None,
+                may_read_in_parallel=lambda component: automatic,
+            ),
             dtype="bf16",
             component_starts_on_cpu=starts_on_cpu,
+            direct_gpu_weight_loading=direct_gpu,
         )
     for name, parameter in loaded.named_parameters():
-        if ".qkv_proj." in name:
-            expected = torch.cat(
-                [weights[name.replace(".qkv_proj.", f".{part}.")] for part in "qkv"]
-            )
-        else:
-            expected = weights[name]
+        parts = "qkv" if ".qkv_proj." in name else ["qkv_proj"]
+        # rank 0 has the first part of each dimension that is split
+        kept = map(slice, (parameter.shape[0] // len(parts), *parameter.shape[1:]))
+        kept = tuple(kept)
+        expected = torch.cat(
+            [weights[name.replace(".qkv_proj.", f".{part}.")][kept] for part in parts]
+        )
         assert parameter.device.type == ("cpu" if starts_on_cpu else "cuda")
         torch.testing.assert_close(
             parameter.cpu(), expected.to(parameter.dtype), rtol=0, atol=0
         )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_only_plain_copies_are_read_in_place(tmp_path):
+    """A tensor that the encoder changes, turns or reads must keep its data, and so must
+    one that shares its destination or is joined with such a tensor. A copy that was not
+    planned must fail."""
+    values = torch.arange(16, dtype=torch.float32).view(4, 4)
+    halves = {f"fused.{part}": values[:2].clone() for part in range(2)}
+    shared = {f"shared.{part}": values.clone() for part in range(2)}
+    joined = {f"joined.{part}": values[:, :2].clone() for part in range(4)}
+    checkpoint = {"a_scalar": torch.ones(1), **halves, **shared, **joined} | {
+        name: values.clone()
+        for name in (
+            "changed",
+            "column",
+            "excluded",
+            "plain",
+            "read",
+            "split",
+            "turned",
+        )
+    }
+    params = {
+        name: torch.nn.Parameter(torch.zeros(4, 4, device="cuda"))
+        for name in ("changed", "fused", "plain", "shared", "split", "turned")
+    }
+    params["column"] = torch.nn.Parameter(torch.zeros(4, 8, device="cuda"))
+    params["joined"] = torch.nn.Parameter(torch.zeros(2, 4, 4, device="cuda"))
+
+    @torch.no_grad()
+    def load_weights(weights):
+        pieces = []
+        for name, weight in weights:
+            param = params.get(name.split(".")[0])
+            if name == "a_scalar":
+                weight.item()
+            elif name.startswith("fused"):
+                param[2 * int(name[-1]) :][:2].copy_(weight)
+            elif name == "changed":
+                param.copy_(weight + 1)
+            elif name == "column":
+                param[:, :4].copy_(weight)
+            elif name.startswith("joined"):
+                pieces.append(-weight if name == "joined.3" else weight)
+                if len(pieces) % 2 == 0:
+                    param[int(name[-1]) // 2].copy_(torch.cat(pieces[-2:], dim=1))
+            elif name == "read":
+                weight.tolist()
+            elif name == "shared.1":
+                param.copy_(weight * 2)
+            elif name == "split":
+                param[:2].copy_(weight[2:])
+            elif name == "turned":
+                param.copy_(weight.t())
+            else:
+                param.copy_(weight)
+
+    save_file(checkpoint, tmp_path / "model.safetensors")
+    files = [str(tmp_path / "model.safetensors")]
+    kept = checkpoint.keys() - {"excluded", "read"}
+    load = plan_load(load_weights, files, kept.__contains__, torch.float32)
+    assert {
+        name: [part.target.data_ptr() for part in parts]
+        for name, parts in load.parts.items()
+    } == {
+        "column": [params["column"].data_ptr()],
+        "fused.0": [params["fused"].data_ptr()],
+        "fused.1": [params["fused"][2:].data_ptr()],
+        "joined.0": [params["joined"].data_ptr()],
+        "joined.1": [params["joined"][0, :, 2:].data_ptr()],
+        "plain": [params["plain"].data_ptr()],
+        "split": [params["split"].data_ptr()],
+    }
+    assert load.others == kept - load.parts.keys()
+    assert not any(param.any() for param in params.values())
+    assert not plan_load(load_weights, files, checkpoint.__contains__, torch.half).parts
+    with ReadInPlace(None), pytest.raises(NotImplementedError, match="no data"):
+        load_weights([("plain", dict(load.tensors)["plain"])])
+
+
+def test_gemma3_does_not_collect_checkpoint_tensors():
+    """A direct GPU load would otherwise keep the language model on the device twice."""
+
+    class LanguageModel(nn.Module):
+        def load_weights(self, weights):
+            return {name for name, _ in weights}
+
+    model = Gemma3ForConditionalGeneration.__new__(Gemma3ForConditionalGeneration)
+    nn.Module.__init__(model)
+    model.language_model = LanguageModel()
+    model.vision_tower = nn.Linear(2, 2)
+    refs = []
+
+    def read_weights():
+        for name in (
+            "model.language_model.layers.0.weight",
+            "model.vision_tower.weight",
+            "model.language_model.layers.1.weight",
+            "model.language_model.layers.2.weight",
+            "model.language_model.layers.3.weight",
+        ):
+            # Each of the two loops may still hold its latest tensor.
+            assert sum(ref() is not None for ref in refs) <= 2
+            tensor = torch.ones(2, 2)
+            refs.append(weakref.ref(tensor))
+            yield name, tensor
+            del tensor
+
+    assert model.load_weights(read_weights()) == {
+        "vision_tower.weight",
+        *(f"language_model.layers.{layer}.weight" for layer in range(4)),
+    }
+    assert torch.equal(model.vision_tower.weight, torch.ones(2, 2))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -149,7 +344,9 @@ def test_offloaded_encoder_builds_resident_rope_cache(
             loaded = TextEncoderLoader().load_model(
                 str(tmp_path),
                 config,
-                SimpleNamespace(pipeline_config=None),
+                SimpleNamespace(
+                    pipeline_config=None, may_read_in_parallel=lambda component: False
+                ),
                 dtype="bf16",
                 component_starts_on_cpu=starts_on_cpu,
             )

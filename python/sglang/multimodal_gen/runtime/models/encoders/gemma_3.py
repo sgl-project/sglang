@@ -4,7 +4,7 @@
 # Adapted from sglang: python/sglang/srt/models/gemma3_causal.py
 
 import logging
-from typing import Any, Iterable, Optional, Set, Tuple
+from typing import Any, Iterable, Iterator, Optional, Set, Tuple
 
 import torch
 from torch import nn
@@ -758,11 +758,17 @@ class Gemma3ForConditionalGeneration(
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> Set[str]:
         loaded_params: Set[str] = set()
+        language_model_weights = self._load_vision_weights(weights, loaded_params)
+        lm_loaded = self.language_model.load_weights(language_model_weights)
+        loaded_params.update({f"language_model.{n}" for n in lm_loaded})
+        return loaded_params
+
+    def _load_vision_weights(
+        self,
+        weights: Iterable[Tuple[str, torch.Tensor]],
+        loaded_params: Set[str],
+    ) -> Iterator[Tuple[str, torch.Tensor]]:
         params_dict = dict(self.named_parameters())
-
-        # Separate weights
-        language_model_weights: list[tuple[str, torch.Tensor]] = []
-
         for name, loaded_weight in weights:
             # Handle prefix mapping if needed
             # HF weights might be "model.vision_tower...", "model.language_model..."
@@ -895,13 +901,7 @@ class Gemma3ForConditionalGeneration(
                 if suffix.startswith("model."):
                     suffix = suffix[len("model.") :]
 
-                language_model_weights.append((suffix, loaded_weight))
-
-        if language_model_weights:
-            lm_loaded = self.language_model.load_weights(language_model_weights)
-            loaded_params.update({f"language_model.{n}" for n in lm_loaded})
-
-        return loaded_params
+                yield suffix, loaded_weight
 
 
 EntryClass = Gemma3ForConditionalGeneration

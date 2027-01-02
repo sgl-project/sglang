@@ -2,6 +2,7 @@ import gc
 import os
 import re
 from collections.abc import Generator
+from contextlib import nullcontext
 
 import torch
 import transformers
@@ -9,6 +10,7 @@ from torch import nn
 from transformers import AutoConfig, PretrainedConfig
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.models import EncoderConfig
 from sglang.multimodal_gen.configs.models.encoders.minimax_h3_qwen3vl import (
     MiniMaxH3Qwen3VLConfig,
@@ -77,13 +79,19 @@ from sglang.multimodal_gen.runtime.loader.quantization import (
     resolve_comfy_checkpoint_quantization,
 )
 from sglang.multimodal_gen.runtime.loader.utils import (
+    _list_safetensors_files,
     checkpoint_bytes,
     get_param_names_mapping,
     initialize_model,
     keep_checkpoint_mapped,
     set_default_torch_dtype,
 )
+from sglang.multimodal_gen.runtime.loader.weight_destinations import (
+    KeyFilter,
+    ReadInPlace,
+)
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
+    check_safetensors_files,
     checkpoint_weights_iterator,
 )
 from sglang.multimodal_gen.runtime.loader.weights.hub import (
@@ -543,6 +551,13 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
             or component_name in server_args.component_quantizations
         )
 
+    def resolve_component_direct_gpu_loading(
+        self, server_args: ServerArgs, component_name: str
+    ) -> bool:
+        # load_weights copies each checkpoint tensor into its allocated
+        # parameter; a device-resident source only moves where that copy starts.
+        return server_args.should_direct_gpu_weight_load_component(component_name)
+
     def validate_component_weight_override(self, override: str) -> None:
         if names_gguf_checkpoint(override):
             if not current_platform.is_cuda():
@@ -586,23 +601,69 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
         adapter = NATIVE_LAYERWISE_ADAPTERS.get(type(model).__name__)
         return model if adapter is None else adapter(model)
 
+    def weight_folders(self, model_path: str) -> dict[str, str]:
+        """The folders with the weights of the encoder, each with the prefix that its
+        weight names get."""
+        return {model_path: ""}
+
     def _get_all_weights(
         self,
         model: EncoderTensorParallelMixin,
         model_path: str,
         to_cpu: bool,
+        in_place: ReadInPlace | None = None,
+    ) -> Generator[tuple[str, torch.Tensor], None, None]:
+        # With in_place, load_weights has to run inside it, because the weights that it
+        # only copies are read into place first and arrive here without data.
+        for folder, prefix in self.weight_folders(model_path).items():
+            for name, weight in self._get_folder_weights(
+                model, folder, prefix, to_cpu, in_place
+            ):
+                yield prefix + name, weight
+
+    def _get_folder_weights(
+        self,
+        model: EncoderTensorParallelMixin,
+        model_path: str,
+        prefix: str,
+        to_cpu: bool,
+        in_place: ReadInPlace | None,
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         def include_checkpoint_weight(name: str) -> bool:
             return not name.endswith(
                 ".comfy_quant"
-            ) and model.should_materialize_checkpoint_weight(name)
+            ) and model.should_materialize_checkpoint_weight(prefix + name)
 
-        yield from checkpoint_weights_iterator(
-            model_path,
-            to_cpu=to_cpu,
-            key_filter=include_checkpoint_weight,
-            index_file=SAFE_WEIGHTS_INDEX_NAME,
+        def read(
+            key_filter: KeyFilter,
+        ) -> Generator[tuple[str, torch.Tensor], None, None]:
+            return checkpoint_weights_iterator(
+                model_path,
+                to_cpu=to_cpu,
+                key_filter=key_filter,
+                index_file=SAFE_WEIGHTS_INDEX_NAME,
+            )
+
+        files = []
+        if in_place is not None:
+            files = _list_safetensors_files(
+                model_path,
+                index_file=SAFE_WEIGHTS_INDEX_NAME,
+                key_filter=include_checkpoint_weight,
+            )
+        if not files:
+            yield from read(include_checkpoint_weight)
+            return
+        check_safetensors_files(files)
+        load = in_place.read(
+            lambda weights: model.load_weights(
+                (prefix + name, weight) for name, weight in weights
+            ),
+            files,
+            include_checkpoint_weight,
+            torch.get_default_dtype(),
         )
+        yield from load.weights(read)
 
     def load_customized(
         self,
@@ -663,6 +724,9 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
                 encoder_dtype,
                 component_starts_on_cpu=component_starts_on_cpu,
                 component_name=component_name,
+                direct_gpu_weight_loading=self.resolve_component_direct_gpu_loading(
+                    server_args, component_name
+                ),
             )
         except ComponentCheckpointUnsupportedError:
             raise
@@ -731,9 +795,15 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
         dtype: str = "fp16",
         component_starts_on_cpu: bool | None = None,
         component_name: str = "text_encoder",
+        direct_gpu_weight_loading: bool = False,
     ):
         local_torch_device = get_local_torch_device()
         quant_config = model_config.quant_config
+        if direct_gpu_weight_loading and quant_config is not None:
+            raise ComponentCheckpointUnsupportedError(
+                f"Direct GPU weight loading of {component_name!r} supports only "
+                "unquantized checkpoints"
+            )
         param_dtype = PRECISION_TO_TYPE[dtype]
         if quant_config is not None:
             if param_dtype not in quant_config.get_supported_act_dtypes():
@@ -848,6 +918,32 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
             if keep_mapping:
                 model._keep_checkpoint_mapping = True
 
+            reads_in_parallel = (
+                not component_starts_on_cpu
+                and quant_config is None
+                and (
+                    server_args.may_read_in_parallel(component_name)
+                    or (
+                        direct_gpu_weight_loading
+                        and bool(envs.SGLANG_DIFFUSION_PARALLEL_SAFETENSORS)
+                    )
+                )
+            )
+            if direct_gpu_weight_loading and encoder_tp_group.world_size > 1:
+                # a mapped file lets each rank read only its own slices
+                if not reads_in_parallel:
+                    logger.info(
+                        "Loading %r through host memory, since its weights are split "
+                        "across %d GPUs",
+                        component_name,
+                        encoder_tp_group.world_size,
+                    )
+                direct_gpu_weight_loading = False
+            in_place = (
+                ReadInPlace(encoder_tp_group.device_group)
+                if reads_in_parallel
+                else None
+            )
             weights_to_load = {name for name, _ in model.named_parameters()}
             if isinstance(quant_config, GGUFConfig):
                 checkpoint_weights = gguf_weights_iterator(
@@ -856,15 +952,18 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
                     key_filter=model.should_materialize_checkpoint_weight,
                 )
             else:
-                # copy into the allocated parameters without a second GPU weight tensor
+                # Host reads copy into the allocated parameters without a second
+                # GPU weight tensor; direct reads keep only the tensors in flight.
                 checkpoint_weights = self._get_all_weights(
                     model,
                     model_path,
-                    to_cpu=True,
+                    to_cpu=component_starts_on_cpu or not direct_gpu_weight_loading,
+                    in_place=in_place,
                 )
             if isinstance(quant_config, QuantoInt8Config):
                 checkpoint_weights = normalize_quanto_int8_weights(checkpoint_weights)
-            loaded_weights = model.load_weights(checkpoint_weights)
+            with in_place or nullcontext():
+                loaded_weights = model.load_weights(checkpoint_weights)
             self.validate_checkpoint_keys(
                 weights_to_load - loaded_weights, [], component_name
             )

@@ -31,12 +31,14 @@ def replicated_load_group(
 
     In a monolithic single-node server every rank builds the same pipeline in
     the same order, so a component that is not FSDP-sharded is read whole by
-    each of them. Callers pass only loads that every rank performs.
+    each of them. Pipeline stages load different blocks and have no such group.
+    Callers pass only loads that every rank performs.
     """
     if (
         not envs.SGLANG_DIFFUSION_REPLICATED_WEIGHT_COPY
         or device.type != "cuda"
         or server_args.nnodes != 1
+        or server_args.pp_size != 1
         or server_args.disagg_role != RoleType.MONOLITHIC
         or not dist.is_initialized()
         or dist.get_world_size() < 2
