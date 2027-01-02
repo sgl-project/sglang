@@ -10,10 +10,19 @@ import torch.nn.functional as F
 from sglang.kernels.ops.diffusion import (
     FUSED_GATE_RMSNORM,
     BitExactFusionGate,
+    can_use_ideogram_qkv_qknorm_rope,
+    can_use_ideogram_rmsnorm_scale,
+    can_use_ideogram_rmsnorm_tanh_residual,
+    can_use_ideogram_rmsnorm_tanh_residual_rmsnorm_scale,
+    fused_packed_silu_mul_bitexact,
     fused_rmsnorm_scale,
     fused_rmsnorm_tanh_residual,
     fused_rope_rotate_half_bitexact,
     fused_silu_mul_bitexact,
+    ideogram_qkv_qknorm_rope_bitexact,
+    ideogram_rmsnorm_scale_bitexact,
+    ideogram_rmsnorm_tanh_residual_bitexact,
+    ideogram_rmsnorm_tanh_residual_rmsnorm_scale_bitexact,
     modulate_scale_shift,
     residual_gate_add,
     tensors_equal,
@@ -45,6 +54,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
@@ -54,6 +64,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.weight_only_fp8 import (
     WeightOnlyFP8Linear,
     WeightOnlyFP8MergedColumnParallelLinear,
     WeightOnlyFP8RowParallelLinear,
+    _maybe_promote_fp8_weight,
 )
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     Qwen3VLTextRotaryEmbedding,
@@ -456,10 +467,27 @@ class Ideogram4Attention(nn.Module):
         qkv = self.qkv(x).view(
             batch_size, seq_len, 3, self.local_num_heads, self.head_dim
         )
-        q, k, v = qkv.unbind(dim=2)
-        q = self.norm_q(q)
-        k = self.norm_k(k)
-        q, k = _ideogram_rope(q, k, cos, sin)
+        if (
+            _is_cuda
+            and not torch.compiler.is_compiling()
+            and self.norm_q.eps == self.norm_k.eps
+            and can_use_ideogram_qkv_qknorm_rope(
+                qkv, self.norm_q.weight, self.norm_k.weight, cos, sin
+            )
+        ):
+            q, k, v = ideogram_qkv_qknorm_rope_bitexact(
+                qkv,
+                self.norm_q.weight,
+                self.norm_k.weight,
+                cos,
+                sin,
+                self.norm_q.eps,
+            )
+        else:
+            q, k, v = qkv.unbind(dim=2)
+            q = self.norm_q(q)
+            k = self.norm_k(k)
+            q, k = _ideogram_rope(q, k, cos, sin)
         out = self.attn(q, k, v, attn_mask=attn_mask, attn_mask_meta=attn_mask_meta)
         out = out.reshape(batch_size, seq_len, self.local_num_heads * self.head_dim)
         return self.o(out)
@@ -501,8 +529,93 @@ class Ideogram4MLP(nn.Module):
             gather_output=False,
             use_weight_only_fp8_linears=use_weight_only_fp8_linears,
         )
+        self._w13_packed: torch.Tensor | None = None
+
+    @staticmethod
+    def _is_plain_bf16_linear(mod: nn.Module) -> bool:
+        mod_type = type(mod)
+        if mod_type in (Ideogram4QuantizedLinear, Ideogram4ColumnParallelLinear):
+            if getattr(mod, "gather_output", False):
+                return False
+            if not isinstance(
+                getattr(mod, "quant_method", None), UnquantizedLinearMethod
+            ):
+                return False
+        elif mod_type in (WeightOnlyFP8Linear, WeightOnlyFP8ColumnParallelLinear):
+            if getattr(mod, "gather_output", False):
+                return False
+            if getattr(mod, "enable_fused_w8a8", False):
+                return False
+        else:
+            return False
+        if getattr(mod, "bias", None) is not None:
+            return False
+        w = getattr(mod, "weight", None)
+        return (
+            w is not None
+            and type(w.data) is torch.Tensor
+            and w.is_cuda
+            and w.dtype is torch.bfloat16
+            and w.ndim == 2
+            and w.is_contiguous()
+            and not getattr(w, "_sglang_layerwise_offloaded", False)
+        )
+
+    def _get_packed_w13(self, x: torch.Tensor) -> torch.Tensor | None:
+        if (
+            not _is_cuda
+            or torch.compiler.is_compiling()
+            or not x.is_cuda
+            or x.dtype is not torch.bfloat16
+            or x.ndim != 3
+        ):
+            return None
+        w1, w3 = self.w1, self.w3
+        # Promote weight-only FP8 weights to BF16 once before attempting packing.
+        for mod in (w1, w3):
+            if type(mod) in (
+                WeightOnlyFP8Linear,
+                WeightOnlyFP8ColumnParallelLinear,
+            ) and not getattr(mod, "_fp8_dequant_decided", False):
+                _maybe_promote_fp8_weight(mod, x_dtype=x.dtype)
+        if not (self._is_plain_bf16_linear(w1) and self._is_plain_bf16_linear(w3)):
+            self._w13_packed = None
+            return None
+        w1_w, w3_w = w1.weight, w3.weight
+        if (
+            w1_w.shape != w3_w.shape
+            or w1_w.device != x.device
+            or w3_w.device != x.device
+        ):
+            self._w13_packed = None
+            return None
+        packed = self._w13_packed
+        if (
+            packed is not None
+            and packed.device == x.device
+            and packed.dtype is torch.bfloat16
+            and packed.shape == (2 * w1_w.shape[0], w1_w.shape[1])
+            and w1_w.data_ptr() == packed.data_ptr()
+            and w3_w.data_ptr() == packed.data_ptr() + w1_w.nbytes
+        ):
+            return packed
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        # Share a single contiguous [2 * H, D] backing buffer between w1 and w3
+        # so zero extra VRAM is kept and in-place live weight updates reflect
+        # directly in w13 without invalidating captured CUDA graphs.
+        packed = torch.cat((w1_w.detach(), w3_w.detach()), dim=0).contiguous()
+        h = w1_w.shape[0]
+        w1_w.data = packed[:h]
+        w3_w.data = packed[h:]
+        self._w13_packed = packed
+        return packed
 
     def forward(self, x):
+        w13 = self._get_packed_w13(x)
+        if w13 is not None:
+            w13_out = F.linear(x, w13)
+            return self.w2(fused_packed_silu_mul_bitexact(w13_out))
         return self.w2(_ideogram_swiglu(self.w1(x), self.w3(x)))
 
 
@@ -512,7 +625,7 @@ def _norm_scale(
     norm: Ideogram4RMSNorm,
     enable_fused: bool,
 ) -> torch.Tensor:
-    """``RMSNorm(x) * (1 + scale)``, fused at high quality."""
+    """``RMSNorm(x) * (1 + scale)``."""
     if enable_fused:
         y = fused_rmsnorm_scale(
             x,
@@ -522,6 +635,12 @@ def _norm_scale(
         )
         if y is not None:
             return y
+    if (
+        _is_cuda
+        and not torch.compiler.is_compiling()
+        and can_use_ideogram_rmsnorm_scale(x, norm.weight, scale)
+    ):
+        return ideogram_rmsnorm_scale_bitexact(x, norm.weight, scale, norm.eps)
     if (
         not torch.compiler.is_compiling()
         and x.is_cuda
@@ -546,7 +665,7 @@ def _gate_residual(
     norm: Ideogram4RMSNorm,
     enable_fused: bool,
 ) -> torch.Tensor:
-    """``residual + tanh(gate) * RMSNorm(x)``, fused at high quality."""
+    """``residual + tanh(gate) * RMSNorm(x)``."""
     if enable_fused:
         y = fused_rmsnorm_tanh_residual(
             x,
@@ -557,6 +676,14 @@ def _gate_residual(
         )
         if y is not None:
             return y
+    if (
+        _is_cuda
+        and not torch.compiler.is_compiling()
+        and can_use_ideogram_rmsnorm_tanh_residual(x, gate, residual, norm.weight)
+    ):
+        return ideogram_rmsnorm_tanh_residual_bitexact(
+            x, gate, residual, norm.weight, norm.eps
+        )
     normed = norm(x)
     tanh_gate = torch.tanh(gate)
     if (
@@ -566,6 +693,38 @@ def _gate_residual(
     ):
         return residual_gate_add(residual, normed, tanh_gate)
     return residual + tanh_gate * normed
+
+
+def _gate_residual_norm_scale(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    residual: torch.Tensor,
+    norm: Ideogram4RMSNorm,
+    next_norm: Ideogram4RMSNorm,
+    next_scale: torch.Tensor,
+    enable_fused: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fuse ``y = residual + tanh(gate) * RMSNorm(x)`` with ``RMSNorm(y) * (1 + next_scale)``."""
+    if (
+        not enable_fused
+        and _is_cuda
+        and not torch.compiler.is_compiling()
+        and can_use_ideogram_rmsnorm_tanh_residual_rmsnorm_scale(
+            x, gate, residual, norm.weight, next_norm.weight, next_scale
+        )
+    ):
+        return ideogram_rmsnorm_tanh_residual_rmsnorm_scale_bitexact(
+            x,
+            gate,
+            residual,
+            norm.weight,
+            next_norm.weight,
+            next_scale,
+            norm.eps,
+            next_norm.eps,
+        )
+    y = _gate_residual(x, gate, residual, norm, enable_fused)
+    return y, _norm_scale(y, next_scale, next_norm, enable_fused)
 
 
 class Ideogram4TransformerBlock(nn.Module):
@@ -618,24 +777,61 @@ class Ideogram4TransformerBlock(nn.Module):
             use_weight_only_fp8_linears=use_weight_only_fp8_linears,
         )
 
-    def forward(self, x, cos, sin, adaln_input, attn_mask, attn_mask_meta):
-        scale_msa, gate_msa, scale_mlp, gate_mlp = self.adaln_modulation(
-            adaln_input
-        ).chunk(4, dim=-1)
+    def forward(
+        self,
+        x,
+        cos,
+        sin,
+        adaln_input,
+        attn_mask,
+        attn_mask_meta,
+        *,
+        precomputed_attn_in: torch.Tensor | None = None,
+        precomputed_mods: tuple[torch.Tensor, ...] | None = None,
+        next_norm1: Ideogram4RMSNorm | None = None,
+        next_scale_msa: torch.Tensor | None = None,
+    ):
+        if precomputed_mods is not None:
+            scale_msa, gate_msa, scale_mlp, gate_mlp = precomputed_mods
+        else:
+            scale_msa, gate_msa, scale_mlp, gate_mlp = self.adaln_modulation(
+                adaln_input
+            ).chunk(4, dim=-1)
         enable_fused = (
             FUSED_GATE_RMSNORM.is_enabled(self) and not torch.compiler.is_compiling()
         )
+        attn_in = (
+            precomputed_attn_in
+            if precomputed_attn_in is not None
+            else _norm_scale(x, scale_msa, self.attention_norm1, enable_fused)
+        )
         attn_out = self.attention(
-            _norm_scale(x, scale_msa, self.attention_norm1, enable_fused),
+            attn_in,
             cos=cos,
             sin=sin,
             attn_mask=attn_mask,
             attn_mask_meta=attn_mask_meta,
         )
-        x = _gate_residual(attn_out, gate_msa, x, self.attention_norm2, enable_fused)
-        ffn_out = self.feed_forward(
-            _norm_scale(x, scale_mlp, self.ffn_norm1, enable_fused)
+        x, ffn_in = _gate_residual_norm_scale(
+            attn_out,
+            gate_msa,
+            x,
+            self.attention_norm2,
+            self.ffn_norm1,
+            scale_mlp,
+            enable_fused,
         )
+        ffn_out = self.feed_forward(ffn_in)
+        if next_norm1 is not None and next_scale_msa is not None:
+            return _gate_residual_norm_scale(
+                ffn_out,
+                gate_mlp,
+                x,
+                self.ffn_norm2,
+                next_norm1,
+                next_scale_msa,
+                enable_fused,
+            )
         return _gate_residual(ffn_out, gate_mlp, x, self.ffn_norm2, enable_fused)
 
 
@@ -924,15 +1120,72 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         # ideogram uses -1 padding; varlen meta enables fa packed attention
         if shard is None and attn_mask_meta is None:
             attn_mask_meta = build_varlen_mask_meta(attn_mask)
-        for layer in self.layers:
-            h = layer(
-                h,
-                cos=cos,
-                sin=sin,
-                adaln_input=adaln_input,
-                attn_mask=attn_mask,
-                attn_mask_meta=attn_mask_meta,
+        num_layers = len(self.layers)
+        can_chain_layers = (
+            _is_cuda
+            and num_layers > 1
+            and not torch.compiler.is_compiling()
+            and h.is_cuda
+            and h.dtype is torch.bfloat16
+            and all(
+                type(layer) is Ideogram4TransformerBlock
+                and not layer._forward_hooks
+                and not layer._forward_pre_hooks
+                and not FUSED_GATE_RMSNORM.is_enabled(layer)
+                and type(layer.attention_norm1.weight.data) is torch.Tensor
+                and layer.attention_norm1.weight.is_cuda
+                and not getattr(
+                    layer.attention_norm1.weight, "_sglang_layerwise_offloaded", False
+                )
+                and not getattr(
+                    layer.adaln_modulation.weight, "_sglang_layerwise_offloaded", False
+                )
+                for layer in self.layers
             )
+        )
+        if can_chain_layers:
+            mods = self.layers[0].adaln_modulation(adaln_input).chunk(4, dim=-1)
+            attn_in: torch.Tensor | None = None
+            for i, layer in enumerate(self.layers):
+                if i + 1 < num_layers:
+                    next_layer = self.layers[i + 1]
+                    next_mods = next_layer.adaln_modulation(adaln_input).chunk(
+                        4, dim=-1
+                    )
+                    h, attn_in = layer(
+                        h,
+                        cos=cos,
+                        sin=sin,
+                        adaln_input=adaln_input,
+                        attn_mask=attn_mask,
+                        attn_mask_meta=attn_mask_meta,
+                        precomputed_attn_in=attn_in,
+                        precomputed_mods=mods,
+                        next_norm1=next_layer.attention_norm1,
+                        next_scale_msa=next_mods[0],
+                    )
+                    mods = next_mods
+                else:
+                    h = layer(
+                        h,
+                        cos=cos,
+                        sin=sin,
+                        adaln_input=adaln_input,
+                        attn_mask=attn_mask,
+                        attn_mask_meta=attn_mask_meta,
+                        precomputed_attn_in=attn_in,
+                        precomputed_mods=mods,
+                    )
+        else:
+            for layer in self.layers:
+                h = layer(
+                    h,
+                    cos=cos,
+                    sin=sin,
+                    adaln_input=adaln_input,
+                    attn_mask=attn_mask,
+                    attn_mask_meta=attn_mask_meta,
+                )
         out = self.final_layer(h, c=adaln_input)
         if shard is not None:
             out = (

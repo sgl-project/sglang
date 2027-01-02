@@ -58,6 +58,30 @@ _EXPORTS: dict[str, str] = {
     "flux2_gated_resnorm_raw": "norm.flux2_gated_resnorm_jit",
     "qwen21_gated_resnorm_output_only_raw": "norm.flux2_gated_resnorm_jit",
     "qwen21_gated_resnorm_raw": "norm.flux2_gated_resnorm_jit",
+    "can_use_ideogram_qkv_qknorm_rope": "norm.ideogram_fusions_jit",
+    "can_use_ideogram_rmsnorm_scale": "norm.ideogram_fusions_jit",
+    "can_use_ideogram_rmsnorm_tanh_residual": "norm.ideogram_fusions_jit",
+    "can_use_ideogram_rmsnorm_tanh_residual_rmsnorm_scale": "norm.ideogram_fusions_jit",
+    "ideogram_qkv_qknorm_rope_bitexact": "norm.ideogram_fusions_jit",
+    "ideogram_rmsnorm_scale_bitexact": "norm.ideogram_fusions_jit",
+    "ideogram_rmsnorm_tanh_residual_bitexact": "norm.ideogram_fusions_jit",
+    "ideogram_rmsnorm_tanh_residual_rmsnorm_scale_bitexact": "norm.ideogram_fusions_jit",
+    "can_use_longcat_gated_resnorm": "norm.longcat_gated_resnorm_jit",
+    "longcat_gated_resnorm_raw": "norm.longcat_gated_resnorm_jit",
+    "warmup_longcat_gated_resnorm": "norm.longcat_gated_resnorm_jit",
+    "can_use_ernie_gated_resnorm": "norm.ernie_gated_resnorm_jit",
+    "ernie_gated_resnorm_raw": "norm.ernie_gated_resnorm_jit",
+    "ernie_norm_modulate_raw": "norm.ernie_gated_resnorm_jit",
+    "warmup_ernie_gated_resnorm": "norm.ernie_gated_resnorm_jit",
+    "can_use_ming_adaln_prep": "norm.ming_hopper_fusions_jit",
+    "can_use_ming_qkv_qknorm_rope": "norm.ming_hopper_fusions_jit",
+    "can_use_ming_rmsnorm_scale": "norm.ming_hopper_fusions_jit",
+    "can_use_ming_transition": "norm.ming_hopper_fusions_jit",
+    "ming_adaln_prep": "norm.ming_hopper_fusions_jit",
+    "ming_qkv_qknorm_rope": "norm.ming_hopper_fusions_jit",
+    "ming_rmsnorm_res": "norm.ming_hopper_fusions_jit",
+    "ming_rmsnorm_res_norm_scale": "norm.ming_hopper_fusions_jit",
+    "ming_rmsnorm_scale": "norm.ming_hopper_fusions_jit",
     "can_defer_moss_gated_residual": "norm.moss_image_fusions_jit",
     "can_use_moss_gated_resnorm": "norm.moss_image_fusions_jit",
     "can_use_moss_norm_modulate": "norm.moss_image_fusions_jit",
@@ -381,6 +405,16 @@ _EXPORTS: dict[str, str] = {
     "FUSED_LINEAR_GELU": "sites.fused_linear_gelu_site",
     "can_use_linear_gelu": "sites.fused_linear_gelu_site",
     "fused_linear_gelu_tanh": "sites.fused_linear_gelu_site",
+    "ERNIE_FUSED_GEGLU": "sites.ernie_fused_geglu_site",
+    "can_use_ernie_fused_geglu": "sites.ernie_fused_geglu_site",
+    "ernie_fused_linear_geglu": "sites.ernie_fused_geglu_site",
+    "sync_moss_sm90_situ_weights": "sites.moss_image_sm90_site",
+    "try_moss_sm90_paired_fa3_attention": "sites.moss_image_sm90_site",
+    "try_moss_sm90_quack_situ": "sites.moss_image_sm90_site",
+    "try_run_joy_sm90_double_blocks": "sites.joy_image_sm90_site",
+    "try_longcat_sm90_joint_attn": "sites.longcat_sm90_site",
+    "try_longcat_sm90_linear_gelu": "sites.longcat_sm90_site",
+    "try_longcat_sm90_single_block_body": "sites.longcat_sm90_site",
     "FUSED_LINEAR_SWIGLU": "sites.fused_linear_swiglu_site",
     "can_use_linear_swiglu": "sites.fused_linear_swiglu_site",
     "fused_linear_swiglu": "sites.fused_linear_swiglu_site",
@@ -392,16 +426,32 @@ _EXPORTS: dict[str, str] = {
     "try_gated_residual": "sites.gated_residual_site",
     "HUNYUAN_QKNORM": "sites.hunyuan_qknorm_site",
     "try_hunyuan_qknorm": "sites.hunyuan_qknorm_site",
+    "try_hunyuan_sm90_mlp_gelu": "sites.hunyuan_sm90_site",
+    "try_run_hunyuan_sm90_double_blocks": "sites.hunyuan_sm90_site",
+    "try_run_hunyuan_sm90_single_blocks": "sites.hunyuan_sm90_site",
     "LINGBOT_VIDEO_RMSNORM": "sites.lingbot_video_rmsnorm_site",
     "try_lingbot_video_rmsnorm": "sites.lingbot_video_rmsnorm_site",
     "LTX2_QKNORM_SPLIT_ROPE": "sites.ltx2_qknorm_split_rope_site",
     "LTX2_RMS_NORM_MODULATE": "sites.ltx2_rmsnorm_modulate_site",
+    "LTX2_SM90_QUACK_FUSIONS": "sites.ltx2_sm90_quack_site",
+    "can_use_ltx2_sm90_quack_linear_gelu": "sites.ltx2_sm90_quack_site",
+    "ltx2_sm90_quack_gemm": "sites.ltx2_sm90_quack_site",
+    "ltx2_sm90_quack_linear_gelu": "sites.ltx2_sm90_quack_site",
+    "select_ltx2_sm90_quack_down_kind": "sites.ltx2_sm90_quack_site",
+    "select_ltx2_sm90_quack_packed_qkv_kind": "sites.ltx2_sm90_quack_site",
+    "select_ltx2_sm90_quack_proj_kind": "sites.ltx2_sm90_quack_site",
+    "unwrap_ltx2_sm90_linear_params": "sites.ltx2_sm90_quack_site",
     "fused_ltx2_rms_norm_modulate": "sites.ltx2_rmsnorm_modulate_site",
     "MINIMAX_H3_NORM_MODULATE": "sites.minimax_h3_norm_modulate_site",
     "NVFP4_BIAS_GELU": "sites.nvfp4_bias_gelu_site",
     "QWEN_IMAGE_ADDED_QKV": "sites.qwen_image_added_qkv_site",
     "QWEN_IMAGE_SM90_TAIL_ATTN": "sites.qwen_image_sm90_tail_attn_site",
     "SANA_VIDEO_LINEAR_ATTENTION": "sites.sana_video_linear_attention_site",
+    "is_sensenova_sm90_lossless_active": "sites.sensenova_sm90_site",
+    "sensenova_sm90_lossless_scope": "sites.sensenova_sm90_site",
+    "try_sensenova_sm90_fa3_attention": "sites.sensenova_sm90_site",
+    "try_sensenova_sm90_packed_qkv": "sites.sensenova_sm90_site",
+    "try_sensenova_sm90_quack_swiglu": "sites.sensenova_sm90_site",
     "try_sana_video_linear_attention": "sites.sana_video_linear_attention_site",
     "SANA_VIDEO2_SOFTMAX_ATTENTION": "sites.sana_video2_softmax_attention_site",
     "try_sana_video2_softmax_attention": "sites.sana_video2_softmax_attention_site",
@@ -712,6 +762,52 @@ _register(
 )
 _register("moss_norm_modulate_raw", KernelBackend.JIT, op="moss_norm_modulate")
 _register("moss_qk_rmsnorm_rope_raw", KernelBackend.JIT, op="moss_qk_rmsnorm_rope")
+_register(
+    "ideogram_qkv_qknorm_rope_bitexact",
+    KernelBackend.JIT,
+    op="ideogram_qkv_qknorm_rope",
+)
+_register(
+    "ideogram_rmsnorm_scale_bitexact",
+    KernelBackend.JIT,
+    op="ideogram_rmsnorm_scale",
+)
+_register(
+    "ideogram_rmsnorm_tanh_residual_bitexact",
+    KernelBackend.JIT,
+    op="ideogram_rmsnorm_tanh_residual",
+)
+_register(
+    "ideogram_rmsnorm_tanh_residual_rmsnorm_scale_bitexact",
+    KernelBackend.JIT,
+    op="ideogram_rmsnorm_tanh_residual_rmsnorm_scale",
+)
+_register(
+    "longcat_gated_resnorm_raw",
+    KernelBackend.JIT,
+    spec.CUDA_SM90_PLUS,
+    op="longcat_gated_resnorm",
+)
+_register(
+    "ernie_gated_resnorm_raw",
+    KernelBackend.JIT,
+    spec.CUDA_SM90_PLUS,
+    op="ernie_gated_resnorm",
+)
+_register(
+    "ernie_norm_modulate_raw",
+    KernelBackend.JIT,
+    spec.CUDA_SM90_PLUS,
+    op="ernie_norm_modulate",
+)
+for _symbol in (
+    "ming_qkv_qknorm_rope",
+    "ming_adaln_prep",
+    "ming_rmsnorm_scale",
+    "ming_rmsnorm_res_norm_scale",
+    "ming_rmsnorm_res",
+):
+    _register(_symbol, KernelBackend.JIT, spec.CUDA_SM90_PLUS)
 _register("pixel_norm_silu", KernelBackend.TRITON)
 _register("vdn_delta_factors", KernelBackend.JIT)
 for _symbol in (

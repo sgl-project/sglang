@@ -53,6 +53,10 @@ def activation_module(dtype: torch.dtype, *, fast_math: bool) -> Module:
                 f"ActivationKernel<{args}>::run_unary_activation",
             ),
             (
+                "build_activation_rounding_table",
+                f"ActivationKernel<{args}>::build_activation_rounding_table",
+            ),
+            (
                 "build_silu_rounding_table",
                 f"ActivationKernel<{args}>::build_silu_rounding_table",
             ),
@@ -80,17 +84,23 @@ def _silu_rounding_table_supported(device_index: int) -> bool:
     )
 
 
-_silu_rounding_tables: dict[tuple[torch.dtype, int], torch.Tensor] = {}
+_activation_rounding_tables: dict[tuple[str, torch.dtype, int], torch.Tensor] = {}
 
 
-def _silu_rounding_table(input: torch.Tensor) -> torch.Tensor | None:
-    """Every 16-bit input's rounded SiLU for the rounding kernels, or None where
-    the table kernel does not apply (also before a table exists under graph
+def _activation_rounding_table(
+    input: torch.Tensor, op_name: str = "silu"
+) -> torch.Tensor | None:
+    """Every 16-bit input's rounded activation for the rounding kernels, or None
+    where the table kernel does not apply (also before a table exists under graph
     capture, which must not allocate it)."""
-    if input.dtype not in (torch.bfloat16, torch.float16) or not input.is_cuda:
+    if (
+        op_name not in SUPPORTED_ACTIVATIONS
+        or input.dtype not in (torch.bfloat16, torch.float16)
+        or not input.is_cuda
+    ):
         return None
-    key = (input.dtype, input.device.index)
-    table = _silu_rounding_tables.get(key)
+    key = (op_name, input.dtype, input.device.index)
+    table = _activation_rounding_tables.get(key)
     if table is not None:
         return table
     if (
@@ -99,9 +109,15 @@ def _silu_rounding_table(input: torch.Tensor) -> torch.Tensor | None:
     ):
         return None
     table = torch.empty(1 << 16, dtype=input.dtype, device=input.device)
-    activation_module(input.dtype, fast_math=False).build_silu_rounding_table(table)
-    _silu_rounding_tables[key] = table
+    activation_module(input.dtype, fast_math=False).build_activation_rounding_table(
+        table, op_name
+    )
+    _activation_rounding_tables[key] = table
     return table
+
+
+def _silu_rounding_table(input: torch.Tensor) -> torch.Tensor | None:
+    return _activation_rounding_table(input, "silu")
 
 
 SUPPORTED_ACTIVATIONS = {"silu", "gelu", "gelu_tanh"}
@@ -129,7 +145,9 @@ def _run_activation_with_rounding_inplace(
     input_2d = input.view(-1, hidden_size * 2)
     out_2d = out.view(-1, hidden_size)
     table = (
-        _silu_rounding_table(input) if op_name == "silu" and not clamp_limit else None
+        _activation_rounding_table(input, op_name)
+        if op_name in SUPPORTED_ACTIVATIONS and not clamp_limit
+        else None
     )
     if table is not None:
         module.run_silu_and_mul_rounded_table_out(input_2d, out_2d, table)

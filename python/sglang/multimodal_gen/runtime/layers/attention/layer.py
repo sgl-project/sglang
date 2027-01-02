@@ -518,12 +518,19 @@ def build_varlen_mask_meta(
     cu_seqlens = torch.zeros(bs + 1, dtype=torch.int32, device=key_mask.device)
     cu_seqlens[1:] = torch.cumsum(valid_lens, dim=0)
     inv_indices = build_inv_indices(indices, bs * seq)
+    contiguous_span: tuple[int, int] | None = None
+    n_valid = int(indices.shape[0])
+    if bs == 1 and 0 < n_valid < seq:
+        first, last = torch.stack((indices[0], indices[-1])).tolist()
+        if last - first + 1 == n_valid:
+            contiguous_span = (int(first), int(last) + 1)
 
     return {
         "cu_seqlens": cu_seqlens,
         "indices": indices,
         "inv_indices": inv_indices,
         "max_seqlen": seq,  # upper bound; FA varlen uses cu_seqlens for actual ranges
+        "contiguous_span": contiguous_span,
     }
 
 
@@ -599,13 +606,48 @@ def build_varlen_mask_meta_from_ranges(
         indices = torch.empty((0,), dtype=torch.long, device=device)
     inv_indices = build_inv_indices(indices, bs * max_seqlen)
 
+    contiguous_span: tuple[int, int] | None = None
+    if bs == 1 and len(range_values[0]) == 1:
+        start, end = range_values[0][0]
+        if 0 < end - start < max_seqlen:
+            contiguous_span = (start, end)
+
     return {
         "cu_seqlens": cu_seqlens,
         "cu_seqlens_host": cu_seqlens_host,
         "indices": indices,
         "inv_indices": inv_indices,
         "max_seqlen": max_seqlen,
+        "contiguous_span": contiguous_span,
     }
+
+
+def _pack_qkv_for_varlen(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    meta: dict,
+    bs: int,
+    seq: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return packed Q/K/V, using a zero-copy slice when valid tokens form one
+    contiguous span for ``bs == 1``."""
+    indices = meta["indices"]
+    n_valid = indices.shape[0]
+    if n_valid == bs * seq:
+        return q, k, v
+    contiguous_span = meta.get("contiguous_span") if bs == 1 else None
+    if (
+        contiguous_span is not None
+        and contiguous_span[1] - contiguous_span[0] == n_valid
+        and 0 <= contiguous_span[0] < contiguous_span[1] <= seq
+        and q.is_contiguous()
+        and k.is_contiguous()
+        and v.is_contiguous()
+    ):
+        start, end = contiguous_span
+        return q[:, start:end], k[:, start:end], v[:, start:end]
+    return _pack_qkv_for_indices(q, k, v, indices)
 
 
 class DynamicVarlenMaskMeta:
@@ -1767,12 +1809,9 @@ class USPAttention(nn.Module):
                                 indices,
                             )
                         else:
-                            if all_valid:
-                                q_unpad, k_unpad, v_unpad = q, k, v
-                            else:
-                                q_unpad, k_unpad, v_unpad = _pack_qkv_for_indices(
-                                    q, k, v, indices
-                                )
+                            q_unpad, k_unpad, v_unpad = _pack_qkv_for_varlen(
+                                q, k, v, attn_mask_meta, bs, seq
+                            )
                         if bs == 1 or all_valid:
                             # Dense unpadded call: selects FA3/FA4's static
                             # persistent scheduler on FA, and cuDNN / FlashInfer
@@ -2040,12 +2079,9 @@ class USPAttention(nn.Module):
                 if gathered_mask_meta is not None:
                     indices = gathered_mask_meta["indices"]
                     all_valid = indices.shape[0] == bs * seq
-                    if all_valid:
-                        q_unpad, k_unpad, v_unpad = q, k, v
-                    else:
-                        q_unpad, k_unpad, v_unpad = _pack_qkv_for_indices(
-                            q, k, v, indices
-                        )
+                    q_unpad, k_unpad, v_unpad = _pack_qkv_for_varlen(
+                        q, k, v, gathered_mask_meta, bs, seq
+                    )
                     dense_seq = (
                         (indices.shape[0] if bs == 1 else seq)
                         if (bs == 1 or all_valid)
@@ -3439,10 +3475,7 @@ class USPAttention(nn.Module):
             indices = meta["indices"]
             if indices.shape[0] > 0:
                 all_valid = indices.shape[0] == bs * seq
-                if all_valid:
-                    q_unpad, k_unpad, v_unpad = q, k, v
-                else:
-                    q_unpad, k_unpad, v_unpad = _pack_qkv_for_indices(q, k, v, indices)
+                q_unpad, k_unpad, v_unpad = _pack_qkv_for_varlen(q, k, v, meta, bs, seq)
                 dense_seq = (
                     (indices.shape[0] if bs == 1 else seq)
                     if (bs == 1 or all_valid)

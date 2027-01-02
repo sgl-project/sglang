@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Adapted from inclusionAI/Ming-Image.
 import math
+from typing import Optional
 
 import torch
 from torch import nn
@@ -8,13 +9,25 @@ from torch.nn import functional as F
 
 from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
+    can_use_ming_adaln_prep,
+    can_use_ming_qkv_qknorm_rope,
+    can_use_ming_rmsnorm_scale,
+    can_use_ming_transition,
     can_use_rmsnorm_cast_before_weight,
     can_use_rmsnorm_cast_before_weight_scale,
     fused_packed_silu_mul_bitexact,
+    ming_adaln_prep,
+    ming_qkv_qknorm_rope,
+    ming_rmsnorm_res,
+    ming_rmsnorm_res_norm_scale,
+    ming_rmsnorm_scale,
     rmsnorm_cast_before_weight_bitexact,
     rmsnorm_cast_before_weight_scale_bitexact,
 )
 from sglang.multimodal_gen.runtime.distributed import get_sp_world_size
+from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+    get_ulysses_parallel_world_size,
+)
 from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
     gather_seq,
     shard_like,
@@ -27,6 +40,9 @@ from sglang.multimodal_gen.runtime.models.dits.zimage import (
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    is_in_breakable_cuda_graph,
+)
 
 logger = init_logger(__name__)
 _MING_SWIGLU_FUSION = BitExactFusionGate(
@@ -120,6 +136,257 @@ class MingImageTransformerBlock(ZImageTransformerBlock):
         return _ming_norm_scale(
             x, torch.tanh(gate), norm, self.enable_ming_norm_fusion, residual
         )
+
+    def _forward_attention(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        freqs_cis,
+        rope_cos_sin_cache: Optional[torch.Tensor] = None,
+        rope_positions: Optional[torch.Tensor] = None,
+        attn_mask: Optional[torch.Tensor] = None,
+        attn_mask_meta: Optional[dict] = None,
+        num_replicated_prefix: int = 0,
+        num_replicated_suffix: int = 0,
+        skip_sequence_parallel_override: bool = False,
+        rope_freqs_complex: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        attn = self.attention
+        if (
+            attn.use_fused_qkv
+            and attn.qk_norm
+            and isinstance(attn.norm_q, MingRMSNorm)
+            and isinstance(attn.norm_k, MingRMSNorm)
+            and attn.norm_q.variance_epsilon == attn.norm_k.variance_epsilon
+            and attn.rotary_emb.use_flashinfer
+            and not attn.rotary_emb.use_precomputed_cache
+            and rope_cos_sin_cache is not None
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.ndim == 3
+            and attn.local_num_heads == attn.local_num_kv_heads
+            and attn.head_dim == 128
+            and not torch.compiler.is_compiling()
+        ):
+            qkv, _ = attn.to_qkv(hidden_states)
+            if can_use_ming_qkv_qknorm_rope(
+                qkv,
+                attn.norm_q.weight,
+                attn.norm_k.weight,
+                rope_cos_sin_cache,
+                rope_positions,
+                attn.local_num_heads,
+                attn.local_num_kv_heads,
+                attn.head_dim,
+            ):
+                q, k, v = ming_qkv_qknorm_rope(
+                    qkv,
+                    attn.norm_q.weight,
+                    attn.norm_k.weight,
+                    rope_cos_sin_cache,
+                    rope_positions,
+                    attn.local_num_heads,
+                    attn.norm_q.variance_epsilon,
+                )
+                del qkv
+                pad_heads = 0
+                if attn.attn.sp_attention_mode == "ulysses" and not (
+                    skip_sequence_parallel_override or attn.attn.skip_sequence_parallel
+                ):
+                    pad_heads = -q.shape[2] % get_ulysses_parallel_world_size()
+                if pad_heads:
+                    reuse_padding = (
+                        not torch.is_grad_enabled()
+                        and not torch.compiler.is_compiling()
+                        and not is_in_breakable_cuda_graph()
+                        and not torch.cuda.is_current_stream_capturing()
+                    )
+                    q, k, v = (
+                        attn._pad_heads(
+                            tensor, slot=slot, pad_heads=pad_heads, reuse=reuse_padding
+                        )
+                        for slot, tensor in enumerate((q, k, v))
+                    )
+                out = attn.attn(
+                    q,
+                    k,
+                    v,
+                    attn_mask=attn_mask,
+                    attn_mask_meta=attn_mask_meta,
+                    num_replicated_prefix=num_replicated_prefix,
+                    num_replicated_suffix=num_replicated_suffix,
+                    skip_sequence_parallel_override=skip_sequence_parallel_override,
+                )
+                del q, k, v
+                if pad_heads:
+                    out = out[:, :, :-pad_heads, :]
+                out = out.flatten(2)
+                out, _ = attn.to_out[0](out)
+                return out
+
+        return attn(
+            hidden_states,
+            freqs_cis=freqs_cis,
+            rope_cos_sin_cache=rope_cos_sin_cache,
+            rope_positions=rope_positions,
+            attn_mask=attn_mask,
+            attn_mask_meta=attn_mask_meta,
+            num_replicated_prefix=num_replicated_prefix,
+            num_replicated_suffix=num_replicated_suffix,
+            skip_sequence_parallel_override=skip_sequence_parallel_override,
+            rope_freqs_complex=rope_freqs_complex,
+        )
+
+    def _can_use_hopper_block_fusion(
+        self,
+        x: torch.Tensor,
+        scale_msa_gate: torch.Tensor,
+        pending_ffn=None,
+    ) -> bool:
+        if not (
+            self.enable_ming_norm_fusion
+            and isinstance(self.attention_norm1, MingRMSNorm)
+            and isinstance(self.attention_norm2, MingRMSNorm)
+            and isinstance(self.ffn_norm1, MingRMSNorm)
+            and isinstance(self.ffn_norm2, MingRMSNorm)
+            and self.attention_norm1.variance_epsilon
+            == self.attention_norm2.variance_epsilon
+            == self.ffn_norm1.variance_epsilon
+            == self.ffn_norm2.variance_epsilon
+            and can_use_ming_adaln_prep(scale_msa_gate)
+            and can_use_ming_rmsnorm_scale(
+                x,
+                self.attention_norm1.weight,
+                scale_msa_gate[:, : self.dim].unsqueeze(1),
+            )
+            and self.attention_norm2.weight.is_contiguous()
+            and self.ffn_norm1.weight.is_contiguous()
+            and self.ffn_norm2.weight.is_contiguous()
+        ):
+            return False
+        if pending_ffn is not None:
+            prev_ffn_out, prev_gate_mlp, prev_ffn_norm2 = pending_ffn
+            if not (
+                isinstance(prev_ffn_norm2, MingRMSNorm)
+                and prev_ffn_norm2.variance_epsilon
+                == self.attention_norm1.variance_epsilon
+                and can_use_ming_transition(
+                    prev_ffn_out,
+                    x,
+                    prev_ffn_norm2.weight,
+                    prev_gate_mlp,
+                    self.attention_norm1.weight,
+                    scale_msa_gate[:, : self.dim].unsqueeze(1),
+                )
+            ):
+                return False
+        return True
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        freqs_cis,
+        adaln_input: Optional[torch.Tensor] = None,
+        rope_cos_sin_cache: Optional[torch.Tensor] = None,
+        rope_positions: Optional[torch.Tensor] = None,
+        attn_mask: Optional[torch.Tensor] = None,
+        attn_mask_meta: Optional[dict] = None,
+        num_replicated_prefix: int = 0,
+        num_replicated_suffix: int = 0,
+        skip_sequence_parallel_override: bool = False,
+        *,
+        rope_freqs_complex: Optional[torch.Tensor] = None,
+        pending_ffn=None,
+        defer_ffn_residual: bool = False,
+    ):
+        if self.modulation:
+            assert adaln_input is not None
+            scale_msa_gate, _ = self.adaLN_modulation(adaln_input)
+            if self._can_use_hopper_block_fusion(x, scale_msa_gate, pending_ffn):
+                eps = self.attention_norm1.variance_epsilon
+                scale_msa, gate_msa, scale_mlp, gate_mlp = ming_adaln_prep(
+                    scale_msa_gate
+                )
+                if pending_ffn is not None:
+                    prev_ffn_out, prev_gate_mlp, prev_ffn_norm2 = pending_ffn
+                    x, attn_in = ming_rmsnorm_res_norm_scale(
+                        prev_ffn_out,
+                        x,
+                        prev_ffn_norm2.weight,
+                        prev_gate_mlp,
+                        self.attention_norm1.weight,
+                        scale_msa,
+                        eps,
+                    )
+                else:
+                    attn_in = ming_rmsnorm_scale(
+                        x, self.attention_norm1.weight, scale_msa, eps
+                    )
+                attn_out = self._forward_attention(
+                    attn_in,
+                    freqs_cis=freqs_cis,
+                    rope_cos_sin_cache=rope_cos_sin_cache,
+                    rope_positions=rope_positions,
+                    attn_mask=attn_mask,
+                    attn_mask_meta=attn_mask_meta,
+                    num_replicated_prefix=num_replicated_prefix,
+                    num_replicated_suffix=num_replicated_suffix,
+                    skip_sequence_parallel_override=skip_sequence_parallel_override,
+                    rope_freqs_complex=rope_freqs_complex,
+                )
+                x, ffn_in = ming_rmsnorm_res_norm_scale(
+                    attn_out,
+                    x,
+                    self.attention_norm2.weight,
+                    gate_msa,
+                    self.ffn_norm1.weight,
+                    scale_mlp,
+                    eps,
+                )
+                del attn_out
+                ffn_out = self.feed_forward(ffn_in)
+                del ffn_in
+                if defer_ffn_residual:
+                    return x, (ffn_out, gate_mlp, self.ffn_norm2)
+                return ming_rmsnorm_res(
+                    ffn_out, x, self.ffn_norm2.weight, gate_mlp, eps
+                )
+
+            if pending_ffn is not None:
+                prev_ffn_out, prev_gate_mlp, prev_ffn_norm2 = pending_ffn
+                x = x + prev_ffn_norm2(prev_ffn_out) * prev_gate_mlp
+            out = super().forward(
+                x,
+                freqs_cis,
+                adaln_input=adaln_input,
+                rope_cos_sin_cache=rope_cos_sin_cache,
+                rope_positions=rope_positions,
+                attn_mask=attn_mask,
+                attn_mask_meta=attn_mask_meta,
+                num_replicated_prefix=num_replicated_prefix,
+                num_replicated_suffix=num_replicated_suffix,
+                skip_sequence_parallel_override=skip_sequence_parallel_override,
+                rope_freqs_complex=rope_freqs_complex,
+            )
+            return (out, None) if defer_ffn_residual else out
+
+        # Unmodulated context_refiner block
+        attn_input = self.attention_norm1(x)
+        attn_out = self._forward_attention(
+            attn_input,
+            freqs_cis=freqs_cis,
+            rope_cos_sin_cache=rope_cos_sin_cache,
+            rope_positions=rope_positions,
+            attn_mask=attn_mask,
+            attn_mask_meta=attn_mask_meta,
+            num_replicated_prefix=num_replicated_prefix,
+            num_replicated_suffix=num_replicated_suffix,
+            skip_sequence_parallel_override=skip_sequence_parallel_override,
+            rope_freqs_complex=rope_freqs_complex,
+        )
+        x = x + self.attention_norm2(attn_out)
+        x = x + self.ffn_norm2(self.feed_forward(self.ffn_norm1(x)))
+        return x
 
 
 class MingSiluAndMul(nn.Module):
@@ -215,7 +482,7 @@ class MingImageTransformer2DModel(ZImageTransformer2DModel):
         cap = F.pad(cap, (0, 0, 0, cap_target - cap_length))
         cap = self._replace_padding_with_token_mask(
             cap,
-            (torch.arange(cap_target, device=x.device) < cap_length).unsqueeze(0),
+            (torch.arange(cap_target, device=cap.device) < cap_length).unsqueeze(0),
             self.cap_pad_token,
         )
 
@@ -246,8 +513,11 @@ class MingImageTransformer2DModel(ZImageTransformer2DModel):
         adaln = self.t_embedder(((1000.0 - timestep) / 1000.0) * self.t_scale).to(
             x.dtype
         )
-        for layer in self.noise_refiner:
-            x = layer(
+        pending_ffn = None
+        last_noise = len(self.noise_refiner) - 1
+        for idx, layer in enumerate(self.noise_refiner):
+            defer = idx < last_noise
+            res = layer(
                 x,
                 x_freqs,
                 adaln,
@@ -257,7 +527,13 @@ class MingImageTransformer2DModel(ZImageTransformer2DModel):
                 attn_mask_meta=x_meta,
                 skip_sequence_parallel_override=True,
                 rope_freqs_complex=x_rope_freqs_complex,
+                pending_ffn=pending_ffn,
+                defer_ffn_residual=defer,
             )
+            if defer:
+                x, pending_ffn = res
+            else:
+                x, pending_ffn = res, None
         for layer in self.context_refiner:
             cap = layer(
                 cap,
@@ -293,8 +569,11 @@ class MingImageTransformer2DModel(ZImageTransformer2DModel):
         rope_cos_sin_cache, rope_positions, rope_freqs_complex = self._build_rope_cache(
             freqs
         )
-        for layer in self.layers:
-            unified = layer(
+        pending_ffn = None
+        last_layer = len(self.layers) - 1
+        for idx, layer in enumerate(self.layers):
+            defer = idx < last_layer
+            res = layer(
                 unified,
                 freqs,
                 adaln,
@@ -303,7 +582,13 @@ class MingImageTransformer2DModel(ZImageTransformer2DModel):
                 attn_mask=mask,
                 attn_mask_meta=meta,
                 rope_freqs_complex=rope_freqs_complex,
+                pending_ffn=pending_ffn,
+                defer_ffn_residual=defer,
             )
+            if defer:
+                unified, pending_ffn = res
+            else:
+                unified, pending_ffn = res, None
         if sp_size == 1:
             unified = unified[:, :x_target]
         output = self.all_final_layer["2-1"](unified, adaln)

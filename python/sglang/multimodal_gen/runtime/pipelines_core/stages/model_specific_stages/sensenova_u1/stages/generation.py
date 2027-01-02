@@ -135,24 +135,27 @@ class SenseNovaU1GenerationStage(PipelineStage):
         active = (graph, batch.is_warmup) if graph is not None else None
         # Only high quality allows changing the projection batch dimension.
         pair_cfg = active is not None and batch.sampling_params.quality == "high"
+        from sglang.kernels.ops.diffusion import sensenova_sm90_lossless_scope
+
         token = generation_graph.set(None if pair_cfg else active)
         try:
-            out = self.model.t2i_generate(
-                self.tokenizer,
-                batch.prompt,
-                image_size=(int(batch.width), int(batch.height)),
-                cfg_scale=float(batch.guidance_scale),
-                cfg_norm=options.cfg_norm,
-                timestep_shift=options.timestep_shift,
-                enable_timestep_shift=options.enable_timestep_shift,
-                cfg_interval=options.cfg_interval,
-                num_steps=int(batch.num_inference_steps),
-                batch_size=batch_size,
-                t_eps=options.t_eps,
-                think_mode=options.think_mode,
-                seed=seed,
-                cfg_graph=active if pair_cfg else None,
-            )
+            with sensenova_sm90_lossless_scope(batch.sampling_params.quality):
+                out = self.model.t2i_generate(
+                    self.tokenizer,
+                    batch.prompt,
+                    image_size=(int(batch.width), int(batch.height)),
+                    cfg_scale=float(batch.guidance_scale),
+                    cfg_norm=options.cfg_norm,
+                    timestep_shift=options.timestep_shift,
+                    enable_timestep_shift=options.enable_timestep_shift,
+                    cfg_interval=options.cfg_interval,
+                    num_steps=int(batch.num_inference_steps),
+                    batch_size=batch_size,
+                    t_eps=options.t_eps,
+                    think_mode=options.think_mode,
+                    seed=seed,
+                    cfg_graph=active if pair_cfg else None,
+                )
         finally:
             generation_graph.reset(token)
         think_text = None
