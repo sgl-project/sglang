@@ -189,7 +189,18 @@ class SchedulerRequestReceiver:
                 recv_req = sock_recv(self.recv_from_tokenizer, zmq.NOBLOCK)
             except zmq.ZMQError:
                 break
-            recv_reqs.append(recv_req)
+            if (
+                isinstance(
+                    recv_req,
+                    (BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput),
+                )
+                and parallel.num_dp_ranks > 1
+            ):
+                # Unpack controller-coalesced messages before intake accounting,
+                # input blocking, PP relay, and per-request cancellation.
+                recv_reqs.extend(recv_req.batch)
+            else:
+                recv_reqs.append(recv_req)
         return recv_reqs, RequestHeader(clock_ns=time.monotonic_ns())
 
     def _count_received(self, recv_reqs: List) -> None:

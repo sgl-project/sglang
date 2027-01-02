@@ -406,6 +406,16 @@ class DataParallelController:
         self._last_refresh_time = now
         self.dp_budget.update_budget(self.load_snapshot_reader.read_all())
 
+    @staticmethod
+    def _begin_dispatch(req: Req) -> DPControllerReqTimeStats:
+        time_stats = DPControllerReqTimeStats.new_from_obj(
+            decode_time_stats(req.time_stats)
+        )
+
+        time_stats.set_dp_dispatch_time()
+        req.time_stats = encode_time_stats(time_stats)
+        return time_stats
+
     def dispatching_with_trace(self, req: Req, refresh_load_budget: bool = True):
         is_health_check = is_health_check_generate_req(req)
         if (
@@ -415,12 +425,7 @@ class DataParallelController:
         ):
             self.refresh_load_budget()
 
-        time_stats = DPControllerReqTimeStats.new_from_obj(
-            decode_time_stats(req.time_stats)
-        )
-
-        time_stats.set_dp_dispatch_time()
-        req.time_stats = encode_time_stats(time_stats)
+        time_stats = self._begin_dispatch(req)
         if is_health_check:
             self.dispatch_health_check(req)
         else:
@@ -442,6 +447,91 @@ class DataParallelController:
         self._dispatch_batch_items(batch_req)
 
     def _dispatch_batch_items(self, batch_req) -> None:
+        if self.load_balance_method != LoadBalanceMethod.ROUND_ROBIN:
+            self._dispatch_individually(batch_req)
+            return
+        active = self._routable_workers()
+        width = len(active)
+        if width < 2 or len(batch_req) < 4 * width:
+            self._dispatch_individually(batch_req)
+            return
+
+        # Let all workers start before packing the remaining short requests.
+        items = batch_req.batch
+        self._dispatch_individually(items[:width])
+        start = width
+        if (
+            envs.SGLANG_SCHEDULER_MAX_RECV_PER_POLL.get() < 0
+            and not get_observability().enable_trace
+        ):
+            start = self._send_grouped_runs(batch_req, active)
+        self._dispatch_individually(items[start:])
+
+    @staticmethod
+    def _can_group_request(
+        req: TokenizedGenerateReqInput | TokenizedEmbeddingReqInput,
+    ) -> bool:
+        # Pickle memoizes objects across a frame. Keep mutable sampling
+        # options shared by tokenizer siblings on separate messages.
+        params = req.sampling_params
+        return (
+            req.input_ids is not None
+            and len(req.input_ids) <= 512
+            and req.mm_inputs is None
+            and req.positional_embed_overrides is None
+            and params.custom_params is None
+            and params.logit_bias is None
+            and not params.stop_strs
+            and not params.stop_regex_strs
+            and params.watermark is None
+            and not is_health_check_generate_req(req)
+        )
+
+    def _send_grouped_runs(self, batch_req, active: list[int]) -> int:
+        # Full rounds leave the cursor unchanged. Bound each frame to eight
+        # requests so a large batch cannot hold up the other workers.
+        width = len(active)
+        items = batch_req.batch
+        start = width
+        while start < len(items):
+            rank = items[start].routed_dp_rank
+            stride = width if rank is None else 1
+            if len(items) - start < 3 * stride:
+                break
+            end = start
+            if rank is None or (rank in active and self.workers[rank] is not None):
+                limit = min(start + 8 * stride, len(items))
+                while (
+                    end < limit
+                    and items[end].routed_dp_rank == rank
+                    and self._can_group_request(items[end])
+                ):
+                    end += 1
+            if end - start < 3 * stride:
+                # Preserve individual aborts and resume at the next live cursor.
+                self._dispatch_individually(items[start : end + 1])
+                start = end + 1
+                continue
+            end -= (end - start) % stride
+            if rank is None:
+                # The active set may have shrunk since the last automatic pick.
+                self.round_robin_counter %= width
+            for i in range(stride):
+                slot = (
+                    rank
+                    if rank is not None
+                    else active[(self.round_robin_counter + i) % width]
+                )
+                group = items[start + i : end : stride]
+                stats = [self._begin_dispatch(req) for req in group]
+                sock_send(self.workers[slot], type(batch_req)(batch=group))
+                for req, timing in zip(group, stats):
+                    req.time_stats = timing
+                    timing.set_dp_dispatch_finish_time()
+            start = end
+        return start
+
+    def _dispatch_individually(self, batch_req) -> None:
         # Per item: the batch has no rid to abort, and one unroutable item must not
         # strand the rest.
         for req in batch_req:
