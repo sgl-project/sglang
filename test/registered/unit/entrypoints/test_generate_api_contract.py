@@ -1,6 +1,7 @@
 """The `/generate` schema gate (`entrypoints/api_contract.py`): the typed media
 contract that replaced the raw_json passthrough, checked without a server, and
-where the route applies it. Also how `serve_generate_request` writes a stream."""
+where the route applies it. Also how `serve_generate_request` writes a stream,
+and the typed `options` check on the Ollama routes."""
 
 import asyncio
 import unittest
@@ -12,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from sglang.srt.entrypoints import http_server
 from sglang.srt.entrypoints.api_contract import generate_contract_error
+from sglang.srt.entrypoints.ollama.serving import OllamaServing
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.utils.json_response import dumps_json
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -146,6 +148,82 @@ class TestGenerateRouteGate(CustomTestCase):
             self.assertEqual(cached, [False])
         finally:
             http_server._global_state = prior_state
+
+
+class TestOllamaOptionsGate(CustomTestCase):
+    def test_ollama_routes_refuse_wrong_typed_options(self):
+        """A fractional `num_predict` on `/api/chat` or `/api/generate` used to
+        reach the scheduler as `max_new_tokens` and stop the server."""
+        served = []
+
+        class FakeTokenizer:
+            def apply_chat_template(self, messages, **kwargs):
+                return [1, 2]
+
+        class FakeTokenizerManager:
+            served_model_name = "m"
+            tokenizer = FakeTokenizer()
+
+            async def generate_request(self, obj, request):
+                served.append(obj)
+                yield {"text": "ok", "meta_info": {}}
+
+        bodies = {
+            "/api/chat": {
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+            "/api/generate": {"model": "m", "prompt": "hi"},
+        }
+        app = FastAPI()
+        app.add_api_route("/api/chat", http_server.ollama_chat, methods=["POST"])
+        app.add_api_route(
+            "/api/generate", http_server.ollama_generate, methods=["POST"]
+        )
+        app.state.ollama_serving = OllamaServing(FakeTokenizerManager())
+        client = TestClient(app, raise_server_exceptions=False)
+        for route, body in bodies.items():
+            with self.subTest(route=route):
+                served.clear()
+                body = {**body, "stream": False}
+                response = client.post(
+                    route, json={**body, "options": {"num_predict": 0.5}}
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("expected i64", response.text)
+                self.assertEqual(served, [])
+
+                # Keys the schema does not name are still ignored.
+                options = {"num_predict": 8, "stop": ["a"], "num_ctx": 4096}
+                response = client.post(route, json={**body, "options": options})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(
+                    served[0].sampling_params, {"max_new_tokens": 8, "stop": ["a"]}
+                )
+
+        # Initialization skips generation but still validates options.
+        for prompt, stream in (("", False), ("   ", True)):
+            with self.subTest(prompt=prompt, stream=stream):
+                served.clear()
+                body = {"model": "m", "prompt": prompt, "stream": stream}
+                response = client.post(
+                    "/api/generate", json={**body, "options": {"num_predict": 8}}
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertTrue(response.json()["done"])
+
+                response = client.post(
+                    "/api/generate", json={**body, "options": {"num_predict": 0.5}}
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("expected i64", response.text)
+
+                # This JSON integer overflows when decoded as a float.
+                response = client.post(
+                    "/api/generate", json={**body, "options": {"temperature": 10**309}}
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(served, [])
 
 
 class TestGenerateStreamWrites(CustomTestCase):
