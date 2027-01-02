@@ -213,6 +213,7 @@ An idle GPU at 0% utilization that reports its maximum SM clock is paying this o
 
 | Environment Variable | Description | Default Value |
 | --- | --- | --- |
+| `SGLANG_OPT_DSV41_MXFP4_DENSE` | Enable experimental MXFP4 weights and activations on eligible DeepSeek-V4.1-Flash target projections with SM107, attention TP 1 and FlashInfer MXFP8. Keeps the original weights for fallback. This increases memory usage and can change accuracy. Disabled in batch-invariant mode. | `false` |
 | `SGLANG_INT4_WEIGHT` | Enable INT4 weight quantization | `false` |
 | `SGLANG_FORCE_FP8_MARLIN` | Force using FP8 MARLIN kernels even if other FP8 kernels are available | `false` |
 | `SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE` | On AMD ROCm, convert the dense MXFP8 linear weights of an MXFP8 checkpoint to block FP8 at load so they run on the block-scale FP8 kernels. The fused MoE experts stay MXFP8. Quantization configs that decide this themselves (Quark MXFP8, MiniMax-M3 NVFP4) ignore it. MiniMax-M3 turns it on by default on ROCm | `false` |
