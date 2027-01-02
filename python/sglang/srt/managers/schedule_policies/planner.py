@@ -223,6 +223,9 @@ class SchedulePlanner:
         self._waiting_prefix_refresh_calls = 0
         # Passes each waiting request has spent in the unprioritized long-queue LPM head.
         self._long_lpm_head_passes: dict[int, int] = {}
+        # Rids the latest ranking pass freshly matched; load reporting trusts
+        # only these, so admission between passes cannot shift the trusted set.
+        self._fresh_matched_rids: Set[str] = set()
         self._forced_skip = ForcedChunkSkip(
             envs.SGLANG_TEST_FORCE_SKIP_CHUNK_PROB.get()
         )
@@ -239,6 +242,7 @@ class SchedulePlanner:
         shortest-prefill-first age caps, `consensus_now` is the attention group's
         agreed monotonic clock (see `needs_consensus_clock`)."""
         waiting_queue = list(waiting)
+        self._fresh_matched_rids.clear()
         self.ranker.set_consensus_clock(consensus_now)
         if consensus_now is not None and self.needs_consensus_clock:
             for r in waiting_queue:
@@ -284,6 +288,7 @@ class SchedulePlanner:
             if self._matches_unranked_waiting():
                 for r in waiting_queue:
                     match_kv_cache(r, self.tree_cache)
+                    self._fresh_matched_rids.add(r.rid)
             ranker.sort(
                 waiting_queue,
                 set(),
@@ -369,6 +374,7 @@ class SchedulePlanner:
                 r.init_next_round_input(
                     self.tree_cache, match_mode=PrefixMatchMode.PROBE
                 )
+                self._fresh_matched_rids.add(r.rid)
         self._touch_waiting_prefixes(tail, bootstrap_queue)
 
     @property
@@ -441,6 +447,11 @@ class SchedulePlanner:
             or self.tree_cache.supports_fast_match_prefix()
         )
 
+    def waiting_queue_fresh_matched_rids(self) -> Set[str]:
+        """Requests whose prefix match the latest ranking pass refreshed; the
+        rest keep stale or no match."""
+        return self._fresh_matched_rids
+
     def _rank_bounded_batch(self, batch: List[Req]) -> None:
         temporary_deprioritized = self._compute_prefix_matches(
             batch, self.ranker.match_plan.leader_key
@@ -489,6 +500,7 @@ class SchedulePlanner:
         # does it once per request and reuses the hit; admission looks up afresh.
         probe = r.external_hit_end is None
         match_kv_cache(r, self.tree_cache, token_ids, probe_external=probe)
+        self._fresh_matched_rids.add(r.rid)
         if not self.tree_cache.probes_external_store():
             return
         if probe:

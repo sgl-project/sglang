@@ -20,6 +20,9 @@ from sglang.srt.managers.schedule_policies.policy import SchedulePolicy
 from sglang.srt.managers.schedule_policies.rankers.shortest_prefill import (
     ShortestPrefillTiers,
 )
+from sglang.srt.managers.scheduler_components.load_inquirer import (
+    SchedulerLoadInquirer,
+)
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixParams
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
@@ -754,6 +757,64 @@ class TestLpmWithPriority(_ServerArgsTestCase):
                 for req, (prefix_len, last_node) in zip(queue, before):
                     self.assertEqual(req.prefix_len, prefix_len, req.rid)
                     self.assertIs(req.last_node, last_node, req.rid)
+
+
+class TestLongQueueLpmLoadReporting(_ServerArgsTestCase):
+    def make_inquirer(self, planner, queue, hit_rate):
+        return SchedulerLoadInquirer(
+            max_total_num_tokens=1 << 20,
+            get_max_running_requests=lambda: 1,
+            pool_stats_observer=None,
+            tp_worker=None,
+            token_to_kv_pool_allocator=None,
+            spec_algorithm=None,
+            get_running_batch=None,
+            get_waiting_queue=lambda: queue,
+            waiting_queue_prefix_matched=lambda: planner.waiting_queue_prefix_matched(
+                queue
+            ),
+            get_waiting_queue_fresh_matched_rids=(
+                planner.waiting_queue_fresh_matched_rids
+            ),
+            get_recent_cache_hit_rate=lambda: hit_rate,
+            get_stats=None,
+            get_chunked_req=lambda: None,
+            get_request_lists=None,
+            get_disagg_decode_prealloc_queue=None,
+            get_disagg_prefill_bootstrap_queue=None,
+            get_spec_total_num_accept_tokens=None,
+            get_spec_total_num_forward_ct=None,
+            get_total_prefill_uncached_tokens=None,
+            get_total_prefill_busy_us=None,
+            get_decode_moment_totals=None,
+        )
+
+    def test_load_trusts_only_the_requests_the_last_pass_matched(self):
+        """Requests the last ranking pass did not match keep the miss-rate
+        estimate even when admission shifts them into the head window or
+        shrinks the queue below it."""
+        planner = _make_planner("lpm", bounded_lpm_enabled=False)
+        prefix = list(range(1024))
+        planner.tree_cache.insert(
+            InsertParams(key=RadixKey(token_ids=array("q", prefix)))
+        )
+        queue = [_make_req(str(i), "", prefix + [2000 + i]) for i in range(200)]
+        queue[:] = planner.calc_priority(queue)
+        # A matched request has one uncached token; the rest estimate at 0.5.
+        estimate = int(1025 * 0.5)
+
+        shifted = queue[8:]  # 120 matched + 72 never matched, still >128
+        self.assertEqual(
+            self.make_inquirer(planner, shifted, 0.5).get_num_waiting_uncached_tokens(),
+            120 + 72 * estimate,
+        )
+
+        shrunk = queue[73:]  # 55 matched + 72 never matched, now <=128
+        inquirer = self.make_inquirer(planner, shrunk, 0.5)
+        self.assertEqual(inquirer.get_num_waiting_uncached_tokens(), 55 + 72 * estimate)
+
+        shrunk[:] = planner.calc_priority(shrunk)
+        self.assertEqual(inquirer.get_num_waiting_uncached_tokens(), 127)
 
 
 class TestInBatchPrefixCaching(_ServerArgsTestCase):
