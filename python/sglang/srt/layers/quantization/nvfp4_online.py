@@ -8,14 +8,18 @@ import logging
 import re
 import threading
 from contextlib import ExitStack, contextmanager
-from typing import Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.modelopt_utils import canonicalize_modelopt_quant_algo
 from sglang.srt.layers.moe import get_moe_runner_backend
 from sglang.srt.layers.parameter import ModelWeightParameter
-from sglang.srt.layers.quantization.base_config import LinearMethodBase
+from sglang.srt.layers.quantization.base_config import (
+    LinearMethodBase,
+    QuantizationModeCapabilities,
+)
 from sglang.srt.layers.quantization.fp4_utils import get_fp4_gemm_runner_backend
 from sglang.srt.layers.quantization.fp8_utils import (
     block_quant_dequant,
@@ -36,6 +40,9 @@ from sglang.srt.layers.quantization.utils import (
 )
 from sglang.srt.layers.utils.common import copy_or_rebind_param
 from sglang.srt.utils.common import temp_set_env
+
+if TYPE_CHECKING:
+    from sglang.srt.configs.model_config import ModelConfig
 
 logger = logging.getLogger(__name__)
 _nvfp4_weight_quantization_lock = threading.Lock()
@@ -77,6 +84,12 @@ class NvFp4OnlineConfig(ModelOptQuantConfig):
     dense linear weights for dense models (MoE models opt in with
     SGLANG_NVFP4_ONLINE_DENSE_LINEAR).
     """
+
+    mode_capabilities = QuantizationModeCapabilities(
+        supports_offline=False,
+        supports_online=True,
+        requantization_sources=frozenset({"fp8", "modelopt_fp8"}),
+    )
 
     # Marker consumed by the ModelOpt FP4 layout and the model loader. Serialized
     # NVFP4 checkpoints use ModelOptFp4Config instead.
@@ -190,6 +203,44 @@ class NvFp4OnlineConfig(ModelOptQuantConfig):
             weight_block_size=config.get("weight_block_size"),
             use_mxfp8=use_mxfp8,
         )
+
+    @classmethod
+    def from_online_config(
+        cls,
+        method: str,
+        *,
+        model_config: Optional[ModelConfig] = None,
+        packed_modules_mapping: Optional[Dict[str, List[str]]] = None,
+        source_quant_config: Optional[Dict[str, Any]] = None,
+    ) -> NvFp4OnlineConfig:
+        if method != cls.get_name() and not (cls.is_nvfp4_online and method == "nvfp4"):
+            raise ValueError(
+                f"Unsupported online method {method!r} for {cls.__name__}."
+            )
+        if source_quant_config is None:
+            return cls(packed_modules_mapping=packed_modules_mapping)
+
+        config = dict(source_quant_config)
+        source = str(config.get("quant_method", "")).lower()
+        if cls.is_nvfp4_online:
+            if source in ("", "modelopt"):
+                source = (
+                    canonicalize_modelopt_quant_algo(config.get("quant_algo")) or source
+                )
+                config["quant_method"] = source
+            # A packed target may ship an unquantized embedded draft.
+            if getattr(model_config, "is_draft_model", False) and source in (
+                "modelopt_fp4",
+                "modelopt_mixed",
+            ):
+                return cls(packed_modules_mapping=packed_modules_mapping)
+        if not cls.get_mode_capabilities(method).supports_requantization_from(source):
+            raise NotImplementedError(
+                f"Online {method} requantization from {source!r} is not supported."
+            )
+        if packed_modules_mapping is not None:
+            config["packed_modules_mapping"] = packed_modules_mapping
+        return cls.from_config(config)
 
     def get_quant_method(self, layer: torch.nn.Module, prefix: str):
         from sglang.srt.layers.linear import LinearBase
@@ -378,6 +429,12 @@ class NvFp4OnlineLinearMethod(LinearMethodBase):
 
 class _ModelOptFp4OnlineConfig(NvFp4OnlineConfig):
     """`modelopt_fp4` adapter for online per-tensor activation scaling."""
+
+    mode_capabilities = QuantizationModeCapabilities(
+        supports_offline=False,
+        supports_online=True,
+        requantization_sources=frozenset({"fp8"}),
+    )
 
     is_nvfp4_online = False
     _use_per_token_activation = False

@@ -7,7 +7,10 @@ from typing import TYPE_CHECKING, Dict, List, Optional
 import torch
 from typing_extensions import Self
 
-from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.base_config import (
+    QuantizationConfig,
+    QuantizationModeCapabilities,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.linear import LinearBase
@@ -27,6 +30,10 @@ def local_input_size(layer: LinearBase) -> int:
 
 class NpuMxfp4ConfigBase(QuantizationConfig):
     """Configuration shared by online Ascend MXFP4 activation formats."""
+
+    mode_capabilities = QuantizationModeCapabilities(
+        supports_offline=False, supports_online=True
+    )
 
     def __init__(
         self,

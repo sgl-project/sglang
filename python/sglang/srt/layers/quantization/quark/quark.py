@@ -13,6 +13,7 @@ from sglang.srt.layers.quantization.base_config import (  # noqa: E501
     FusedMoEMethodBase,
     LinearMethodBase,
     QuantizationConfig,
+    QuantizationModeCapabilities,
     QuantizeMethodBase,
     SchemeLinearMethodMixin,
 )
@@ -50,6 +51,7 @@ from sglang.srt.utils.aiter import use_aiter
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
 
+    from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
 
 __all__ = ["QuarkLinearMethod", "QuarkFusedMoEMethod"]
@@ -708,8 +710,96 @@ class QuarkConfig(QuantizationConfig):
         )
 
     @classmethod
+    def get_mode_capabilities(
+        cls, method: Optional[str] = None
+    ) -> QuantizationModeCapabilities:
+        if method != "quark_mxfp4":
+            return super().get_mode_capabilities(method)
+        return QuantizationModeCapabilities(
+            supports_offline=False,
+            supports_online=True,
+            requantization_sources=frozenset(
+                {
+                    "fp8",
+                    "mxfp8",
+                    "modelopt",
+                    "modelopt_fp4",
+                    "modelopt_mixed",
+                    "nvfp4",
+                    "quark",
+                }
+            ),
+        )
+
+    @classmethod
     def get_config_filenames(cls) -> list[str]:
         return []
+
+    @staticmethod
+    def _has_unquantized_draft_experts(
+        model_config: "ModelConfig", source: dict
+    ) -> bool:
+        """An explicit Quark MTP draft may have BF16 experts excluded at export."""
+        from sglang.srt.configs.model_config import is_qwen3_5_mtp_draft
+
+        return (
+            source.get("quant_method") == "quark"
+            and getattr(model_config, "is_draft_model", False)
+            and getattr(model_config, "is_draft_quantization_explicit", False)
+            and is_hip()
+            and is_qwen3_5_mtp_draft(model_config.hf_config)
+            and any(
+                str(name).startswith("mtp.layers.0.mlp.experts")
+                for name in source.get("exclude") or ()
+            )
+        )
+
+    @classmethod
+    def from_online_config(
+        cls,
+        method: str,
+        *,
+        model_config: Optional["ModelConfig"] = None,
+        packed_modules_mapping: Optional[Dict[str, List[str]]] = None,
+        source_quant_config: Optional[Dict[str, Any]] = None,
+    ) -> "QuarkConfig":
+        if method != "quark_mxfp4":
+            raise NotImplementedError(
+                f"{cls.__name__} does not support online weight quantization for method {method!r}."
+            )
+        hf_config = getattr(model_config, "hf_config", None)
+        if hf_config is None:
+            raise ValueError(
+                "QuarkConfig online quantization requires model_config.hf_config."
+            )
+
+        source = source_quant_config
+        if source is not None and cls._has_unquantized_draft_experts(
+            model_config, source
+        ):
+            logger.info(
+                "Draft MTP experts are unquantized in the Quark checkpoint; "
+                "quantizing them online to MXFP4 (quark_mxfp4) for the draft model."
+            )
+            source = None
+        if source is None:
+            cfg = cls(online_scheme=method, hf_config=hf_config)
+        else:
+            if isinstance(source.get("quantization"), dict):
+                config = dict(source["quantization"])
+                config.setdefault(
+                    "quant_method", source.get("producer", {}).get("name") or "modelopt"
+                )
+            else:
+                config = dict(source)
+            config.update(requantization_method=method, hf_config=hf_config)
+            if packed_modules_mapping is not None:
+                config["packed_modules_mapping"] = packed_modules_mapping
+            cfg = cls.from_config(config)
+
+        if packed_modules_mapping:
+            cfg.update_packed_modules_mapping(packed_modules_mapping)
+        return cfg
 
     @staticmethod
     def _create_online_mxfp4_config(

@@ -12,7 +12,10 @@ from sglang.srt.layers.quantization.awq import (
     AWQMarlinConfig,
     AWQXPUConfig,
 )
-from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.base_config import (
+    QuantizationConfig,
+    QuantizationModeCapabilities,
+)
 from sglang.srt.layers.quantization.bitsandbytes import BitsAndBytesConfig
 from sglang.srt.layers.quantization.blockwise_int8 import BlockInt8Config
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
@@ -74,6 +77,7 @@ BASE_QUANTIZATION_METHODS: Dict[str, Type[QuantizationConfig]] = {
     "modelopt": ModelOptFp8Config,  # Auto-detect, defaults to FP8
     "modelopt_fp8": ModelOptFp8Config,
     "modelopt_fp4": ModelOptFp4Config,
+    "nvfp4": NvFp4OnlineConfig,
     "nvfp4_online": NvFp4OnlineConfig,
     "modelopt_mixed": ModelOptMixedPrecisionConfig,
     "w8a8_int8": W8A8Int8Config,
@@ -174,7 +178,9 @@ CPU_QUANTIZATION_METHODS = {
 QUANTIZATION_METHODS = {**BASE_QUANTIZATION_METHODS}
 
 
-def get_quantization_config(quantization: str) -> Type[QuantizationConfig]:
+def _resolve_quantization_config(
+    quantization: str, *, enforce_cpu_amx: bool = True
+) -> Type[QuantizationConfig]:
     if quantization not in QUANTIZATION_METHODS:
         raise ValueError(
             f"Invalid quantization method: {quantization}. "
@@ -182,7 +188,7 @@ def get_quantization_config(quantization: str) -> Type[QuantizationConfig]:
         )
     from sglang.srt.utils import is_cpu
 
-    if is_cpu() and cpu_has_amx_support():
+    if enforce_cpu_amx and is_cpu() and cpu_has_amx_support():
         if quantization not in CPU_QUANTIZATION_METHODS:
             raise ValueError(
                 f"Invalid quantization method on CPU: {quantization}. "
@@ -199,3 +205,32 @@ def get_quantization_config(quantization: str) -> Type[QuantizationConfig]:
             return config
 
     return QUANTIZATION_METHODS[quantization]
+
+
+def get_quantization_config(quantization: str) -> Type[QuantizationConfig]:
+    return _resolve_quantization_config(quantization, enforce_cpu_amx=True)
+
+
+def get_quantization_capabilities(quantization: str) -> QuantizationModeCapabilities:
+    quantization = quantization.lower()
+    quant_cls = _resolve_quantization_config(quantization, enforce_cpu_amx=False)
+    return quant_cls.get_mode_capabilities(quantization)
+
+
+def is_online_quantization_supported(quantization: str) -> bool:
+    quantization = quantization.lower()
+    if quantization not in QUANTIZATION_METHODS:
+        return False
+    return get_quantization_capabilities(quantization).supports_online
+
+
+def is_requantization_supported(
+    target_method: str, source_format: str | None = None
+) -> bool:
+    target_method = target_method.lower()
+    if target_method not in QUANTIZATION_METHODS:
+        return False
+    caps = get_quantization_capabilities(target_method)
+    if source_format is None:
+        return bool(caps.requantization_sources)
+    return caps.supports_requantization_from(source_format)

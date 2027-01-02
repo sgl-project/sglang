@@ -7,6 +7,7 @@ from typing import Any
 import torch
 
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend, get_moe_runner_backend
+from sglang.srt.layers.quantization.base_config import QuantizationModeCapabilities
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsFusedMoEMethod,
 )
@@ -31,6 +32,8 @@ logger = logging.getLogger(__name__)
 
 class MiniMaxM3Nvfp4Config(Fp8Config):
     """MXFP8 projections and NVFP4 routed experts in static M3.1 checkpoints."""
+
+    mode_capabilities = QuantizationModeCapabilities()
 
     def __init__(
         self,
