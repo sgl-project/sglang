@@ -326,7 +326,9 @@ class TestLlama32Detector(CustomTestCase):
         chunks = [
             "Status: 'ok'. ",
             '<|python_tag|>{"name": "search", ',
-            '"arguments": {"query": "error: \'not found\'"}}',
+            '"arguments": {"query": "status: \'ok\'\\',
+            'nnext"}} Status: \'ok\'',
+            "",
         ]
         all_calls = []
         all_normal_text = ""
@@ -335,29 +337,67 @@ class TestLlama32Detector(CustomTestCase):
             all_calls.extend(result.calls)
             all_normal_text += result.normal_text
 
-        self.assertEqual(all_normal_text, "Status: 'ok'. ")
+        self.assertEqual(all_normal_text, "Status: 'ok'.  Status: 'ok'")
         func_calls = [c for c in all_calls if c.name]
         self.assertEqual(len(func_calls), 1)
         self.assertEqual(func_calls[0].name, "search")
         full_params = "".join(c.parameters for c in all_calls if c.parameters)
-        self.assertEqual(json.loads(full_params), {"query": "error: 'not found'"})
+        self.assertEqual(json.loads(full_params), {"query": "status: 'ok'\nnext"})
+
+    def test_streaming_bare_call_preserves_trailing_prose_and_leading_space(self):
+        # Leading whitespace before '{' is normal text per has_tool_call().
+        detector = Llama32Detector()
+        res = detector.parse_streaming_increment(" {'name': 'search'}", self.tools)
+        self.assertEqual(res.normal_text, " {'name': 'search'}")
+        self.assertEqual(res.calls, [])
+
+        # Bare tool call stops conversion at the closing brace so suffix prose stays intact.
+        detector = Llama32Detector()
+        chunks = [
+            '{"name": "search", "arguments": {"query": "a"}} Status: \'ok\'',
+            "",
+            "",
+        ]
+        all_calls = []
+        all_normal_text = ""
+        for chunk in chunks:
+            result = detector.parse_streaming_increment(chunk, self.tools)
+            all_calls.extend(result.calls)
+            all_normal_text += result.normal_text
+
+        self.assertEqual(all_normal_text, " Status: 'ok'")
+        func_calls = [c for c in all_calls if c.name]
+        self.assertEqual(len(func_calls), 1)
+        self.assertEqual(func_calls[0].name, "search")
+        full_params = "".join(c.parameters for c in all_calls if c.parameters)
+        self.assertEqual(json.loads(full_params), {"query": "a"})
 
     def test_streaming_python_dict_tool_call(self):
         detector = Llama32Detector()
         chunks = [
             "<|python_tag|>{'name': 'get_weather', ",
             "'arguments': {'city': 'Beijing'}}",
+            ";{'name': 'search', ",
+            "'arguments': {'query': 'forecast'}}",
         ]
         all_calls = []
         for chunk in chunks:
             result = detector.parse_streaming_increment(chunk, self.tools)
             all_calls.extend(result.calls)
 
-        func_calls = [c for c in all_calls if c.name]
-        self.assertEqual(len(func_calls), 1)
-        self.assertEqual(func_calls[0].name, "get_weather")
-        full_params = "".join(c.parameters for c in all_calls if c.parameters)
-        self.assertEqual(json.loads(full_params), {"city": "Beijing"})
+        by_index = {}
+        for c in all_calls:
+            entry = by_index.setdefault(c.tool_index, {"name": "", "params": ""})
+            if c.name:
+                entry["name"] = c.name
+            if c.parameters:
+                entry["params"] += c.parameters
+
+        self.assertEqual(len(by_index), 2)
+        self.assertEqual(by_index[0]["name"], "get_weather")
+        self.assertEqual(json.loads(by_index[0]["params"]), {"city": "Beijing"})
+        self.assertEqual(by_index[1]["name"], "search")
+        self.assertEqual(json.loads(by_index[1]["params"]), {"query": "forecast"})
 
 
 if __name__ == "__main__":
