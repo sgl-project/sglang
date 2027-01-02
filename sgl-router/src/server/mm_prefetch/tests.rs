@@ -658,6 +658,38 @@ fn data_url_round_trips_the_bytes() {
 }
 
 #[test]
+fn cache_expires_before_evicting_live_lru() {
+    let start = Instant::now();
+    let ttl = Duration::from_secs(10);
+    let short = Duration::from_secs(1);
+    for refresh in [false, true] {
+        let mut cache = MediaCache::new(4, ttl);
+        let data = || ("x".into(), 1);
+        if refresh {
+            cache.insert("a", data(), start, short);
+            cache.insert("b", data(), start, ttl);
+            assert!(cache.get("a", start).is_some());
+        } else {
+            cache.insert("b", data(), start, ttl);
+            cache.insert("a", data(), start, short);
+        }
+        cache.insert("c", data(), start + short, ttl);
+        assert!(cache.entries.contains_key("b"));
+        assert_eq!(cache.stats().evicted_expired, 1);
+        assert_eq!(cache.stats().evicted_capacity, 0);
+        cache.insert("d", data(), start + short, ttl);
+        assert_eq!(cache.stats().evicted_capacity, 1);
+        cache.insert("c", data(), start + short, short);
+        assert!(cache.get("c", start + short * 2).is_none());
+        assert_eq!(cache.stats().bytes, 2);
+        assert_eq!(cache.stats().evicted_expired, 2);
+        cache.insert("e", data(), start + short + ttl, ttl);
+        assert_eq!(cache.stats().evicted_expired, 3);
+        assert_eq!(cache.stats().entries, 1);
+    }
+}
+
+#[test]
 fn cache_honours_ttl_and_lru() {
     let t0 = Instant::now();
     let ttl = Duration::from_secs(10);
