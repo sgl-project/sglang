@@ -62,6 +62,15 @@ def _pr_value(value, job, jobs):
 
 
 def _pr_expr(expr, job, jobs):
+    # A label in maintenance runs the job on ubuntu-latest only to fail it,
+    # so the runner is the label after `||`.
+    if m := re.fullmatch(
+        r"contains\(needs\.check-changes\.outputs\.maintenance_runners, .+\)"
+        r" && 'ubuntu-latest' \|\| (.+)",
+        expr,
+        re.S,
+    ):
+        return _pr_expr(m.group(1), job, jobs)
     if m := re.fullmatch(r"format\('([^']*)',\s*(.+)\)", expr, re.S):
         return m.group(1).replace("{0}", _pr_expr(m.group(2), job, jobs))
     if m := re.fullmatch(r"fromJson\((.+)\)", expr, re.S):
