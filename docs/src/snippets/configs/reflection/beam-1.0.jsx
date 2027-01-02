@@ -4,7 +4,6 @@ export const config = {
   hardware: [
     { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96GB", vendor: "blackwell" },
   ],
-  groupHardware: false,
   showPlaygroundLink: false,
   accuracyLabels: [["gsm8k_pct", "GSM8K", "%"]],
   matchDims: [

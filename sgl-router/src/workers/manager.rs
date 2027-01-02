@@ -918,7 +918,8 @@ async fn register_one(
                     worker_url = %worker_url,
                     "worker manager: refused to register prefill worker: --decode-dispatch-limit \
                      needs prefill engines with --optimistic-prefill-attempts above 0 or \
-                     --disaggregation-decode-allocation-policy set to prefill_complete or prefill_start",
+                     --disaggregation-decode-allocation-policy set to prefill_complete, \
+                     prefill_start or just_in_time",
                 );
                 return Err(RegisterWorkerError::DecodeDispatchIncompatible);
             }
@@ -950,6 +951,7 @@ async fn register_one(
         supports_inline_system: info.supports_inline_system,
         prefill_answers_alone: info.prefill_answers_alone,
         media_url_policy: info.media_url_policy,
+        modality_support: info.modality_support,
         server_info_missing: info.server_info_missing,
     };
     let subscribe_kv = spec.mode != WorkerMode::Decode;

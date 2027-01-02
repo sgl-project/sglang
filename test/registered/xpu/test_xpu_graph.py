@@ -12,10 +12,12 @@ Usage:
 import time
 import unittest
 from contextlib import contextmanager
+from importlib.metadata import version
 from types import SimpleNamespace
 
 import numpy as np
 import torch
+from packaging.version import Version
 
 from sglang.benchmark.model_batch import (
     _init_process_global_configs,
@@ -234,11 +236,17 @@ class TestXPUGraph(CustomTestCase):
                 bench_runner.synchronize()
                 return prefill_logits_cpu, output_ids, prefill_replays
 
+        kernel_version = Version(version("sglang-kernel-xpu"))
         for case_name, full_inputs, expected_buckets in (
             ("at_cap", [base_p0[:128], base_p1[:128]], [128, 128]),
             ("above_cap", [base_p0[:136], base_p1[:120]], [128]),
         ):
             with self.subTest(case=f"prefix_extend_{case_name}"):
+                if case_name == "at_cap" and kernel_version < Version("0.10.0"):
+                    self.skipTest(
+                        "Zero-length query slots require sglang-kernel-xpu >= 0.10.0 "
+                        "(https://github.com/sgl-project/sgl-kernel-xpu/pull/641)"
+                    )
                 g_logits, g_ids, prefill_replays = run_prefix_pass(
                     full_inputs, cut_len=64, use_graph=True
                 )

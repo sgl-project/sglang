@@ -115,7 +115,7 @@ class MRotaryEmbedding(RotaryEmbedding):
         assert len(section) == 3 and sum(section) == num_pairs, (
             f"mrope_section {section} must be three axes summing to {num_pairs}"
         )
-        if self.mrope_interleaved_glm:
+        if self.mrope_interleaved and self.mrope_interleaved_glm:
             axes = []
             spent = [0, 0, 0]
             for lane in range(num_pairs):
@@ -133,6 +133,12 @@ class MRotaryEmbedding(RotaryEmbedding):
             axes = [axis for axis, size in enumerate(section) for _ in range(size)]
         return torch.tensor(axes, dtype=torch.long, device=self.cos_sin_cache.device)
 
+    def _gather_glm_axes(
+        self, cos: torch.Tensor, sin: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        axes = self.axis_map.to(cos.device).expand(1, cos.shape[1], -1)
+        return cos.gather(0, axes).squeeze(0), sin.gather(0, axes).squeeze(0)
+
     @property
     def _legacy_axis_map(self) -> Optional[torch.Tensor]:
         """The map only where the older rope kernels read it; one is out of tree."""
@@ -149,7 +155,9 @@ class MRotaryEmbedding(RotaryEmbedding):
         cos_sin = self.cos_sin_cache[positions]
         last_dim = cos_sin.size()[-1]
         cos, sin = cos_sin.chunk(2, dim=-1)
-        if self.mrope_interleaved:
+        if self.mrope_interleaved and self.mrope_interleaved_glm:
+            cos, sin = self._gather_glm_axes(cos, sin)
+        elif self.mrope_interleaved:
             # Runs in prefill and decode: both halves must support triton.
             prefill_backend, decode_backend = attention_backends()
             if support_triton(prefill_backend) and support_triton(decode_backend):
@@ -200,7 +208,9 @@ class MRotaryEmbedding(RotaryEmbedding):
         cos, sin = cos_sin.chunk(2, dim=-1)
         if positions.ndim == 2:
             assert self.mrope_section
-            if self.mrope_interleaved:
+            if self.mrope_interleaved and self.mrope_interleaved_glm:
+                cos, sin = self._gather_glm_axes(cos, sin)
+            elif self.mrope_interleaved:
                 cos = apply_interleaved_rope(cos, self.mrope_section)
                 sin = apply_interleaved_rope(sin, self.mrope_section)
             else:
@@ -265,8 +275,7 @@ class MRotaryEmbedding(RotaryEmbedding):
         if positions.ndim == 2 and self.mrope_section:
             return self.forward_triton(positions, query, key)
         if (
-            _is_hip
-            and self.mrope_section
+            self.mrope_section
             and fused_set_kv_buffer_arg is None
             and positions.is_contiguous()
             and query.ndim == 2
@@ -286,6 +295,8 @@ class MRotaryEmbedding(RotaryEmbedding):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         assert self.mrope_section
         self._match_cos_sin_cache_dtype(query)
+        if self.axis_map is not None and self.axis_map.device != query.device:
+            self.axis_map = self.axis_map.to(query.device)
         triton_mrope_fused(
             query,
             key,
@@ -297,7 +308,7 @@ class MRotaryEmbedding(RotaryEmbedding):
             self.mrope_interleaved,
             self.mrope_interleaved_glm,
             self.is_neox_style,
-            self._legacy_axis_map,
+            self.axis_map,
         )
         return query, key
 

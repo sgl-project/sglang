@@ -75,6 +75,7 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
             kv_rotation_base=None,
             last_node=object(),
             swa_branching_seqlen=None,
+            swa_checkpoint_hint=None,
         )
         return cache, component, req
 
@@ -163,7 +164,7 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
         ]
         self.assertEqual(prepare_params.prev_prefix_len, 2)
         component.free_out_of_window_slots.assert_called_once_with(
-            req, 3, prepare_params, retain_from=None
+            req, 3, prepare_params, retain_ranges=[]
         )
         component.cleanup_after_caching_req.assert_called_once_with(
             req, is_finished=False, insert_params=prepare_params
@@ -599,7 +600,7 @@ class TestDecodePrebuilt(unittest.TestCase):
         scheduler.tree_cache = MagicMock()
         scheduler.model_config = MagicMock()
         scheduler.spec_algorithm = MagicMock()
-        scheduler.draft_worker = None
+        scheduler.spec_worker = None
         scheduler.max_running_requests = 1
         scheduler.future_map = MagicMock()
         scheduler.schedule_planner = MagicMock()
@@ -608,6 +609,7 @@ class TestDecodePrebuilt(unittest.TestCase):
         scheduler.ngram_embedding_manager = MagicMock()
         scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
         scheduler.running_reqs = KeyedReqList(ListKind.DECODING)
+        scheduler.disagg_decode_admit_cap = None
         return scheduler
 
     def test_prebuilt_waits_for_a_free_sparse_resident_row(self):

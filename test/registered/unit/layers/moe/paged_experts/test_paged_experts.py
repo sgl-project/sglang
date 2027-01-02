@@ -819,7 +819,7 @@ class TestSizing(CustomTestCase):
         """SGLang's own Mamba accounting (``KVCacheConfigurator._handle_max_mamba_cache``) on
         a configurator of one GPU without speculative decoding: the bytes it deducts and the
         Mamba pool size it settles on."""
-        from sglang.srt.mem_cache import kv_cache_configurator as kvc_mod
+        from sglang.srt.mem_cache.kv_cache_configurator import configurator as kvc_mod
 
         sched = self._schedule(**schedule)
         context = SimpleNamespace(
@@ -918,7 +918,7 @@ class TestSizing(CustomTestCase):
         reserve at the same width. Pins the explicit --max-mamba-cache-size branch
         against the hand-computed charge with the max width; a control shows the
         initial width would undercharge."""
-        from sglang.srt.mem_cache import kv_cache_configurator as kvc_mod
+        from sglang.srt.mem_cache.kv_cache_configurator import configurator as kvc_mod
 
         per_slot = 1_000_000
         d_init, d_max, ratio = 2, 6, 2
