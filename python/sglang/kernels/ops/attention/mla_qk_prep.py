@@ -17,8 +17,8 @@ def concat_and_cast_mha_k_kernel(
     nope_dim: tl.constexpr,
     rope_dim: tl.constexpr,
 ):
-    pid_loc = tl.program_id(0)
-    head_range = tl.arange(0, head_cnt)
+    pid_loc = tl.program_id(0).to(tl.int64)
+    head_range = tl.arange(0, head_cnt).to(tl.int64)
 
     k_head_ptr = k_ptr + pid_loc * k_stride0 + head_range[:, None] * k_stride1
 
@@ -62,8 +62,8 @@ def concat_and_cast_mha_k_pad_kernel(
     tl.arange needs a power-of-two extent, so walk HEAD_BLOCK == next_power_of_2(head_cnt)
     lanes and mask the tail.
     """
-    pid_loc = tl.program_id(0)
-    head_range = tl.arange(0, HEAD_BLOCK)
+    pid_loc = tl.program_id(0).to(tl.int64)
+    head_range = tl.arange(0, HEAD_BLOCK).to(tl.int64)
     head_mask = head_range < head_cnt
 
     k_head_ptr = k_ptr + pid_loc * k_stride0 + head_range[:, None] * k_stride1
@@ -79,7 +79,7 @@ def concat_and_cast_mha_k_pad_kernel(
     dst_nope_ptr = k_head_ptr + nope_offs[None, :]
 
     nope_mask = tl.broadcast_to(head_mask[:, None], (HEAD_BLOCK, nope_dim))
-    src_nope = tl.load(src_nope_ptr, mask=nope_mask, other=0)
+    src_nope = tl.load(src_nope_ptr, mask=nope_mask, other=0.0)
     tl.store(dst_nope_ptr, src_nope, mask=nope_mask)
 
     rope_offs = tl.arange(0, rope_dim)
@@ -171,7 +171,7 @@ def concat_and_cast_q_fp8_heads_kernel(
 ):
     # (token, head block) per program, so any head count (Kimi-K3.1: 12 / 96) works.
     t = tl.program_id(0).to(tl.int64)
-    hr = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    hr = (tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)).to(tl.int64)
     hm = hr[:, None] < H
     dst = out_ptr + t * out_s0 + hr[:, None] * out_s1
     no = tl.arange(0, NOPE)
@@ -243,8 +243,8 @@ def concat_and_cast_q_fp8_pad_kernel(
     # two strided copy_() it replaces; ~3.7x faster because copy_ into the
     # 64-head-padded buffer is strided (~4.5x off memory-bound).  Strides are passed in,
     # so q_nope/q_rope may be views of a [T, H, NOPE+ROPE] q (head-stride != last-dim).
-    pid = tl.program_id(0)
-    hr = tl.arange(0, H)
+    pid = tl.program_id(0).to(tl.int64)
+    hr = tl.arange(0, H).to(tl.int64)
     qpad_head = qpad_ptr + pid * qpad_s0 + hr[:, None] * qpad_s1
     no = tl.arange(0, NOPE)
     src_n = tl.load(q_nope_ptr + pid * nope_s0 + hr[:, None] * nope_s1 + no[None, :])
@@ -333,7 +333,7 @@ def absorbed_bmm_concat_cast_q_fp8_kernel(
     # fp32 differences can occasionally flip the bf16 (and hence fp8)
     # rounding.
     pid_m = tl.program_id(0)
-    h = tl.program_id(1)
+    h = tl.program_id(1).to(tl.int64)
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     m_mask = offs_m < T
     # token-row offsets in int64: T * row-stride can exceed int32 (e.g. 128
