@@ -42,6 +42,14 @@ __global__ void dispatch_probability_kernel(
   if (idx >= N) return;
 
   const int32_t logical_id = in_topk_ids[idx];
+  // The router pads unused TopK slots with -1 (CUDA-graph padding rows).
+  // An invalid id must not index log2phy_map: the OOB read either faults
+  // or fabricates a physical id that would dispatch a padded token. Pass
+  // the sentinel through unchanged; padded rows never reach the experts.
+  if (logical_id < 0) {
+    out_topk_ids[idx] = -1;
+    return;
+  }
   const int32_t* row_map = log2phy_map + logical_id * MAX_COPIES;
   const float* row_prob = log2phy_prob + logical_id * MAX_COPIES;
 
