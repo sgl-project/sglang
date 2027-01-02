@@ -36,9 +36,6 @@ class StandaloneWorkerV2(EAGLEWorkerV2):
         # The KV-only prefill split is for NextN drafts.
         return False
 
-    def _maybe_share_embed_before_pool_sizing(self) -> None:
-        pass
-
     def _share_target_embed_and_head(self) -> None:
         if get_spec().speculative_token_map is not None:
             raise ValueError(
@@ -46,7 +43,6 @@ class StandaloneWorkerV2(EAGLEWorkerV2):
                 "speculative decoding because the draft model uses its own "
                 "full-vocabulary embedding and lm_head."
             )
-        self.target_embed_and_head_shared = True
 
     def init_lm_head(self) -> None:
         # Standalone drafts use their own embeddings and lm_head.

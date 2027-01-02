@@ -224,7 +224,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
         self.topk = get_spec().speculative_eagle_topk
         if get_spec().speculative_use_rejection_sampling:
             assert self.topk == 1, "Chain speculative sampling supports only topk=1"
-        # Decided in alloc_memory_pool, once init_lm_head has fixed the draft logits width.
+        # Decided in alloc_memory_pool (init_lm_head fixes the draft logits width during __init__).
         self.use_fused_draft_sample = False
         self.speculative_num_steps = get_spec().speculative_num_steps
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
@@ -251,7 +251,6 @@ class EAGLEWorkerV2(BaseSpecWorker):
         self.seed_dsa_topk_from_draft_extend = False
         self.can_split_prefill_draft_extend = False
         self.tree_mask_mode = default_tree_mask_mode()
-        self.target_embed_and_head_shared = False
         self.hot_token_id = None
         self.adaptive_controller: Optional[AdaptiveController] = None
 
@@ -288,7 +287,11 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 )
             self._init_dsa_index_share_state()
             self.can_split_prefill_draft_extend = self._can_split_prefill_draft_extend()
-            self._maybe_share_embed_before_pool_sizing()
+            # Share the target's embedding and lm_head before the scheduler sizes
+            # the KV pool, so draft models that share them release duplicate
+            # vocabulary tensors before free-VRAM profiling rather than after
+            # the KV budget is fixed.
+            self._share_target_embed_and_head()
             self.adaptive_controller = self._init_adaptive_controller()
 
     def _resolve_draft_parallel_layout(self):
@@ -322,17 +325,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
             and metadata_buffer_device() == "cpu"
         )
 
-    def _maybe_share_embed_before_pool_sizing(self) -> None:
-        """Under embedding replication the draft loads its own full embedding table on
-        every rank. Share the target's now, so that copy is freed before the scheduler
-        sizes the KV pool instead of after."""
-        if envs.SGLANG_ENABLE_EMBED_REPLICATION.get():
-            self._share_target_embed_and_head()
-
     def _share_target_embed_and_head(self) -> None:
         self.hot_token_id = init_draft_token_map(self.speculative_algorithm)
         self.init_lm_head()
-        self.target_embed_and_head_shared = True
 
     @property
     def last_shared_read_runner(self):
@@ -391,8 +386,6 @@ class EAGLEWorkerV2(BaseSpecWorker):
         check_draft_branch_tail_copy(
             self.draft_runner.token_to_kv_pool, self.topk, get_schedule().page_size
         )
-        if not self.target_embed_and_head_shared:
-            self._share_target_embed_and_head()
         self._init_draft_probs_vocab_scatter()
         # The draft samples over its own logits: a hot-token map narrows them below the
         # target vocabulary, to widths the fused kernel may not take.

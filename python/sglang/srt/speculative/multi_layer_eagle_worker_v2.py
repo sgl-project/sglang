@@ -311,6 +311,11 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
         self.tree_mask_mode = default_tree_mask_mode()
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
 
+        # Share the target's embedding and lm_head across all draft runners before
+        # the scheduler sizes the KV pool, so draft models that share them release
+        # duplicate vocabulary tensors before free-VRAM profiling.
+        self.init_lm_head()
+
     def draft_model_runners(self) -> tuple[ModelRunner, ...]:
         return tuple(self.draft_runner_list)
 
@@ -340,7 +345,6 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
         check_draft_branch_tail_copy(
             self.draft_runner.token_to_kv_pool, self.topk, get_schedule().page_size
         )
-        self.init_lm_head()
         self._init_boundary_kv_fix_state()
 
     def init_attention_backends(self):
