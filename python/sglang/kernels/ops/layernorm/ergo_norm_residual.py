@@ -11,6 +11,19 @@ _MAX_WARPS = 16 if is_hip() else 32
 
 # x * rsqrt(mean(x^2) + eps) * weight matches F.rms_norm rounding order.
 @triton.jit
+def _rms_norm_fp32(x, eps: tl.constexpr, H: tl.constexpr):
+    ms = tl.sum(x * x, axis=0) / H
+    if ms < float("inf"):
+        out = x * tl.rsqrt(ms + eps)
+    else:
+        scale = tl.max(tl.abs(x), axis=0)
+        xs = x / scale
+        scaled_eps = (eps / scale) / scale
+        out = xs * tl.rsqrt(tl.sum(xs * xs, axis=0) / H + scaled_eps)
+    return out
+
+
+@triton.jit
 def _ergo_norm_residual_norm_kernel(
     ro, no, bp, rp, bw, bc, rc, nw, eps: tl.constexpr, H: tl.constexpr, B: tl.constexpr
 ):
@@ -18,13 +31,13 @@ def _ergo_norm_residual_norm_kernel(
     m = o < H
     br = tl.load(bp + row + o, mask=m, other=0.0).to(tl.float32)
     bwv = tl.load(bw + o, mask=m, other=0.0)
-    bn = br * tl.rsqrt(tl.sum(br * br, axis=0) / H + eps) * bwv
+    bn = _rms_norm_fp32(br, eps, H) * bwv
     bcv = tl.load(bc + o, mask=m, other=0.0)
     rcv = tl.load(rc + o, mask=m, other=0.0)
     res = bcv * bn + rcv * tl.load(rp + row + o, mask=m, other=0.0)
     tl.store(ro + row + o, res, mask=m)
     nwv = tl.load(nw + o, mask=m, other=0.0)
-    nxt = res * tl.rsqrt(tl.sum(res * res, axis=0) / H + eps) * nwv
+    nxt = _rms_norm_fp32(res, eps, H) * nwv
     tl.store(no + row + o, nxt, mask=m)
 
 
