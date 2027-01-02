@@ -1,8 +1,10 @@
 """The `/generate` schema gate (`entrypoints/api_contract.py`): the typed media
 contract that replaced the raw_json passthrough, checked without a server, and
-where the route applies it. Also how `serve_generate_request` writes a stream."""
+where the route applies it. Also how `serve_generate_request` and the Ollama
+routes write a stream."""
 
 import asyncio
+import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -12,6 +14,7 @@ from fastapi.testclient import TestClient
 
 from sglang.srt.entrypoints import http_server
 from sglang.srt.entrypoints.api_contract import generate_contract_error
+from sglang.srt.entrypoints.ollama.serving import OllamaServing
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.utils.json_response import dumps_json
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -264,6 +267,51 @@ class TestGenerateStreamWrites(CustomTestCase):
                     self.assertEqual(asyncio.run(writes(obj, outs, **kwargs)), expected)
         finally:
             http_server._global_state = prior_state
+
+
+class TestOllamaStreamWrites(CustomTestCase):
+    def test_stream_keeps_the_text_of_the_finishing_chunk(self):
+        """A streamed reply must add up to the non-streamed one, also when the
+        last text arrives together with the finish reason, and its only done
+        frame must be the last one."""
+
+        class FakeTokenizerManager:
+            served_model_name = "m"
+            tokenizer = SimpleNamespace(apply_chat_template=lambda *a, **k: [1])
+
+            async def generate_request(self, obj, request):
+                for text in self.texts[:-1] if obj.stream else []:
+                    yield {"text": text, "meta_info": {"finish_reason": None}}
+                finish = {"type": "length", "length": 3}
+                yield {"text": self.texts[-1], "meta_info": {"finish_reason": finish}}
+
+        manager = FakeTokenizerManager()
+        app = FastAPI()
+        app.state.ollama_serving = OllamaServing(manager)
+        app.add_api_route("/api/chat", http_server.ollama_chat, methods=["POST"])
+        app.add_api_route(
+            "/api/generate", http_server.ollama_generate, methods=["POST"]
+        )
+        client = TestClient(app)
+        routes = {
+            "/api/chat": (
+                {"messages": [{"role": "user", "content": "hi"}]},
+                lambda frame: frame["message"]["content"],
+            ),
+            "/api/generate": ({"prompt": "hi"}, lambda frame: frame["response"]),
+        }
+        # Cumulative text per chunk: one chunk, new text at the end, and none.
+        for texts in (["a"], ["a", "a b", "a b c"], ["a", "a b", "a b"]):
+            for route, (body, text_of) in routes.items():
+                with self.subTest(route=route, texts=texts):
+                    manager.texts = texts
+                    body = {"model": "m", **body}
+                    whole = client.post(route, json={**body, "stream": False}).json()
+                    stream = client.post(route, json={**body, "stream": True}).text
+                    frames = [json.loads(line) for line in stream.splitlines()]
+                    self.assertEqual("".join(map(text_of, frames)), text_of(whole))
+                    done = [frame["done"] for frame in frames]
+                    self.assertEqual(done, [False] * (len(frames) - 1) + [True])
 
 
 if __name__ == "__main__":
