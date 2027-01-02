@@ -13,6 +13,26 @@
 
 namespace {
 
+#if defined(CPU_CAPABILITY_AVX512)
+// FP8 E4M3 -> BF16 times 2^8: hi byte = (sign, 1, e3 e2 e1) from a nibble LUT, lo byte = (e0 m2 m1 m0) << 4.
+// Per 32-column group, lo_cols holds columns {0-3,8-11,16-19,24-27} and hi_cols {4-7,12-15,20-23,28-31}.
+inline __attribute__((always_inline)) void cvt_fp8_to_bf16_unpack(__m512i b8, __m512bh& lo_cols, __m512bh& hi_cols) {
+  const __m512i vlut = _mm512_broadcast_i32x4(_mm_set_epi64x(0xC7C6C5C4C3C2C1C0ULL, 0x4746454443424140ULL));
+  // Variable shifts take the data only from a register, so one load of b8 feeds both (immediate shifts re-read it).
+  const __m512i shift = _mm512_set1_epi16(4);
+  const __m512i hi = _mm512_shuffle_epi8(vlut, _mm512_and_si512(_mm512_srlv_epi16(b8, shift), _mm512_set1_epi8(0x0F)));
+  const __m512i lo = _mm512_and_si512(_mm512_sllv_epi16(b8, shift), _mm512_set1_epi8((char)0xF0));
+  lo_cols = (__m512bh)_mm512_unpacklo_epi8(lo, hi);
+  hi_cols = (__m512bh)_mm512_unpackhi_epi8(lo, hi);
+}
+
+// Same conversion for 32 packed columns, with columns 0-15 in first and 16-31 in second.
+inline __attribute__((always_inline)) void cvt_fp8_to_bf16_ordered(__m512i b8, __m512bh& first, __m512bh& second) {
+  const __m512i order = _mm512_set_epi64(7, 3, 6, 2, 5, 1, 4, 0);
+  cvt_fp8_to_bf16_unpack(_mm512_permutexvar_epi64(order, b8), first, second);
+}
+#endif
+
 inline void unpack_B(
     at::BFloat16* __restrict__ Btmp,
     const at::Float8_e4m3fn* __restrict__ packed_B,
@@ -42,11 +62,8 @@ inline void unpack_B(
       _mm_prefetch(b_ptr + (k + PREFETCH_SIZE_K) * ldb2, _MM_HINT_T0);
     }
 
-    __m256i b8_0 = _mm512_extracti32x8_epi32(b8, 0);
-    __m256i b8_1 = _mm512_extracti32x8_epi32(b8, 1);
-
-    __m512bh bf16_0 = CVT_FP8_TO_BF16(b8_0);
-    __m512bh bf16_1 = CVT_FP8_TO_BF16(b8_1);
+    __m512bh bf16_0, bf16_1;
+    cvt_fp8_to_bf16_ordered(b8, bf16_0, bf16_1);
 
     // Apply scale
     __m512 f0_lo = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32((__m512i)bf16_0, 0));
@@ -92,11 +109,8 @@ inline void unpack_B(
       _mm_prefetch(b_ptr + (k + PREFETCH_SIZE_K) * ldb2, _MM_HINT_T0);
     }
 
-    __m256i b8_0 = _mm512_extracti32x8_epi32(b8, 0);
-    __m256i b8_1 = _mm512_extracti32x8_epi32(b8, 1);
-
-    __m512bh bf16_0 = CVT_FP8_TO_BF16(b8_0);
-    __m512bh bf16_1 = CVT_FP8_TO_BF16(b8_1);
+    __m512bh bf16_0, bf16_1;
+    cvt_fp8_to_bf16_ordered(b8, bf16_0, bf16_1);
     _mm512_storeu_si512(Btmp + k * ldb_tmp * 2 + 0, (__m512i)bf16_0);
     _mm512_storeu_si512(Btmp + k * ldb_tmp * 2 + 32, (__m512i)bf16_1);
   }
@@ -118,7 +132,9 @@ struct tinygemm_kernel_nn {
       int64_t lda,
       int64_t ldb,
       int64_t ldc,
-      int64_t block_size_K) {
+      int64_t block_size_K,
+      int64_t b_panel_stride = 0,
+      int64_t scale_panel_stride = 0) {
     TORCH_CHECK(false, "tinygemm_kernel_nn: scalar path not implemented!");
   }
 };
@@ -137,13 +153,18 @@ struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, scale_mode, has_bias,
       int64_t lda,
       int64_t ldb,
       int64_t ldc,
-      int64_t block_size_K) {
+      int64_t block_size_K,
+      // BLOCK_N = 64 only: offsets of the second 32-column panel, in uint16 for B and floats for scale
+      int64_t b_panel_stride = 0,
+      int64_t scale_panel_stride = 0) {
     constexpr int ROWS = BLOCK_M;
     constexpr int COLS = BLOCK_N / 16;
 
-    // prefetch distance
-    constexpr int PREFETCH_SIZE_K = 64;
+    // prefetch distance (in k-pairs); 32 is the best point once the cvt is cheap
+    constexpr int PREFETCH_SIZE_K = 32;
     constexpr int PREFETCH_SIZE_KB = 1;
+    // weights stream from DRAM: prefetch them into L2 (T1) further ahead than the L1 activation prefetch
+    constexpr int PREFETCH_B_K = 64;
 
     __m512bh va;
     __m512bh vb[COLS];
@@ -151,6 +172,17 @@ struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, scale_mode, has_bias,
     __m512 vsum[ROWS * COLS];
 
     const __m512 vexp = _mm512_castsi512_ps(_mm512_set1_epi32(kFP8_BIAS));
+
+    static_assert(COLS % 2 == 0);
+
+    // natural column order -> the order cvt_fp8_to_bf16_unpack produces, for bias and per-channel scales
+    auto to_unpack_order = [](__m512& lo, __m512& hi) {
+      const __m512i idx0 = _mm512_set_epi32(27, 26, 25, 24, 19, 18, 17, 16, 11, 10, 9, 8, 3, 2, 1, 0);
+      const __m512i idx1 = _mm512_set_epi32(31, 30, 29, 28, 23, 22, 21, 20, 15, 14, 13, 12, 7, 6, 5, 4);
+      const __m512 n0 = lo, n1 = hi;
+      lo = _mm512_permutex2var_ps(n0, idx0, n1);
+      hi = _mm512_permutex2var_ps(n0, idx1, n1);
+    };
 
     auto loadc = [&](auto i) {
       constexpr int col = i % COLS;
@@ -161,6 +193,14 @@ struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, scale_mode, has_bias,
       }
     };
     Unroll<ROWS * COLS>{}(loadc);
+    if constexpr (has_bias) {
+      Unroll<ROWS * COLS>{}([&](auto i) {
+        constexpr int col = i % COLS;
+        if constexpr (col % 2 == 0) {
+          to_unpack_order(vc[i], vc[i + 1]);
+        }
+      });
+    }
 
     const int64_t lda2 = lda >> 1;
     const int64_t ldb2 = ldb;  // ldb * 2 >> 1;
@@ -179,12 +219,12 @@ struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, scale_mode, has_bias,
       }
       if constexpr (row == 0) {
         if constexpr (col % 2 == 0) {
-          __m512i b8 = _mm512_loadu_si512(b_ptr + k * ldb2 + col * 16);
-          if constexpr (PREFETCH_SIZE_K > 0) {
-            _mm_prefetch(b_ptr + (k + PREFETCH_SIZE_K) * ldb2 + col * 16, _MM_HINT_T0);
+          const uint16_t* b_k = b_ptr + k * ldb2 + (col / 2) * b_panel_stride;
+          const __m512i b8 = _mm512_loadu_si512(b_k);
+          if constexpr (PREFETCH_B_K > 0) {
+            _mm_prefetch(b_k + PREFETCH_B_K * ldb2, _MM_HINT_T1);
           }
-          vb[col + 0] = CVT_FP8_TO_BF16(_mm512_extracti32x8_epi32(b8, 0));
-          vb[col + 1] = CVT_FP8_TO_BF16(_mm512_extracti32x8_epi32(b8, 1));
+          cvt_fp8_to_bf16_unpack(b8, vb[col + 0], vb[col + 1]);
         }
       }
       vsum[i] = _mm512_dpbf16_ps(vsum[i], va, vb[col]);
@@ -196,7 +236,9 @@ struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, scale_mode, has_bias,
       for (int64_t kb = 0; kb < KB; ++kb) {
         int64_t kb_start = kb * BLOCK_K2;
         int64_t kb_end = std::min(K >> 1, kb_start + BLOCK_K2);
-        __m512 vscale = _mm512_mul_ps(_mm512_set1_ps(scale[kb]), vexp);
+        __m512 vscale[COLS / 2];
+        Unroll<COLS / 2>{}(
+            [&](auto p) { vscale[p] = _mm512_mul_ps(_mm512_set1_ps(scale[p * scale_panel_stride + kb]), vexp); });
         if constexpr (PREFETCH_SIZE_KB > 0) {
           _mm_prefetch(scale + kb + PREFETCH_SIZE_KB, _MM_HINT_T0);
         }
@@ -204,7 +246,10 @@ struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, scale_mode, has_bias,
         for (int k = kb_start; k < kb_end; ++k) {
           Unroll<ROWS * COLS>{}(compute, k);
         }
-        Unroll<ROWS * COLS>{}([&](auto i) { vc[i] = _mm512_fmadd_ps(vsum[i], vscale, vc[i]); });
+        Unroll<ROWS * COLS>{}([&](auto i) {
+          constexpr int panel = (i % COLS) / 2;
+          vc[i] = _mm512_fmadd_ps(vsum[i], vscale[panel], vc[i]);
+        });
       }
     } else {
       Unroll<ROWS * COLS>{}([&](auto i) { vsum[i] = _mm512_setzero_ps(); });
@@ -213,16 +258,35 @@ struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, scale_mode, has_bias,
         Unroll<ROWS * COLS>{}(compute, k);
       }
       if constexpr (scale_mode == FP8ScaleMode::PerChannel) {
-        Unroll<ROWS * COLS>{}([&](auto i) {
-          constexpr int col = i % COLS;
-          __m512 vscale = _mm512_mul_ps(_mm512_loadu_ps(scale + col * 16), vexp);
-          vc[i] = _mm512_fmadd_ps(vsum[i], vscale, vc[i]);
+        Unroll<COLS / 2>{}([&](auto p) {
+          const float* panel_scale = scale + p * scale_panel_stride;
+          __m512 s0 = _mm512_loadu_ps(panel_scale), s1 = _mm512_loadu_ps(panel_scale + 16);
+          to_unpack_order(s0, s1);
+          s0 = _mm512_mul_ps(s0, vexp);
+          s1 = _mm512_mul_ps(s1, vexp);
+          Unroll<ROWS>{}([&](auto row) {
+            const int i = row * COLS + p * 2;
+            vc[i] = _mm512_fmadd_ps(vsum[i], s0, vc[i]);
+            vc[i + 1] = _mm512_fmadd_ps(vsum[i + 1], s1, vc[i + 1]);
+          });
         });
       } else {
         const __m512 vscale = _mm512_mul_ps(_mm512_set1_ps(scale[0]), vexp);
         Unroll<ROWS * COLS>{}([&](auto i) { vc[i] = _mm512_fmadd_ps(vsum[i], vscale, vc[i]); });
       }
     }
+
+    // restore natural column order
+    const __m512i vidx_nat0 = _mm512_set_epi32(23, 22, 21, 20, 7, 6, 5, 4, 19, 18, 17, 16, 3, 2, 1, 0);
+    const __m512i vidx_nat1 = _mm512_set_epi32(31, 30, 29, 28, 15, 14, 13, 12, 27, 26, 25, 24, 11, 10, 9, 8);
+    Unroll<ROWS * COLS>{}([&](auto i) {
+      constexpr int col = i % COLS;
+      if constexpr (col % 2 == 0) {
+        const __m512 a0 = vc[i], a1 = vc[i + 1];
+        vc[i] = _mm512_permutex2var_ps(a0, vidx_nat0, a1);
+        vc[i + 1] = _mm512_permutex2var_ps(a0, vidx_nat1, a1);
+      }
+    });
 
     auto storec = [&](auto i) {
       constexpr int row = i / COLS;
@@ -256,6 +320,20 @@ struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, scale_mode, has_bias,
       ldc,                                                                               \
       block_size_K);
 
+#define LAUNCH_TINYGEMM_KERNEL_NN_2N(MB_SIZE)                                                \
+  tinygemm_kernel_nn<scalar_t, packed_t, scale_mode, has_bias, MB_SIZE, 2 * BLOCK_N>::apply( \
+      mat1,                                                                                  \
+      mat2 + nb * BLOCK_N * packed_K,                                                        \
+      out + nb * BLOCK_N,                                                                    \
+      has_bias ? bias + nb * BLOCK_N : nullptr,                                              \
+      scales2 + scale_offset,                                                                \
+      K,                                                                                     \
+      mat1_strideM,                                                                          \
+      BLOCK_N,                                                                               \
+      out_strideM,                                                                           \
+      block_size_K,                                                                          \
+      BLOCK_N * packed_K / 2,                                                                \
+      scale_offset_per_block(nb + 1) - scale_offset);
 template <typename scalar_t, typename packed_t, FP8ScaleMode scale_mode, bool has_bias>
 struct brgemm {
   template <typename out_t>
@@ -409,7 +487,32 @@ void fp8_scaled_mm_kernel_impl(
       scalar_t* __restrict__ Btmp = use_brgemm ? buffer + tid * buffer_size_per_thread : nullptr;
       alignas(64) float Ctmp[BLOCK_M * BLOCK_N];
 
-      loop_2d<packed_t>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
+      int64_t nb_first = nb0;
+      if (!use_brgemm) {
+        // M <= 4 fits one row tile: run adjacent full column tiles in one 64-column kernel
+        for (; nb_first + 1 < nb1 && (nb_first + 2) * BLOCK_N <= N; nb_first += 2) {
+          const int64_t nb = nb_first;
+          const int64_t scale_offset = scale_offset_per_block(nb);
+          switch (M) {
+            case 1:
+              LAUNCH_TINYGEMM_KERNEL_NN_2N(1);
+              break;
+            case 2:
+              LAUNCH_TINYGEMM_KERNEL_NN_2N(2);
+              break;
+            case 3:
+              LAUNCH_TINYGEMM_KERNEL_NN_2N(3);
+              break;
+            case 4:
+              LAUNCH_TINYGEMM_KERNEL_NN_2N(4);
+              break;
+            default:
+              TORCH_CHECK(false, "fp8_scaled_mm_kernel_impl: unexpected tinygemm M ", M);
+          }
+        }
+      }
+
+      loop_2d<packed_t>(mb0, mb1, nb_first, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
         const float* scale_ptr = scales2 + scale_offset_per_block(nb);
 
         int64_t mb_start = mb * BLOCK_M;
