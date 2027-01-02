@@ -88,6 +88,7 @@ if __name__ == "__main__":
     try:
         unittest.main(warnings="ignore", verbosity=2)
     finally:
-        if torch.cuda.is_available():
+        # TP workers own the CUDA contexts. Avoid creating one just for cleanup.
+        if torch.cuda.is_initialized():
             torch.cuda.empty_cache()
             torch.cuda.synchronize()
