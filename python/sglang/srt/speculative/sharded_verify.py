@@ -17,11 +17,14 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.plugin_kernels.megakernel.spec import VocabShardView
+from sglang.srt.utils import is_hip
 
 if TYPE_CHECKING:
     from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 
 logger = logging.getLogger(__name__)
+
+_is_hip = is_hip()
 
 
 VocabShard = VocabShardView
@@ -648,11 +651,14 @@ def reduce_sharded_token_keys(
         )
     world = tp_group.world_size
     power_of_two_world = world > 0 and (world & (world - 1)) == 0
-    if 0 < keys.shape[0] <= _LL_MAX_ROWS and world <= 16 and power_of_two_world:
+    # The ROCm XGMI probe passes the NVLink-domain check, but the LL and multimem
+    # exchanges need NVLink multicast.
+    nvlink_exchanges = power_of_two_world and not _is_hip
+    if 0 < keys.shape[0] <= _LL_MAX_ROWS and world <= 16 and nvlink_exchanges:
         tokens = _ll_keys(keys, tp_group)
         if tokens is not None:
             return tokens
-    if 0 < keys.shape[0] <= _MC_MAX_ROWS and power_of_two_world:
+    if 0 < keys.shape[0] <= _MC_MAX_ROWS and nvlink_exchanges:
         tokens = _mc_gather_keys(keys, tp_group)
         if tokens is not None:
             return tokens

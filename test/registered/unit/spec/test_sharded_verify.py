@@ -1,6 +1,7 @@
 """Vocabulary-shard equivalence and stock fallback coverage."""
 
 import unittest
+from unittest import mock
 
 import torch
 
@@ -8,10 +9,12 @@ from sglang.srt.distributed.device_communicators.vocab_exchange import (
     gather_full_logits,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.speculative import sharded_verify
 from sglang.srt.speculative.sharded_verify import (
     VocabShard,
     key_splits,
     keys_to_tokens,
+    reduce_sharded_token_keys,
     shard_keys,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -74,6 +77,43 @@ class TestGatherFullLogits(CustomTestCase):
                 shard = VocabShard(start=0, valid=width, vocab_size=1000)
                 got = gather_full_logits(shards[0], shard, _FakeGroup(shards))
                 self.assertTrue(torch.equal(got, full.float()))
+
+
+def _key(value: int, token: int) -> int:
+    return (value << 32) | (0xFFFFFFFF - token)
+
+
+class TestKeyExchangePlatform(CustomTestCase):
+    def test_rocm_skips_the_nvlink_exchanges(self):
+        """On ROCm the one-hop XGMI probe passes the NVLink-domain check, but the LL
+        and multimem exchanges need NVLink multicast: the keys take the group
+        all-gather instead. CUDA still tries the LL exchange first."""
+        # rows 0 and 1 are won by ranks 2 and 0; row 1 ties ranks 0 and 3, smaller id wins
+        per_rank = [
+            torch.tensor([_key(1, 3), _key(9, 4)]),
+            torch.tensor([_key(2, 40), _key(1, 41)]),
+            torch.tensor([_key(7, 85), _key(2, 86)]),
+            torch.tensor([_key(3, 120), _key(9, 121)]),
+        ]
+        group = _FakeGroup(per_rank)
+        nvlink_only = AssertionError("an NVLink exchange ran on ROCm")
+        with (
+            mock.patch.object(sharded_verify, "_is_hip", True, create=True),
+            mock.patch.object(sharded_verify, "_ll_keys", side_effect=nvlink_only),
+            mock.patch.object(
+                sharded_verify, "_mc_gather_keys", side_effect=nvlink_only
+            ),
+        ):
+            got = reduce_sharded_token_keys(per_rank[0], group, splits=1)
+        self.assertEqual(got.tolist(), [85, 4])
+
+        ll_tokens = torch.tensor([7, 7])
+        with (
+            mock.patch.object(sharded_verify, "_is_hip", False, create=True),
+            mock.patch.object(sharded_verify, "_ll_keys", return_value=ll_tokens),
+        ):
+            got = reduce_sharded_token_keys(per_rank[0], group, splits=1)
+        self.assertIs(got, ll_tokens)
 
 
 _TEMPERATURE_ONLY = dict(facts=SamplingFacts())
