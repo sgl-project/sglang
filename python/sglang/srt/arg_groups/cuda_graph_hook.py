@@ -141,6 +141,34 @@ def apply_cuda_graph_compatibility(server_args: Any):
     """
 
     cfg = resolving_view(server_args)
+    if (
+        cfg.cuda_graph_config.prefill.backend == Backend.BREAKABLE
+        and cfg.enable_deterministic_inference
+    ):
+        from sglang.srt.configs.model_config import is_deepseek_dsa
+
+        if is_deepseek_dsa(model_config_of(server_args).hf_config):
+            if (Phase.PREFILL, "backend") in server_args._cuda_graph_config_locked:
+                raise ValueError(
+                    "--enable-deterministic-inference with a DSA model does not "
+                    "support --cuda-graph-backend-prefill breakable: the "
+                    "deterministic attention backends return no DSA indexer "
+                    "metadata, so capture fails in pcg_dsa_indexer_prefill_split. "
+                    "Drop the breakable prefill graph to run prefill eagerly."
+                )
+            logger.warning(
+                "Breakable prefill CUDA graph is incompatible with deterministic "
+                "inference on DSA models (no indexer metadata); disabling prefill "
+                "CUDA graph."
+            )
+            declare_resolution(
+                server_args,
+                "_apply_cuda_graph_compatibility",
+                cuda_graph_config=with_phase(
+                    cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
+                ),
+            )
+            return
     if (Phase.PREFILL, "backend") in server_args._cuda_graph_config_locked:
         return
 
