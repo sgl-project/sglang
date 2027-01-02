@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Callable, List, Optional, Tuple, Union
 
 import numpy as np
@@ -21,6 +23,30 @@ logger = init_logger(__name__)
 
 # Attention backend selection
 scaled_dot_product_attention = F.scaled_dot_product_attention
+
+_hunyuan3d_sm100_fast_path: ContextVar[bool] = ContextVar(
+    "hunyuan3d_sm100_fast_path", default=False
+)
+
+
+@contextmanager
+def hunyuan3d_sm100_fast_path(enabled: bool):
+    token = _hunyuan3d_sm100_fast_path.set(enabled)
+    try:
+        yield
+    finally:
+        _hunyuan3d_sm100_fast_path.reset(token)
+
+
+def is_hunyuan3d_sm100_fast_path_enabled() -> bool:
+    return _hunyuan3d_sm100_fast_path.get()
+
+
+def is_sm100_or_sm103_device(device: torch.device) -> bool:
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return False
+    major, minor = torch.cuda.get_device_capability(device)
+    return (major, minor) in ((10, 0), (10, 3))
 
 
 class CrossAttentionProcessor:
@@ -496,6 +522,19 @@ class VanillaVolumeDecoder:
         xs, ys, zs = torch.meshgrid(x, y, z, indexing="ij")
         xyz_samples = torch.stack((xs, ys, zs), dim=-1).reshape(-1, 3)
 
+        if _hunyuan3d_sm100_fast_path.get() and self._can_use_sm100_fused(
+            latents, geo_decoder
+        ):
+            return self._call_sm100_fused(
+                latents=latents,
+                geo_decoder=geo_decoder,
+                x_1d=x,
+                y_1d=y,
+                z_1d=z,
+                grid_size=grid_size,
+                num_chunks=num_chunks,
+            )
+
         batch_logits = []
         for start in tqdm(
             range(0, xyz_samples.shape[0], num_chunks),
@@ -511,6 +550,209 @@ class VanillaVolumeDecoder:
         grid_logits = grid_logits.view((batch_size, *grid_size)).float()
 
         return grid_logits
+
+    @staticmethod
+    def _can_use_sm100_fused(latents: torch.Tensor, geo_decoder: Callable) -> bool:
+        if not (
+            isinstance(geo_decoder, CrossAttentionDecoder)
+            and latents.is_cuda
+            and is_sm100_or_sm103_device(latents.device)
+            and latents.ndim == 3
+            and int(latents.shape[0]) == 1
+            and latents.dtype in (torch.float16, torch.bfloat16)
+            and geo_decoder.enable_ln_post
+            and int(geo_decoder.output_proj.out_features) == 1
+            and int(geo_decoder.fourier_embedder.num_freqs) > 0
+        ):
+            return False
+        cab = geo_decoder.cross_attn_decoder
+        attn = cab.attn
+        qkv_attn = attn.attention
+        width = int(attn.width)
+        heads = int(attn.heads)
+        if (
+            width <= 0
+            or (width & (width - 1)) != 0
+            or width > 2048
+            or heads <= 0
+            or width // heads != 64
+            or not isinstance(cab.ln_1, nn.LayerNorm)
+            or not isinstance(cab.ln_3, nn.LayerNorm)
+            or not isinstance(geo_decoder.ln_post, nn.LayerNorm)
+            or not isinstance(qkv_attn.q_norm, nn.LayerNorm)
+            or isinstance(cab.mlp.drop_path, DropPath)
+            and cab.mlp.drop_path.drop_prob > 0.0
+        ):
+            return False
+        return True
+
+    @staticmethod
+    def _separable_query_tables(
+        geo_decoder: CrossAttentionDecoder,
+        x_1d: torch.Tensor,
+        y_1d: torch.Tensor,
+        z_1d: torch.Tensor,
+        dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        fe = geo_decoder.fourier_embedder
+        freqs = fe.frequencies.to(device=x_1d.device)
+        n_f = int(fe.num_freqs)
+        inc = bool(fe.include_input)
+        w = geo_decoder.query_proj.weight
+        b = geo_decoder.query_proj.bias
+        tables = []
+        for axis, u in enumerate((x_1d, y_1d, z_1d)):
+            ef = u[:, None] * freqs[None, :]
+            if inc:
+                feat = torch.cat((u[:, None], ef.sin(), ef.cos()), dim=-1).to(dtype)
+                idx = (
+                    [axis]
+                    + list(range(3 + axis * n_f, 3 + (axis + 1) * n_f))
+                    + list(range(3 + (3 + axis) * n_f, 3 + (4 + axis) * n_f))
+                )
+            else:
+                feat = torch.cat((ef.sin(), ef.cos()), dim=-1).to(dtype)
+                idx = list(range(axis * n_f, (axis + 1) * n_f)) + list(
+                    range((3 + axis) * n_f, (4 + axis) * n_f)
+                )
+            w_sub = w[:, idx].contiguous()
+            tables.append(F.linear(feat, w_sub, b if axis == 2 else None).contiguous())
+        return tables[0], tables[1], tables[2]
+
+    @staticmethod
+    def _call_sm100_fused(
+        *,
+        latents: torch.Tensor,
+        geo_decoder: CrossAttentionDecoder,
+        x_1d: torch.Tensor,
+        y_1d: torch.Tensor,
+        z_1d: torch.Tensor,
+        grid_size: list[int],
+        num_chunks: int,
+    ) -> torch.Tensor:
+        from sglang.kernels.ops.diffusion import (
+            fused_linear_gelu_tanh,
+            hunyuan3d_add_bias_layernorm_dot1,
+            hunyuan3d_add_layernorm,
+            hunyuan3d_grid_embed_layernorm,
+            hunyuan3d_head_layernorm_64,
+        )
+
+        device = latents.device
+        dtype = latents.dtype
+        if geo_decoder.downsample_ratio != 1:
+            latents = geo_decoder.latents_proj(latents)
+
+        cab = geo_decoder.cross_attn_decoder
+        attn = cab.attn
+        qkv_attn = attn.attention
+        mlp = cab.mlp
+        heads = int(attn.heads)
+        width = int(attn.width)
+
+        # 1. Precompute K/V ONCE across all grid chunks (zero-copy BSHD->BHSD views).
+        kv_raw = attn.c_kv(cab.ln_2(latents))
+        n_data = int(latents.shape[1])
+        kv_split = kv_raw.view(1, n_data, heads, 128)
+        k_bshd, v_bshd = torch.split(kv_split, 64, dim=-1)
+        k_bshd = qkv_attn.k_norm(k_bshd).contiguous()
+        v_bshd = v_bshd.contiguous()
+        k_t = k_bshd.transpose(1, 2)
+        v_t = v_bshd.transpose(1, 2)
+
+        # 2. Precompute 1D separable Fourier + query_proj tables (3 * G vs G^3).
+        ex, ey, ez = VanillaVolumeDecoder._separable_query_tables(
+            geo_decoder, x_1d, y_1d, z_1d, dtype
+        )
+
+        gy, gz = int(grid_size[1]), int(grid_size[2])
+        total_pts = int(grid_size[0]) * gy * gz
+        # Use 131,072-point chunks on high-VRAM SM100 GPUs to saturate 148 SMs
+        # and eliminate CUDA command-buffer stalls (~1.3 GiB peak scratch).
+        chunk_sz = max(int(num_chunks), 32768)
+        chunk_sz = min(chunk_sz, total_pts)
+
+        grid_flat = torch.empty((total_pts,), device=device, dtype=torch.float32)
+        x_buf = torch.empty((1, chunk_sz, width), device=device, dtype=dtype)
+        ln_buf = torch.empty((1, chunk_sz, width), device=device, dtype=dtype)
+
+        ln1_w, ln1_b, ln1_eps = cab.ln_1.weight, cab.ln_1.bias, cab.ln_1.eps
+        qn_w, qn_b, qn_eps = (
+            qkv_attn.q_norm.weight,
+            qkv_attn.q_norm.bias,
+            qkv_attn.q_norm.eps,
+        )
+        ln3_w, ln3_b, ln3_eps = cab.ln_3.weight, cab.ln_3.bias, cab.ln_3.eps
+        lnp_w, lnp_b, lnp_eps = (
+            geo_decoder.ln_post.weight,
+            geo_decoder.ln_post.bias,
+            geo_decoder.ln_post.eps,
+        )
+        out_w = geo_decoder.output_proj.weight[0].contiguous()
+        out_b = (
+            geo_decoder.output_proj.bias[0:1].contiguous()
+            if geo_decoder.output_proj.bias is not None
+            else None
+        )
+        fc_w, fc_b = mlp.c_fc.weight, mlp.c_fc.bias
+        proj_w, proj_b = mlp.c_proj.weight, mlp.c_proj.bias
+
+        with torch.nn.attention.sdpa_kernel(
+            torch.nn.attention.SDPBackend.CUDNN_ATTENTION
+        ):
+            for start in range(0, total_pts, chunk_sz):
+                end = min(start + chunk_sz, total_pts)
+                cur = end - start
+                x_cur = x_buf[:, :cur]
+                ln_cur = ln_buf[:, :cur]
+
+                hunyuan3d_grid_embed_layernorm(
+                    ex,
+                    ey,
+                    ez,
+                    ln1_w,
+                    ln1_b,
+                    start_idx=start,
+                    count=cur,
+                    gy=gy,
+                    gz=gz,
+                    eps=ln1_eps,
+                    x_out=x_cur,
+                    ln_out=ln_cur,
+                )
+                q = attn.c_q(ln_cur).view(1, cur, heads, 64)
+                hunyuan3d_head_layernorm_64(q, qn_w, qn_b, eps=qn_eps, out=q)
+                attn_out = (
+                    F.scaled_dot_product_attention(q.transpose(1, 2), k_t, v_t)
+                    .transpose(1, 2)
+                    .reshape(1, cur, width)
+                )
+                attn_proj = attn.c_proj(attn_out)
+                hunyuan3d_add_layernorm(
+                    attn_proj,
+                    x_cur,
+                    ln3_w,
+                    ln3_b,
+                    eps=ln3_eps,
+                    sum_out=x_cur,
+                    ln_out=ln_cur,
+                )
+                mlp_h = fused_linear_gelu_tanh(ln_cur.view(cur, width), fc_w, fc_b)
+                mlp_out = F.linear(mlp_h, proj_w, None)
+                hunyuan3d_add_bias_layernorm_dot1(
+                    x_cur.view(cur, width),
+                    mlp_out,
+                    proj_b,
+                    lnp_w,
+                    lnp_b,
+                    out_w,
+                    out_b,
+                    eps=lnp_eps,
+                    occ_out=grid_flat[start:end],
+                )
+                del q, attn_out, attn_proj, mlp_h, mlp_out
+
+        return grid_flat.view((1, *grid_size))
 
 
 class Latent2MeshOutput:
@@ -572,9 +814,45 @@ class MCSurfaceExtractor(SurfaceExtractor):
     def run(self, grid_logit, *, mc_level, bounds, octree_resolution, **kwargs):
         from skimage import measure
 
+        offset = None
+        vol = grid_logit
+        if (
+            _hunyuan3d_sm100_fast_path.get()
+            and isinstance(grid_logit, torch.Tensor)
+            and grid_logit.is_cuda
+            and grid_logit.ndim == 3
+        ):
+            # A marching-cubes cell can only cross mc_level if at least one corner
+            # is >= mc_level and at least one is < mc_level. Cropping to the
+            # tighter bounding box of the two sides padded by 1 voxel on every
+            # side skips empty outer space while producing bit-identical triangles.
+            mask_pos = grid_logit >= mc_level
+            n_pos = int(mask_pos.sum().item())
+            total_vox = grid_logit.numel()
+            if 0 < n_pos < total_vox:
+                mask = mask_pos if n_pos <= (total_vox - n_pos) else ~mask_pos
+                any_x = mask.any(dim=(1, 2))
+                any_y = mask.any(dim=(0, 2))
+                any_z = mask.any(dim=(0, 1))
+                nz_x = torch.nonzero(any_x, as_tuple=False)
+                nz_y = torch.nonzero(any_y, as_tuple=False)
+                nz_z = torch.nonzero(any_z, as_tuple=False)
+                sx, sy, sz = grid_logit.shape
+                x0 = max(0, int(nz_x[0].item()) - 1)
+                x1 = min(sx - 1, int(nz_x[-1].item()) + 1)
+                y0 = max(0, int(nz_y[0].item()) - 1)
+                y1 = min(sy - 1, int(nz_y[-1].item()) + 1)
+                z0 = max(0, int(nz_z[0].item()) - 1)
+                z1 = min(sz - 1, int(nz_z[-1].item()) + 1)
+                if (x1 - x0 + 1) >= 2 and (y1 - y0 + 1) >= 2 and (z1 - z0 + 1) >= 2:
+                    vol = grid_logit[x0 : x1 + 1, y0 : y1 + 1, z0 : z1 + 1]
+                    offset = (x0, y0, z0)
+
         vertices, faces, normals, _ = measure.marching_cubes(
-            grid_logit.cpu().numpy(), mc_level, method="lewiner"
+            vol.cpu().numpy(), mc_level, method="lewiner"
         )
+        if offset is not None:
+            vertices = vertices + np.array(offset, dtype=vertices.dtype)
         grid_size, bbox_min, bbox_size = self._compute_box_stat(
             bounds, octree_resolution
         )

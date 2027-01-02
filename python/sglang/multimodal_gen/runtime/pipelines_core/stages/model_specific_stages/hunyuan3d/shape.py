@@ -16,10 +16,18 @@ import torch
 from sglang.multimodal_gen.configs.pipeline_configs.hunyuan3d import (
     Hunyuan3D2PipelineConfig,
 )
+from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.geometry.mesh import export_to_trimesh
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
+    is_layerwise_offloaded_module,
+)
+from sglang.multimodal_gen.runtime.models.vaes.hunyuan3d_vae import (
+    hunyuan3d_sm100_fast_path,
+    is_sm100_or_sm103_device,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.component_loading import (
     load_transformer_if_needed,
@@ -375,10 +383,18 @@ class Hunyuan3DShapeDenoisingStage(DenoisingStage):
 
         timestep_expanded = timestep.expand(latent_input.shape[0]).to(latents.dtype)
 
-        with set_forward_context(
-            current_timestep=timestep_index,
-            attn_metadata=attn_metadata,
-            forward_batch=batch,
+        use_sm100_fast = (
+            quality_allows(batch.sampling_params.quality, "lossless")
+            and is_sm100_or_sm103_device(latent_input.device)
+            and not is_layerwise_offloaded_module(current_model)
+        )
+        with (
+            hunyuan3d_sm100_fast_path(use_sm100_fast),
+            set_forward_context(
+                current_timestep=timestep_index,
+                attn_metadata=attn_metadata,
+                forward_batch=batch,
+            ),
         ):
             noise_pred = self._predict_noise(
                 current_model=current_model,
@@ -451,18 +467,24 @@ class Hunyuan3DShapeExportStage(PipelineStage):
                 )
 
         latents = batch.latents
+        use_sm100_fast = (
+            quality_allows(batch.sampling_params.quality, "lossless")
+            and isinstance(latents, torch.Tensor)
+            and is_sm100_or_sm103_device(latents.device)
+        )
         if self.config.shape_output_type != "latent":
-            latents = 1.0 / self.vae.scale_factor * latents
-            latents = self.vae(latents)
-            outputs = self.vae.latents2mesh(
-                latents,
-                bounds=self.config.shape_box_v,
-                mc_level=self.config.shape_mc_level,
-                num_chunks=self.config.shape_num_chunks,
-                octree_resolution=self.config.shape_octree_resolution,
-                mc_algo=self.config.shape_mc_algo,
-                enable_pbar=False,
-            )
+            with hunyuan3d_sm100_fast_path(use_sm100_fast):
+                latents = 1.0 / self.vae.scale_factor * latents
+                latents = self.vae(latents)
+                outputs = self.vae.latents2mesh(
+                    latents,
+                    bounds=self.config.shape_box_v,
+                    mc_level=self.config.shape_mc_level,
+                    num_chunks=self.config.shape_num_chunks,
+                    octree_resolution=self.config.shape_octree_resolution,
+                    mc_algo=self.config.shape_mc_algo,
+                    enable_pbar=False,
+                )
         else:
             outputs = latents
 
