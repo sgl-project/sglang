@@ -55,6 +55,21 @@ USE_CPU_AMX = current_platform.is_cpu() and cpu_has_amx_support()
 _USE_AITER_TGEMM = current_platform.is_rocm() and envs.SGLANG_USE_ROCM_AITER_TGEMM
 if _USE_AITER_TGEMM:
     from aiter.tuned_gemm import tgemm
+_IS_CUDA = current_platform.is_cuda()
+_WAN_SM120_LINEAR_BY_DEVICE: dict[torch.device, object] = {}
+
+
+def _resolve_wan_sm120_linear(device: torch.device):
+    from sglang.multimodal_gen.runtime.layers.wan_sm120_linear import (
+        is_wan_sm120_hardware,
+        try_wan_sm120_linear,
+    )
+
+    fn = try_wan_sm120_linear if is_wan_sm120_hardware(device) else False
+    _WAN_SM120_LINEAR_BY_DEVICE[device] = fn
+    return fn
+
+
 # gfx1250 has no tuned hipBLASLt bf16 kernels. For FLUX.2 shapes FlyDSL's a16w16
 # runs 930-960 TFLOPS vs 650-700 for Inductor's templates and ~880 for tgemm, and
 # the TDM kernel another 9-15% on top of that once tuned, loaded or idle. Both are
@@ -366,6 +381,15 @@ def apply_unquantized_linear(
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply a plain linear projection with the runtime's reference semantics."""
+    if _IS_CUDA and x.is_cuda and not torch.compiler.is_compiling():
+        try_fixed_tile = _WAN_SM120_LINEAR_BY_DEVICE.get(x.device)
+        if try_fixed_tile is None:
+            try_fixed_tile = _resolve_wan_sm120_linear(x.device)
+        if try_fixed_tile:
+            result = try_fixed_tile(x, weight, bias)
+            if result is not None:
+                return result
+
     if x.device.type == "mps":
         if x.dtype == weight.dtype and (bias is None or bias.dtype == x.dtype):
             return F.linear(x, weight, bias)

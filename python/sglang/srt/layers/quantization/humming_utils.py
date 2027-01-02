@@ -9,13 +9,14 @@ from humming.schema import BaseWeightSchema, HummingWeightSchema
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe import get_moe_a2a_backend
-from sglang.srt.runtime_context import get_exec
+from sglang.srt.layers.moe.utils import MoeRunnerBackend, is_moe_runner_backend_explicit
+from sglang.srt.runtime_context import get_exec, get_platform
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 
 
-def humming_is_layer_skipped(config: dict[str, Any], prefix: str):
+def humming_is_layer_skipped(config: dict[str, Any] | None, prefix: str):
     if not config:
         return True
 
@@ -103,8 +104,16 @@ def make_humming_deepep_input_schema(
 
 
 def humming_input_schema(layer: FusedMoE) -> HummingInputSchema:
-    """The activation format SGLANG_HUMMING_INPUT_QUANT_CONFIG sets for this layer."""
-    input_quant_config = envs.SGLANG_HUMMING_INPUT_QUANT_CONFIG.get() or {}
+    """Use W4A8 for auto-selected Hopper MXFP4 and preserve explicit settings."""
+    input_quant_config = envs.SGLANG_HUMMING_INPUT_QUANT_CONFIG.get()
+    if (
+        input_quant_config is None
+        and get_platform().is_sm90
+        and not is_moe_runner_backend_explicit(MoeRunnerBackend.HUMMING)
+    ):
+        return HummingInputSchema(
+            a_dtype="float8e4m3", input_scale_group_size=32, input_scale_dtype="float32"
+        )
     if humming_is_layer_skipped(input_quant_config, layer.layer_name):
         return HummingInputSchema()
     # TODO: read input_quant_config from quant_config

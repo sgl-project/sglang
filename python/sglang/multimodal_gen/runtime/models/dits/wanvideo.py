@@ -81,6 +81,11 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin impo
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
+from sglang.multimodal_gen.runtime.models.dits.wan_sm120_quack import (
+    run_wan_linear,
+    try_sm120_quack_linear_gelu_tanh,
+    try_sm120_quack_linear_weights,
+)
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
@@ -151,8 +156,13 @@ class _WanGELUMLP(MLP):
             NVFP4_BIAS_GELU.mark(self)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if FUSED_LINEAR_GELU.is_enabled(self) and can_use_linear_gelu(self.fc_in, x):
-            x = fused_linear_gelu_tanh(x, self.fc_in.weight, self.fc_in.bias)
+        fast_in = None
+        if FUSED_LINEAR_GELU.is_enabled(self):
+            fast_in = try_sm120_quack_linear_gelu_tanh(self.fc_in, x)
+            if fast_in is None and can_use_linear_gelu(self.fc_in, x):
+                fast_in = fused_linear_gelu_tanh(x, self.fc_in.weight, self.fc_in.bias)
+        if fast_in is not None:
+            x = fast_in
         else:
             x, bias = self.fc_in(x)
             x = self._apply_activation(
@@ -160,8 +170,7 @@ class _WanGELUMLP(MLP):
                 bias,
                 use_fused_bias_gelu=NVFP4_BIAS_GELU.is_enabled(self),
             )
-        x, _ = self.fc_out(x)
-        return x
+        return run_wan_linear(self.fc_out, x)
 
 
 class WanImageEmbedding(torch.nn.Module):
@@ -314,7 +323,7 @@ class WanT2VCrossAttention(WanSelfAttention):
             context_lens(Tensor): Shape [B]
             context_kv: ``project_context_kv(context)``, when already projected
         """
-        q, _ = self.to_q(x)
+        q = run_wan_linear(self.to_q, x)
         if self.tp_rmsnorm:
             q = tensor_parallel_rms_norm(q, self.norm_q)
         else:
@@ -328,8 +337,7 @@ class WanT2VCrossAttention(WanSelfAttention):
 
         # output
         x = x.flatten(2)
-        x, _ = self.to_out(x)
-        return x
+        return run_wan_linear(self.to_out, x)
 
     def project_context_kv(
         self, context: torch.Tensor
@@ -395,7 +403,7 @@ class WanI2VCrossAttention(WanSelfAttention):
         context_img = context[:, :257]
         context = context[:, 257:]
 
-        q, _ = self.to_q(x)
+        q = run_wan_linear(self.to_q, x)
         if self.tp_rmsnorm:
             q = tensor_parallel_rms_norm(q, self.norm_q)
         else:
@@ -429,8 +437,7 @@ class WanI2VCrossAttention(WanSelfAttention):
         x = x.flatten(2)
         img_x = img_x.flatten(2)
         x = x + img_x
-        x, _ = self.to_out(x)
-        return x
+        return run_wan_linear(self.to_out, x)
 
 
 _WAN_TEMB_SLICES = BitExactFusionGate("Wan fused temb-table slices")
@@ -984,9 +991,9 @@ class WanTransformerBlock(nn.Module):
                     value, _ = self.to_v(prequant)
                     return query, key, value
 
-        query, _ = self.to_q(norm_hidden_states)
-        key, _ = self.to_k(norm_hidden_states)
-        value, _ = self.to_v(norm_hidden_states)
+        query = run_wan_linear(self.to_q, norm_hidden_states)
+        key = run_wan_linear(self.to_k, norm_hidden_states)
+        value = run_wan_linear(self.to_v, norm_hidden_states)
         return query, key, value
 
     def _should_skip_fused_fp8_qkv(self, norm_hidden_states: torch.Tensor) -> bool:
@@ -1012,7 +1019,9 @@ class WanTransformerBlock(nn.Module):
         if request_allows_lossless():
             fused = self._fused_qkv(norm_hidden_states.device)
             if fused is not None:
-                qkv = apply_unquantized_linear(norm_hidden_states, *fused)
+                qkv = try_sm120_quack_linear_weights(norm_hidden_states, *fused)
+                if qkv is None:
+                    qkv = apply_unquantized_linear(norm_hidden_states, *fused)
                 return qkv.split(self.to_q.weight.shape[0], dim=-1)
             if not self._should_skip_fused_fp8_qkv(norm_hidden_states):
                 fused_q = self._fused_qkv_quantized(norm_hidden_states.device)
@@ -1331,7 +1340,7 @@ class WanTransformerBlock(nn.Module):
         defer_ffn_residual: bool = False,
         text_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
-        attn_output, _ = self.to_out(attn_output)
+        attn_output = run_wan_linear(self.to_out, attn_output)
         attn_output = attn_output.squeeze(1)
         null_shift = null_scale = _get_zero_scalar(
             hidden_states.device, hidden_states.dtype
