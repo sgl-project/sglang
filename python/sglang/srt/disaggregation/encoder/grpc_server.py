@@ -24,6 +24,7 @@ from grpc_reflection.v1alpha import reflection
 from sglang.encoder.v1 import encoder_pb2, encoder_pb2_grpc
 from sglang.srt.disaggregation.encoder.runtime import validate_encode_request
 from sglang.srt.disaggregation.encoder.server import (
+    BadRequestError,
     MMEncoder,
     await_task_completion_on_cancel,
     launch_encoder,
@@ -188,6 +189,11 @@ class SGLangEncoderServer(SGLangEncoderServicer):
                     "Failed to release cancelled encoder request %s", request.req_id
                 )
             raise
+        except BadRequestError as e:
+            await self.encoder.release_request(request.req_id)
+            context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+            context.set_details(str(e))
+            return encoder_pb2.EncodeResponse()
         except Exception as e:
             logger.error(f"Encode error: {e}")
             traceback.print_exc()
@@ -224,6 +230,11 @@ class SGLangEncoderServer(SGLangEncoderServicer):
                     "Failed to release cancelled encoder request %s", request.req_id
                 )
             raise
+        except BadRequestError as e:
+            await self.encoder.release_request(request.req_id)
+            context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+            context.set_details(str(e))
+            return encoder_pb2.SendResponse()
         except Exception as e:
             logger.error(f"Send error: {e}")
             traceback.print_exc()
@@ -243,6 +254,10 @@ class SGLangEncoderServer(SGLangEncoderServicer):
             )
             return encoder_pb2.SchedulerReceiveUrlResponse()
 
+        except BadRequestError as e:
+            context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+            context.set_details(str(e))
+            return encoder_pb2.SchedulerReceiveUrlResponse()
         except Exception as e:
             logger.error(f"SchedulerReceiveUrl error: {e}")
             traceback.print_exc()
