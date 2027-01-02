@@ -822,7 +822,7 @@ def handle_tokenizer_batching(server_args: Any):
 
         logger.info(
             "skip_tokenizer_init=True: string-based stop conditions (stop, stop_regex) "
-            "and min_new_tokens are unavailable."
+            "are unavailable."
         )
 
 
