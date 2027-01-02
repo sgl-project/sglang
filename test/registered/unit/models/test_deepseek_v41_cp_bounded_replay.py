@@ -91,6 +91,121 @@ class TestEagerCpOutputHook(CustomTestCase):
                 self.assertIs(output.forward_batch, batch)
                 self.assertIs(batch.attn_cp_metadata, metadata)
 
+    def test_eager_runner_cp_skips_pre_norm_gather_when_aux_present(self):
+        hidden = torch.arange(16 * 3, dtype=torch.float32).view(16, 3)
+        pre = torch.arange(16 * 6, dtype=torch.float32).view(16, 6)
+        aux = torch.arange(16 * 4, dtype=torch.float32).view(16, 4)
+        local = ((hidden[::4], pre[::4]), aux[::4])
+
+        @contextlib.contextmanager
+        def shard(*_args):
+            yield None, None, None
+
+        seen = []
+
+        def gather(val, _fb, _stream):
+            seen.append(val)
+            return hidden if val is local[0][0] else aux
+
+        model = SimpleNamespace(
+            capture_aux_hidden_states=True,
+            pp_group=SimpleNamespace(is_last_rank=True),
+            model=mock.Mock(spec=[], return_value=local),
+            get_input_embeddings=lambda: lambda ids: torch.zeros((ids.numel(), 3)),
+            lm_head=object(),
+            logits_processor=mock.Mock(return_value=SimpleNamespace()),
+        )
+        runner = SimpleNamespace(model_runner=SimpleNamespace(model=model))
+        batch = SimpleNamespace(
+            input_ids=torch.arange(16),
+            positions=torch.arange(16),
+            forward_mode=ForwardMode.EXTEND,
+            attn_cp_metadata=object(),
+        )
+        with (
+            mock.patch.object(eager_runner, "cp_shard_model_inputs", shard),
+            mock.patch.object(
+                eager_runner,
+                "prepare_language_model_inputs",
+                side_effect=lambda _m, ids, _fb, emb: (ids, emb),
+            ),
+            mock.patch.object(
+                eager_runner, "cp_gather_after_forward", side_effect=gather
+            ),
+            mock.patch.object(torch.cuda, "current_stream", return_value=None),
+        ):
+            eager_runner.EagerRunner._execute_extend_cp(runner, batch, {})
+
+        self.assertEqual(len(seen), 2)
+        self.assertIs(seen[0], local[0][0])
+        self.assertIs(seen[1], local[1])
+        args, kwargs = model.logits_processor.call_args
+        self.assertIs(args[1], hidden)
+        self.assertIs(args[4], aux)
+        self.assertNotIn("hidden_states_before_norm", kwargs)
+
+    def test_dsv4_postprocess_cp_output_skips_pre_norm_gather_when_aux_present(self):
+        model = deepseek_v4.DeepseekV4ForCausalLM.__new__(
+            deepseek_v4.DeepseekV4ForCausalLM
+        )
+        torch.nn.Module.__init__(model)
+        model.capture_aux_hidden_states = True
+        model.model = SimpleNamespace(late_layer_start=3)
+        model.lm_head = object()
+        model.logits_processor = mock.Mock(return_value=SimpleNamespace())
+        indices = torch.tensor([300, 301, 510, 511])
+        tail = SimpleNamespace(
+            token_indices=torch.tensor([75, 127]),
+            positions=torch.arange(2),
+            extend_seq_lens=torch.tensor([2, 2]),
+            extend_seq_lens_cpu=[2, 2],
+            swa_out_cache_loc=torch.arange(4),
+            cp_metadata=object(),
+            global_token_indices=indices,
+            real_rows_count=3,
+        )
+        batch = SimpleNamespace(
+            input_ids=torch.arange(512),
+            forward_mode=ForwardMode.EXTEND,
+            attn_cp_metadata=object(),
+            return_logprob=False,
+            extend_seq_lens_cpu=[302, 210],
+            extend_logprob_start_lens_cpu=[302, 210],
+        )
+        local = (torch.zeros(2, 3), torch.zeros(2, 6))
+        aux = torch.zeros(2, 9)
+        hidden, global_aux = (torch.arange(4 * n).view(4, n) for n in (3, 9))
+        backend = SimpleNamespace(
+            tail_forward_metadata=SimpleNamespace(late_layer_tail=tail)
+        )
+        seen_values = []
+
+        def gather(value, _fb, _stream):
+            seen_values.append(value)
+            return hidden if value is local[0] else global_aux
+
+        with (
+            mock.patch.object(deepseek_v4, "get_attn_backend", return_value=backend),
+            mock.patch.object(
+                deepseek_v4, "cp_gather_after_forward", side_effect=gather
+            ),
+            mock.patch.object(torch.cuda, "current_stream", return_value=None),
+            mock.patch.object(
+                deepseek_v4.LogitsMetadata,
+                "from_forward_batch",
+                return_value=SimpleNamespace(),
+            ),
+        ):
+            output = model.postprocess_cp_output((local, aux), batch)
+
+        self.assertEqual(seen_values, [local[0], aux])
+        args, kwargs = model.logits_processor.call_args
+        torch.testing.assert_close(args[0], torch.tensor([300, 301, 510]))
+        self.assertEqual(args[1].shape[0], 3)
+        self.assertEqual(args[4].shape[0], 3)
+        self.assertIsNone(kwargs["hidden_states_before_norm"])
+        torch.testing.assert_close(output.hidden_states_token_indices, indices[:3])
+
 
 if __name__ == "__main__":
     unittest.main()
