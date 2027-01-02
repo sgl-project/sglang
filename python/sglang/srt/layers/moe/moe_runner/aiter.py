@@ -12,6 +12,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.layers import zero_copy_context
+from sglang.srt.layers.dp_attention import deployment_attn_dp_size
 from sglang.srt.layers.moe.moe_runner.base import (
     MoeQuantInfo,
     MoeRunnerConfig,
@@ -22,10 +23,16 @@ from sglang.srt.layers.moe.moe_runner.base import (
     register_pre_permute,
 )
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
-from sglang.srt.runtime_context import get_context, get_exec
+from sglang.srt.runtime_context import (
+    get_context,
+    get_exec,
+    max_prefill_buffer_tokens,
+)
 from sglang.srt.utils import get_bool_env_var, is_gfx95_supported, is_gfx1250_supported
 
 _SMALLM_MOE_ON = envs.SGLANG_ROCM_SMALLM_MOE.get()
+_MOE_DOWN_PREFILL_ON = envs.SGLANG_ROCM_MOE_DOWN_PREFILL.get()
+_MOE_DECODE_I256_ON = envs.SGLANG_ROCM_MOE_DECODE_I256.get()
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher.base import CombineInput
@@ -242,6 +249,14 @@ def deterministic_inference_enabled() -> bool:
         get_context().is_config_namespace_published("exec")
         and get_exec().deterministic.enable_deterministic_inference
     )
+
+
+def _max_prefill_batch_tokens() -> int:
+    """Tokens of the server's largest prefill batch, the chunks of all attention-DP ranks together; 0 without a server
+    or a bound."""
+    if not get_context().is_config_namespace_published("schedule"):
+        return 0
+    return max_prefill_buffer_tokens() * deployment_attn_dp_size()
 
 
 def _use_aiter_deterministic_moe(
@@ -482,6 +497,95 @@ class AiterRunnerCore(MoeRunnerCore):
         activation = extra.pop("activation", None) if is_gfx95 else None
         if activation is None:
             activation = _aiter_activation(self.config)
+
+        # gfx950 decode gate/up + down GEMMs for block-scale FP8 at per-rank intermediate 256
+        # (on by default, SGLANG_ROCM_MOE_DECODE_I256=0 disables):
+        if (
+            _MOE_DECODE_I256_ON
+            and is_gfx95
+            and quant_info.w2_weight.dtype == torch.float8_e4m3fn
+            and not quant_info.fp8_activations
+        ):
+            from sglang.kernels.ops.moe import decode_i256_gfx950 as _dec256
+
+            try:
+                if _dec256.decode_i256_supported(
+                    runner_input.hidden_states,
+                    quant_info.w13_weight,
+                    quant_info.w2_weight,
+                    runner_input.topk_weights,
+                    runner_input.topk_ids,
+                    quant_info.w13_scale,
+                    quant_info.w2_scale,
+                    a1_scale,
+                    quant_info.a2_scale,
+                    quant_info.expert_mask,
+                    quant_info.doweight_stage1,
+                    quant_info.b13 is not None or quant_info.b2 is not None,
+                    bool(quant_info.hidden_pad or quant_info.intermediate_pad),
+                    runner_input.num_local_tokens,
+                    _aiter_quant_type(runner_input.quant_type),
+                    activation,
+                    extra,
+                ):
+                    out = _dec256.fused_moe_decode_i256(
+                        runner_input.hidden_states,
+                        quant_info.w13_weight,
+                        quant_info.w2_weight,
+                        runner_input.topk_weights,
+                        runner_input.topk_ids,
+                        quant_info.w13_scale,
+                        quant_info.w2_scale,
+                        extra,
+                    )
+                    if out is not None:
+                        return AiterRunnerOutput(hidden_states=out)
+            except _dec256.DecodeI256Unavailable:
+                pass
+
+        # gfx950 prefill GEMMs for block-scale FP8 (on by default, SGLANG_ROCM_MOE_DOWN_PREFILL=0 disables):
+        # aiter still sorts the routes. The last slot of every token has to be the fused shared expert.
+        if (
+            _MOE_DOWN_PREFILL_ON
+            and is_gfx95
+            and quant_info.w2_weight.dtype == torch.float8_e4m3fn
+            and not quant_info.fp8_activations
+            and self.config.num_fused_shared_experts == 1
+        ):
+            from sglang.kernels.ops.moe import down_prefill_gfx950 as _down
+
+            try:
+                if _down.down_prefill_supported(
+                    runner_input.hidden_states,
+                    quant_info.w13_weight,
+                    quant_info.w2_weight,
+                    runner_input.topk_ids,
+                    quant_info.w2_scale,
+                    quant_info.expert_mask,
+                    quant_info.doweight_stage1,
+                    quant_info.b13 is not None or quant_info.b2 is not None,
+                    bool(quant_info.hidden_pad or quant_info.intermediate_pad),
+                    extra,
+                ):
+                    out = _down.fused_moe_down_prefill(
+                        runner_input.hidden_states,
+                        quant_info.w13_weight,
+                        quant_info.w2_weight,
+                        runner_input.topk_weights,
+                        runner_input.topk_ids,
+                        _aiter_quant_type(runner_input.quant_type),
+                        activation,
+                        quant_info.w13_scale,
+                        quant_info.w2_scale,
+                        a1_scale,
+                        quant_info.a2_scale,
+                        extra,
+                        max_tokens=_max_prefill_batch_tokens(),
+                    )
+                    if out is not None:
+                        return AiterRunnerOutput(hidden_states=out)
+            except _down.DownPrefillUnavailable:
+                pass
 
         output = fused_moe(
             hidden_states=runner_input.hidden_states,
