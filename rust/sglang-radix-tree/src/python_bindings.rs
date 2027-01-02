@@ -1510,6 +1510,25 @@ macro_rules! __tree_core_methods {
                     .collect())
             }
 
+            fn collect_path_token_lens(
+                &self,
+                py: Python<'_>,
+                end_node_ids: Vec<NodeId>,
+            ) -> PyResult<Vec<Vec<(NodeId, usize)>>> {
+                py.detach(|| {
+                    let paths = self.core().collect_path_info(&end_node_ids)?;
+                    Ok(paths
+                        .into_iter()
+                        .map(|path| {
+                            path.into_iter()
+                                .map(|node| (node.node_id, node.full_value_len.unwrap_or(0)))
+                                .collect()
+                        })
+                        .collect())
+                })
+                .map_err(tree_core_runtime_error)
+            }
+
             /// Store a component's device value on a node (the SWA rebuild write-back).
             fn set_component_device_value(
                 &self,
@@ -3093,6 +3112,14 @@ macro_rules! tree_core_binding {
                 end_node_ids: Vec<NodeId>,
             ) -> PyResult<Vec<Vec<TreePathNodeInfoTuple>>> {
                 catch_native_panic(|| self.inner.collect_path_info(py, end_node_ids))
+            }
+
+            fn collect_path_token_lens(
+                &self,
+                py: Python<'_>,
+                end_node_ids: Vec<NodeId>,
+            ) -> PyResult<Vec<Vec<(NodeId, usize)>>> {
+                catch_native_panic(|| self.inner.collect_path_token_lens(py, end_node_ids))
             }
 
             /// Store a component's device value on a node (the SWA rebuild write-back).

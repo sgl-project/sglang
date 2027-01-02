@@ -263,6 +263,13 @@ def test_match_reports_split_prefix_and_zero_match_clears_walk_facts(backend):
     path = core.collect_path_info([leaf])[0]
     assert path[0].node_id == matched.last_visited_node_id
     assert path[0].path_end == 2
+    prefix = (matched.last_visited_node_id, 2)
+    leaf_path = (prefix, (leaf, 1))
+    assert core.collect_path_token_lens(
+        [leaf, core.root_node_handle(), matched.last_visited_node_id, leaf]
+    ) == (leaf_path, (), (prefix,), leaf_path)
+    with pytest.raises(KeyError):
+        core.collect_path_token_lens([leaf, sys.maxsize, leaf])
 
     cache = SimpleNamespace(
         supports_prefix_sharing=lambda: True,
@@ -290,6 +297,7 @@ def test_match_reports_host_only_node_independent_of_device_acceptance(
     assert matched.last_visited_node_id == host
     assert matched.last_device_node == core.root_node_handle()
     assert matched.best_match_node == (host if hicache else core.root_node_handle())
+    assert core.collect_path_token_lens([host]) == (((host, 0),),)
     assert matched.device_prefix_len == 0
     assert matched.full_device_match_len is None
     core.sanity_check([], [])
