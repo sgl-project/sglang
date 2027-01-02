@@ -104,6 +104,8 @@ _EXPORTS: dict[str, str] = {
     "triton_one_pass_rms_norm": "norm.rmsnorm_onepass_triton",
     "can_use_flux2_strided_qknorm_rope": "rope.flux2_qknorm_rope_triton",
     "flux2_strided_qknorm_rope": "rope.flux2_qknorm_rope_triton",
+    "rmsnorm_preserve_reduction": "norm.rmsnorm_preserve_reduction",
+    "rmsnorm_modulate_preserve_reduction": "norm.rmsnorm_preserve_reduction",
     "can_use_channel_rmsnorm_finish_silu": "norm.channel_rmsnorm_finish_silu_jit",
     "channel_rmsnorm_finish_silu": "norm.channel_rmsnorm_finish_silu_jit",
     "can_use_channel_rmsnorm_silu_nhwc": "norm.channel_rmsnorm_silu_nhwc_jit",
@@ -674,6 +676,8 @@ _register("cosmos3_lidar_qknorm_rope_pad", KernelBackend.TRITON)
 _register("joint_qkv_cat", KernelBackend.TRITON)
 _register("fused_silu_mul_bitexact", KernelBackend.TRITON, op="silu_mul")
 _register("fused_silu_temporal_pad", KernelBackend.KDA, op="silu_temporal_pad")
+_register("rmsnorm_preserve_reduction", KernelBackend.TRITON)
+_register("rmsnorm_modulate_preserve_reduction", KernelBackend.TRITON)
 _register("sana_wm_bidirectional_short_conv", KernelBackend.KDA, spec.CUDA_SM10X)
 _register(
     "fused_situ_softcap_mul_bitexact", KernelBackend.TRITON, op="situ_softcap_mul"

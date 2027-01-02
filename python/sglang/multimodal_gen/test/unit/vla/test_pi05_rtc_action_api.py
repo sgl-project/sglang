@@ -196,6 +196,7 @@ class ToyPolicy:
     def __init__(self, width):
         self.config = SimpleNamespace(action_horizon=H, action_dim=width)
         self.graph_runner = SimpleNamespace(enabled=True)
+        self.loop_graph_runner = SimpleNamespace(enabled=False)
         self.core_model = SimpleNamespace(prepare_denoise_layout=lambda *a, **k: None)
         self.kwargs = []
 
