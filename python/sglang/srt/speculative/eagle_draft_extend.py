@@ -47,6 +47,7 @@ from sglang.srt.speculative.pp_draft_embedding import (
 )
 from sglang.srt.speculative.spec_utils import (
     draft_top1_proposal,
+    draft_vocab_argmax,
     load_token_map,
     renorm_draft_probs,
     sample_draft_proposal,
@@ -894,16 +895,17 @@ def draft_extend_for_decode(
             ]
 
     def stock_extend_tokens():
-        if can_run_decode_cuda_graph and vocab_shard_draft:
-            runner = cuda_graph_runner_for_draft_extend
-            ret_topk_index = runner.buffers.vocab_shard_topk_index[
-                : runner.raw_bs
-            ].clone()
-            return (
-                None,
-                torch.ones_like(ret_topk_index, dtype=torch.float32),
-                ret_topk_index,
-            )
+        if vocab_shard_draft:
+            if can_run_decode_cuda_graph:
+                runner = cuda_graph_runner_for_draft_extend
+                indices = runner.buffers.vocab_shard_topk_index[: runner.raw_bs].clone()
+                return None, torch.ones_like(indices, dtype=torch.float32), indices
+            if draft_logits_output.next_token_logits_layout is not None:
+                indices = draft_vocab_argmax(
+                    draft_logits_output.next_token_logits,
+                    draft_logits_output.next_token_logits_layout,
+                )
+                return None, torch.ones_like(indices, dtype=torch.float32), indices
         if get_spec().speculative_use_rejection_sampling:
             if draft_logits_output.next_token_logits.device.type == "mlu":
                 from sglang.srt.hardware_backend.mlu.speculative.sampling import (

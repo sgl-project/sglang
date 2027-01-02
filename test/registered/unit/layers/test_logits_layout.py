@@ -259,7 +259,7 @@ class TestDraftVocabLayout(CustomTestCase):
                     layout.vocab, VocabSlice(start=start, valid=valid, vocab_size=vocab)
                 )
 
-    def test_only_captured_draft_forwards_keep_logits_on_the_shard(self):
+    def test_plain_tp_keeps_shards_eagerly_and_dp_only_during_capture(self):
         drafts = (ForwardMode.DECODE, ForwardMode.DRAFT_EXTEND_V2)
         layout = LogitsLayout(
             kind="vocab", group="tp", vocab=VocabSlice(start=0, valid=8, vocab_size=16)
@@ -269,18 +269,20 @@ class TestDraftVocabLayout(CustomTestCase):
             lp = LogitsProcessor(SimpleNamespace(vocab_size=16), logit_scale=2.0)
             lp.do_tensor_parallel_all_gather = lp.use_attn_tp_group = True
             lp._draft_vocab_layout = layout
-            for mode, captured in itertools.product(
-                (*drafts, ForwardMode.TARGET_VERIFY), (False, True)
+            for mode, captured, dp in itertools.product(
+                (*drafts, ForwardMode.TARGET_VERIFY), (False, True), (False, True)
             ):
-                on_shard = captured and mode in drafts
+                lp.do_tensor_parallel_all_gather_dp_attn = dp
+                on_shard = (not dp or captured) and mode in drafts
                 with (
-                    self.subTest(mode=mode.name, captured=captured),
+                    self.subTest(mode=mode.name, captured=captured, dp=dp),
                     mock.patch.object(
                         capture_mode, "get_is_capture_mode", return_value=captured
                     ),
                     mock.patch.multiple(
                         lp,
                         _gather_dp_attn_hidden_states=lambda h, m: (h, h),
+                        _scatter_dp_attn_logits=lambda logits, *_: logits,
                         _compute_lm_head=lambda *a, **k: torch.ones((2, 8)),
                         _can_gather_softcap_fused=lambda *a: False,
                         _gather_attn_tp_logits=lambda *a, **k: full,
@@ -292,14 +294,13 @@ class TestDraftVocabLayout(CustomTestCase):
                         None,
                         LogitsMetadata(forward_mode=mode),
                     )
-                    # The shard comes back scaled and names this rank's two rows.
                     torch.testing.assert_close(
                         out.next_token_logits,
                         torch.full((2, 8), 2.0) if on_shard else full,
                     )
                     self.assertEqual(
                         out.next_token_logits_layout,
-                        msgspec.structs.replace(layout, local_rows=2)
+                        msgspec.structs.replace(layout, local_rows=2 if dp else None)
                         if on_shard
                         else None,
                     )

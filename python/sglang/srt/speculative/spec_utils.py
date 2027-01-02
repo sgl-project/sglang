@@ -69,6 +69,7 @@ _is_xpu = is_xpu()
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
+    from sglang.srt.layers.logits_layout import LogitsLayout
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.managers.tp_worker import TpModelWorker
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
@@ -239,6 +240,22 @@ def renorm_draft_probs(
 # Draft top-1 logits of at least this many entries take the sampler's split-row argmax;
 # below it torch.argmax's GPU time is within the JIT call's extra host time.
 _DRAFT_TOP1_SPLIT_ARGMAX_MIN_LOGITS = 1 << 23
+
+
+def draft_vocab_argmax(logits: torch.Tensor, layout: LogitsLayout) -> torch.Tensor:
+    """Return global token IDs for this rank's requests, shaped [rows, 1]."""
+    if layout.local_rows is not None:
+        from sglang.srt.distributed.device_communicators.vocab_exchange import (
+            distributed_argmax,
+        )
+
+        return distributed_argmax(logits, layout)
+
+    from sglang.srt.speculative.sharded_verify import sharded_target_tokens
+
+    return sharded_target_tokens(
+        logits=logits, shard=layout.vocab, tp_group=layout.process_group()
+    ).unsqueeze(-1)
 
 
 def draft_top1_proposal(

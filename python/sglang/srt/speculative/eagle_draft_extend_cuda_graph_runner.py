@@ -8,9 +8,6 @@ from typing import TYPE_CHECKING, Callable, Optional
 import torch
 
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
-from sglang.srt.distributed.device_communicators.vocab_exchange import (
-    distributed_argmax,
-)
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.dp_attention import (
@@ -56,6 +53,7 @@ from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 from sglang.srt.speculative.eagle_utils import get_draft_input_from_target_hidden_dim
 from sglang.srt.speculative.spec_utils import (
     draft_top1_proposal,
+    draft_vocab_argmax,
     resolve_num_tokens_per_req,
 )
 from sglang.srt.utils import is_cuda
@@ -504,7 +502,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         logits = out.next_token_logits
         if self.vocab_shard_draft:
             # The shard logits never leave the graph; keep this rank's request rows.
-            topk_index = distributed_argmax(logits, out.next_token_logits_layout)
+            topk_index = draft_vocab_argmax(logits, out.next_token_logits_layout)
             if not return_rows:
                 # The worker clones these indices after replay, before reuse.
                 self.buffers.vocab_shard_topk_index[:bs].copy_(topk_index)

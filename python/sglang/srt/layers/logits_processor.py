@@ -1041,18 +1041,19 @@ class LogitsProcessor(nn.Module):
             sampled_logits = (
                 logits[sample_indices] if sample_indices is not None else logits
             )
-            logits_layout = (
-                self._deferred_vocab_layout(sampled_logits)
-                if beam_normalizer is None
-                and logits_metadata.forward_mode.is_target_verify()
-                and self.is_deferred_shard(sampled_logits)
-                else msgspec.structs.replace(
-                    self._draft_vocab_layout, local_rows=pruned_states.shape[0]
-                )
-                if beam_normalizer is None
-                and self._keeps_draft_vocab_shard(logits_metadata)
-                else None
-            )
+            logits_layout = None
+            if beam_normalizer is None:
+                if (
+                    logits_metadata.forward_mode.is_target_verify()
+                    and self.is_deferred_shard(sampled_logits)
+                ):
+                    logits_layout = self._deferred_vocab_layout(sampled_logits)
+                elif self._keeps_draft_vocab_shard(logits_metadata):
+                    logits_layout = self._draft_vocab_layout
+                    if self.do_tensor_parallel_all_gather_dp_attn:
+                        logits_layout = msgspec.structs.replace(
+                            logits_layout, local_rows=pruned_states.shape[0]
+                        )
 
             # Decode mode or extend mode without return_logprob.
             return LogitsProcessorOutput(
@@ -1180,11 +1181,13 @@ class LogitsProcessor(nn.Module):
     def draft_vocab_layout(
         self, lm_head: VocabParallelEmbedding
     ) -> Optional[LogitsLayout]:
-        """The ``vocab`` layout a draft's DP-gathered rows take on this rank's
-        lm_head shard, or None when its logits need the stock gather."""
+        """The draft's LM-head shard, or None when its logits need the stock gather."""
         if not (
             isinstance(lm_head, VocabParallelEmbedding)
-            and self.do_tensor_parallel_all_gather_dp_attn
+            and (
+                self.do_tensor_parallel_all_gather_dp_attn
+                or self._sharded_verify_eligible
+            )
             and getattr(self._get_logits, "__func__", None)
             is LogitsProcessor._get_logits
             and not self._is_lm_head_vp(lm_head)
@@ -1220,7 +1223,10 @@ class LogitsProcessor(nn.Module):
         )
 
         mode = logits_metadata.forward_mode
-        return get_is_capture_mode() and (mode.is_decode() or mode.is_draft_extend_v2())
+        # Eager DP batches can have different row counts across ranks.
+        return (mode.is_decode() or mode.is_draft_extend_v2()) and (
+            not self.do_tensor_parallel_all_gather_dp_attn or get_is_capture_mode()
+        )
 
     def _get_shard_logits(
         self,

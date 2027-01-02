@@ -9,11 +9,8 @@ import torch
 
 from sglang.kernels.ops.speculative.topk1 import draft_topk1_postprocess
 from sglang.srt.disaggregation.utils import metadata_buffer_device
-from sglang.srt.distributed.device_communicators.vocab_exchange import (
-    distributed_argmax,
-)
 from sglang.srt.environ import envs
-from sglang.srt.kernel_plugins.nvidia.binding import megakernel_entry
+from sglang.srt.kernel_plugins.nvidia.binding import built_megakernel, megakernel_entry
 from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
     STOCK_SPECULATIVE_RUNTIME_HOOKS,
 )
@@ -29,6 +26,7 @@ from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
 )
 from sglang.srt.layers.dp_attention import require_mlp_tp_gather
 from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult, PrefillDraftHostRows
@@ -123,6 +121,7 @@ from sglang.srt.speculative.spec_utils import (
     build_verify_draft_probs,
     draft_probs_need_vocab_scatter,
     draft_scope,
+    draft_vocab_argmax,
     get_plan_stream,
     renorm_draft_probs,
     sample_draft_proposal,
@@ -206,7 +205,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
     draft_probs_need_vocab_scatter: bool = False
     adaptive_controller: Optional[AdaptiveController] = None
     # Set before graph capture: the draft graphs keep their logits on vocab shards
-    # and take the top-1 with distributed_argmax.
+    # and exchange only the top-1 candidates.
     vocab_shard_draft: bool = False
 
     def __init__(
@@ -545,17 +544,12 @@ class EAGLEWorkerV2(BaseSpecWorker):
             self.draft_lm_head_nvfp4 = True
 
     def _enable_vocab_shard_draft(self) -> bool:
-        """Keep a greedy draft's captured logits on vocab shards under pure DP attention.
-
-        distributed_argmax needs every rank in one graph bucket and a top-1 consumer:
-        no draft probs, token map, LoRA, megakernel draft step or out-of-tree runner.
-        """
+        """Keep greedy draft logits sharded for plain TP or captured pure DP attention."""
         parallel, spec = get_parallel(), get_spec()
         model = self.draft_runner.model
         if not (
             _is_cuda
             and not current_platform.is_out_of_tree()
-            and parallel.attn_dp_size == parallel.tp_size
             and self.topk == 1
             and not spec.speculative_use_rejection_sampling
             and not spec.speculative_adaptive
@@ -563,16 +557,42 @@ class EAGLEWorkerV2(BaseSpecWorker):
             and not get_lora().enable_lora
             and self.draft_runtime is eagle_megakernel.STOCK_EAGLE_DRAFT_RUNTIME
             and megakernel_entry(model, "draft_step_fold") is None
-            # Without it each rank pads to its own draft graph bucket.
-            and require_mlp_tp_gather()
             # Graph persistence restores the draft extend output without the top-1.
             and not get_foundry_adapter().enabled
-            and isinstance(model.logits_processor, LogitsProcessor)
         ):
+            return False
+        if parallel.attn_dp_enabled:
+            # Without an MLP gather each rank pads to its own draft graph bucket.
+            if parallel.attn_dp_size != parallel.tp_size or not require_mlp_tp_gather():
+                return False
+        elif not (
+            parallel.tp_size > 1
+            and self.draft_parallel_layout.tp_group is None
+            and self.draft_probs_vocab_size == self.target_vocab_size
+            and built_megakernel(model) is None
+            and any(
+                module.sharded_verify
+                for module in self.target_worker.model_runner.model.modules()
+                if isinstance(module, LogitsProcessor)
+            )
+        ):
+            return False
+
+        if not isinstance(model.logits_processor, LogitsProcessor):
             return False
         layout = model.logits_processor.draft_vocab_layout(model.lm_head)
         if layout is None:
             return False
+        if not parallel.attn_dp_enabled:
+            # The key exchange is shared. EAGLE3 can use a narrower draft head
+            # even when the target and draft model configs report the same vocabulary.
+            target_head = self.target_worker.model_runner.model.lm_head
+            if (
+                not isinstance(target_head, VocabParallelEmbedding)
+                or target_head.num_embeddings_per_partition
+                != model.lm_head.num_embeddings_per_partition
+            ):
+                return False
         model.logits_processor._draft_vocab_layout = layout
         log_info_on_rank0(logger, f"Draft logits stay on vocab shards: {layout.vocab}")
         return True
@@ -964,8 +984,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 )
                 layout = logits_output.next_token_logits_layout
                 if layout is not None:
-                    # vocab_shard_draft: the pair exchange runs inside this graph.
-                    topk_index = distributed_argmax(
+                    topk_index = draft_vocab_argmax(
                         logits_output.next_token_logits, layout
                     )
                     topk_p = torch.ones_like(topk_index, dtype=torch.float32)
