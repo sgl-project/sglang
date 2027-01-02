@@ -31,6 +31,9 @@ from sglang.srt.disaggregation.encoder.server import (
     MMError,
     meta_registry,
 )
+from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
+    MooncakeTransferEngine,
+)
 from sglang.srt.managers.io_struct import ProfileReq, ProfileReqType
 from sglang.srt.mem_cache.multimodal_cache import MultiModalStaticCache
 from sglang.srt.multimodal.modality import Modality
@@ -761,6 +764,38 @@ class TestMooncakeTransferShutdown(CustomTestCase):
             self.assertEqual(deregistration, [(embedding.data_ptr(), True)])
 
         asyncio.run(run())
+
+
+class _UnconnectedMooncakeEngine(MooncakeTransferEngine):
+    def __init__(self, raw_engine):
+        self.engine = raw_engine
+
+
+class TestMooncakeRegistrationReuse(CustomTestCase):
+    def test_registration_reuse_falls_back_without_native_api(self):
+        engine = _UnconnectedMooncakeEngine(SimpleNamespace())
+
+        with self.assertLogs(level="WARNING") as logs:
+            self.assertFalse(engine.enable_memory_registration_reuse())
+
+        self.assertIn("lacks enable_memory_registration_reuse", logs.output[0])
+
+    def test_registration_reuse_falls_back_on_nonzero_status(self):
+        engine = _UnconnectedMooncakeEngine(
+            SimpleNamespace(enable_memory_registration_reuse=lambda: -6)
+        )
+
+        with self.assertLogs(level="WARNING") as logs:
+            self.assertFalse(engine.enable_memory_registration_reuse())
+
+        self.assertIn("refused memory registration reuse (ret=-6)", logs.output[0])
+
+    def test_registration_reuse_enabled(self):
+        engine = _UnconnectedMooncakeEngine(
+            SimpleNamespace(enable_memory_registration_reuse=lambda: 0)
+        )
+
+        self.assertTrue(engine.enable_memory_registration_reuse())
 
 
 if __name__ == "__main__":
