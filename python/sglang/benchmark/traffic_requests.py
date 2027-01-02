@@ -238,21 +238,23 @@ def wait_for_endpoint(url: str, timeout_sec: int = 60) -> bool:
     """Wait for the server to become ready by polling the given URL."""
     print(f"Waiting up to {timeout_sec}s for {url} to become ready...")
     start_time = time.perf_counter()
+    deadline = start_time + timeout_sec
     headers = get_auth_headers()
-    while True:
+    while (remaining := deadline - time.perf_counter()) > 0:
         try:
-            response = requests.get(url, headers=headers, timeout=5)
-            if response.status_code == 200:
-                elapsed = time.perf_counter() - start_time
-                print(f"Server ready in {elapsed:.1f}s.")
-                return True
+            with requests.get(
+                url, headers=headers, timeout=min(5, remaining), stream=True
+            ) as response:
+                now = time.perf_counter()
+                if response.status_code == 200 and now <= deadline:
+                    print(f"Server ready in {now - start_time:.1f}s.")
+                    return True
         except requests.exceptions.RequestException:
             pass
-        elapsed = time.perf_counter() - start_time
-        if elapsed >= timeout_sec:
-            print(f"Server did not become ready within {timeout_sec}s timeout.")
-            return False
-        time.sleep(1)
+        if (remaining := deadline - time.perf_counter()) > 0:
+            time.sleep(min(1, remaining))
+    print(f"Server did not become ready within {timeout_sec}s timeout.")
+    return False
 
 
 async def _stream_payloads(response: aiohttp.ClientResponse, prefix: bytes = b"data: "):
