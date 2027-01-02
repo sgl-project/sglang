@@ -1894,7 +1894,8 @@ class USPAttention(nn.Module):
                 envs.SGLANG_DIFFUSION_ROCM_PEER_STORE
                 and USE_AITER_GFX1250
                 and self.backend == AttentionBackendEnum.AITER
-                and sp_size == 2
+                and sp_size in (2, 4, 8, 16)
+                and sp_ws == sp_size
                 and not self.causal
                 and not self.dropout_p
                 and not envs.SGLANG_DIFFUSION_AITER_FP8_ATTN
@@ -1902,7 +1903,7 @@ class USPAttention(nn.Module):
                 and not torch.is_grad_enabled()
                 and q.shape == k.shape == v.shape
                 and q.shape[0] == 1
-                and q.shape[2] % 2 == 0
+                and q.shape[2] % sp_size == 0
                 and q.shape[3] == 128
                 and 0 < q.numel() < 2**30
                 and q.dtype == k.dtype == v.dtype == torch.bfloat16

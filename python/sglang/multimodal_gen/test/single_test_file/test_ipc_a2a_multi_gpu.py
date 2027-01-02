@@ -6,6 +6,10 @@ on a same-host group with peer-to-peer access, so nothing in the single-GPU
 suite reaches them. Runs on 2 ranks, and on 4 when four GPUs are visible:
 
     pytest -v python/sglang/multimodal_gen/test/single_test_file/test_ipc_a2a_multi_gpu.py
+
+For two gfx1250 hosts, run on each with the same rendezvous:
+    torchrun --nnodes=2 --nproc-per-node=8 --node-rank=$NODE_RANK \
+        --master-addr=$MASTER_ADDR test_ipc_a2a_multi_gpu.py --peer-store-worker
 """
 
 from __future__ import annotations
@@ -542,11 +546,58 @@ def _timeout_worker() -> int:
     return 1 if verdict.item() else 0
 
 
+def _peer_store_worker() -> int:
+    from sglang.multimodal_gen.runtime.distributed.device_communicators.ulysses_peer_store import (
+        PEER_STORE,
+        ulysses_peer_attention,
+    )
+    from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+        cleanup_dist_env_and_memory,
+        maybe_init_distributed_environment_and_model_parallel,
+    )
+    from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+        _usp_input_all_to_all_qkv,
+        _usp_output_all_to_all,
+        uncached_a2a_staging,
+    )
+
+    def unexpected_fallback():
+        raise AssertionError("peer stores did not engage")
+
+    rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
+    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+    maybe_init_distributed_environment_and_model_parallel(
+        tp_size=1, sp_size=world, ulysses_degree=world
+    )
+    torch.manual_seed(42 + rank)
+    results = []
+    for rows in (289, 17, 288):
+        q, k, v = torch.randn(
+            1, rows, 48, 3, 128, dtype=torch.bfloat16, device="cuda"
+        ).unbind(-2)
+        with uncached_a2a_staging():
+            packed = _usp_input_all_to_all_qkv(q, k, v)
+            ref = _usp_output_all_to_all(_attend_rows(*packed), head_dim=2)
+        got = ulysses_peer_attention(q, k, v, _attend_rows, unexpected_fallback)
+        results.append((got, ref))
+    PEER_STORE.check_timeout()
+    cleanup_dist_env_and_memory()
+    for got, ref in results:
+        torch.testing.assert_close(got, ref, rtol=0, atol=0)
+    print(f"PEER_STORE PASS world={world} rank={rank}", flush=True)
+    return 0
+
+
 def _run_ranks(test, world: int, port: int, marker: str, *worker_args: str, **env: str):
-    if not current_platform.is_cuda():
-        test.skipTest("CUDA-IPC transport is unavailable on this platform")
     if torch.cuda.device_count() < world:
         test.skipTest(f"needs {world} GPUs")
+    if "--peer-store-worker" in worker_args:
+        if not current_platform.is_rocm():
+            test.skipTest("requires ROCm")
+        if not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx1250"):
+            test.skipTest("requires gfx1250")
+    elif not current_platform.is_cuda():
+        test.skipTest("CUDA-IPC transport is unavailable on this platform")
     proc = subprocess.run(
         [
             sys.executable,
@@ -581,6 +632,9 @@ class TestIpcA2AMultiGpu(CustomTestCase):
 
     def test_four_ranks_match_sequential_bitwise(self):
         self._run(4, 29537)
+
+    def test_rocm_peer_stores_match_rccl_after_reuse(self):
+        _run_ranks(self, 4, 29557, "PEER_STORE", "--peer-store-worker")
 
     def test_two_ranks_engage_under_expandable_segments_without_pidfd_getfd(self):
         self._run(
@@ -734,6 +788,8 @@ class TestPlainExchangeTransport(CustomTestCase):
 
 
 if __name__ == "__main__":
+    if "--peer-store-worker" in sys.argv:
+        raise SystemExit(_peer_store_worker())
     if "--timeout-worker" in sys.argv:
         raise SystemExit(_timeout_worker())
     if "--worker" in sys.argv:
