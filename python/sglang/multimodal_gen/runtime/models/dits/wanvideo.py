@@ -101,6 +101,10 @@ from sglang.srt.utils import is_device_stream_capturing
 
 logger = init_logger(__name__)
 _is_cuda = current_platform.is_cuda()
+_is_npu = current_platform.is_npu()
+
+if _is_npu:
+    from sglang.kernels.ops.diffusion import can_use_wan_temb_table_slices_npu
 
 if _is_cuda:
     from sglang.kernels.ops.diffusion import (
@@ -481,6 +485,19 @@ def _wan_temb_table_slices(
         return tuple(buf[j] for j in range(6))
 
     if _is_cuda and temb.is_cuda:
+        slices = _WAN_TEMB_SLICES.run(
+            fused,
+            lambda: _eager_temb_table_slices(table, temb),
+            equal=tensors_equal,
+            logger=logger,
+        )
+    elif (
+        _is_npu
+        and temb.device.type == "npu"
+        and not torch.compiler.is_compiling()
+        and (_WAN_TEMB_SLICES.verified or not is_device_stream_capturing(temb.device))
+        and can_use_wan_temb_table_slices_npu(table, temb)
+    ):
         slices = _WAN_TEMB_SLICES.run(
             fused,
             lambda: _eager_temb_table_slices(table, temb),
