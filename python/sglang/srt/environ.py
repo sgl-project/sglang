@@ -1421,7 +1421,7 @@ class Envs:
     # ROCm/AITER path. Requires GPU_MAX_HW_QUEUES>=5 to avoid HW-queue serialization.
     SGLANG_ROCM_USE_MULTI_STREAM = EnvBool(False)
     SGLANG_ROCM_SMALLM_MOE = EnvBool(True)
-    # gfx950 FP8 block-scale MoE down GEMM for prefill batches (kernels/ops/moe/down_prefill_gfx950)
+    # gfx950 FP8 block-scale MoE gate/up and down GEMMs for prefill batches (kernels/ops/moe/down_prefill_gfx950)
     SGLANG_ROCM_MOE_DOWN_PREFILL = EnvBool(True)
     # gfx950 FP8 block-scale MoE gate/up + down GEMMs for decode at intermediate 256 (kernels/ops/moe/decode_i256_gfx950)
     SGLANG_ROCM_MOE_DECODE_I256 = EnvBool(True)

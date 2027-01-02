@@ -3145,6 +3145,18 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 layer.w13_weight.is_shuffled = True
                 layer.w2_weight.is_shuffled = True
                 layer._aiter_gate_up_interleaved = False
+                config = layer.moe_runner_config
+                if config.num_fused_shared_experts == 1 and layer.moe_ep_size == 1:
+                    from sglang.kernels.ops.moe import down_prefill_gfx950
+
+                    # not at first use: without prefill graphs a prompt would wait for the compiler
+                    down_prefill_gfx950.build_kernels(
+                        layer.w13_weight,
+                        layer.w2_weight,
+                        layer.w2_weight_scale_inv,
+                        slots=config.top_k,
+                        swiglu_limit=config.swiglu_limit,
+                    )
         elif _is_cpu:
             assert _is_cpu_amx_available, (
                 "Fp8MoEMethod on CPU requires that CPU has AMX support"

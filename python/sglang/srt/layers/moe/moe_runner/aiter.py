@@ -12,6 +12,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.layers import zero_copy_context
+from sglang.srt.layers.dp_attention import deployment_attn_dp_size
 from sglang.srt.layers.moe.moe_runner.base import (
     MoeQuantInfo,
     MoeRunnerConfig,
@@ -22,7 +23,11 @@ from sglang.srt.layers.moe.moe_runner.base import (
     register_pre_permute,
 )
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
-from sglang.srt.runtime_context import get_context, get_exec
+from sglang.srt.runtime_context import (
+    get_context,
+    get_exec,
+    max_prefill_buffer_tokens,
+)
 from sglang.srt.utils import get_bool_env_var, is_gfx95_supported, is_gfx1250_supported
 
 _SMALLM_MOE_ON = envs.SGLANG_ROCM_SMALLM_MOE.get()
@@ -244,6 +249,14 @@ def deterministic_inference_enabled() -> bool:
         get_context().is_config_namespace_published("exec")
         and get_exec().deterministic.enable_deterministic_inference
     )
+
+
+def _max_prefill_batch_tokens() -> int:
+    """Tokens of the server's largest prefill batch, the chunks of all attention-DP ranks together; 0 without a server
+    or a bound."""
+    if not get_context().is_config_namespace_published("schedule"):
+        return 0
+    return max_prefill_buffer_tokens() * deployment_attn_dp_size()
 
 
 def _use_aiter_deterministic_moe(
@@ -530,13 +543,14 @@ class AiterRunnerCore(MoeRunnerCore):
             except _dec256.DecodeI256Unavailable:
                 pass
 
-        # gfx950 prefill down GEMM for block-scale FP8 (on by default, SGLANG_ROCM_MOE_DOWN_PREFILL=0 disables):
-        # aiter sorts, runs gate/up and quantizes the intermediate; only the down stage is replaced.
+        # gfx950 prefill GEMMs for block-scale FP8 (on by default, SGLANG_ROCM_MOE_DOWN_PREFILL=0 disables):
+        # aiter still sorts the routes. The last slot of every token has to be the fused shared expert.
         if (
             _MOE_DOWN_PREFILL_ON
             and is_gfx95
             and quant_info.w2_weight.dtype == torch.float8_e4m3fn
             and not quant_info.fp8_activations
+            and self.config.num_fused_shared_experts == 1
         ):
             from sglang.kernels.ops.moe import down_prefill_gfx950 as _down
 
@@ -566,6 +580,7 @@ class AiterRunnerCore(MoeRunnerCore):
                         a1_scale,
                         quant_info.a2_scale,
                         extra,
+                        max_tokens=_max_prefill_batch_tokens(),
                     )
                     if out is not None:
                         return AiterRunnerOutput(hidden_states=out)

@@ -2,23 +2,29 @@
 
 aiter's CK down kernel adds every (row, expert) result into the output with atomics. Here aiter still sorts the routes,
 runs gate/up and quantizes the intermediate (`fused_moe_prepare_stage2`), and two HIP kernels (source `down_prefill.hip`
-next to this file, compiled with hipcc at first use) replace the down stage:
+next to this file, compiled with hipcc) replace the down stage:
   down_gemm   : FP8 MFMA over aiter's sorted 64-row blocks; each result is written once to a scratch row.
   down_reduce : sums the scratch rows of each token into the bf16 output.
 Operands are consumed in aiter's layouts (shuffled FP8 weights, fp32 128x128 tile scales, the sorted ids of its routing).
 
-On by default; SGLANG_ROCM_MOE_DOWN_PREFILL=0 turns it off. Batches below MIN_TOK or above MAX_TOK tokens, other shapes,
-and any build, load or operand mismatch keep aiter's down stage.
+At intermediate 512, up_prefill_gfx950 runs gate/up and the quantization in place of aiter, and down_few_gfx950 or
+down_tile_gfx950 the down stage. The two launches are then the fall-back, for a toolchain that cannot build those and
+for more than 512 experts.
+
+On by default; SGLANG_ROCM_MOE_DOWN_PREFILL=0 turns all of it off. Batches below MIN_TOK or above MAX_TOK tokens, other
+shapes, models without a SiLU clamp, and any build, load or operand mismatch keep aiter's stages.
 
 Memory: the scratch buffer holds one bf16 row of 4096 per sorted route slot (aiter's worst-case block count x 64).
-It is allocated at the first dispatched batch, grows on demand and is kept for the life of the process; at MAX_TOK
-tokens with 289 experts it is 165,952 rows = 1.36 GB per rank, outside --mem-fraction-static.
+It is allocated for the server's largest prefill batch at the first dispatched one and is kept for the life of the
+process; for MAX_TOK tokens and 289 experts it is 165,952 rows = 1.36 GB per rank, outside --mem-fraction-static. If it
+grew with the batches, every smaller buffer would stay in PyTorch's cache.
 """
 
 from __future__ import annotations
 
 import ctypes
 import logging
+import math
 import os
 import subprocess
 from typing import Optional
@@ -32,6 +38,13 @@ from sglang.kernels.jit.utils.hipcc import (
     hip_version,
     hipcc_path,
 )
+from sglang.kernels.ops.moe.down_few_gfx950 import down_few
+from sglang.kernels.ops.moe.down_few_gfx950 import load as load_down_few
+from sglang.kernels.ops.moe.down_tile_gfx950 import MAX_EXPERTS, down_tile
+from sglang.kernels.ops.moe.down_tile_gfx950 import load as load_down_tile
+from sglang.kernels.ops.moe.up_prefill_gfx950 import INTER as UP_INTER
+from sglang.kernels.ops.moe.up_prefill_gfx950 import load as load_up_prefill
+from sglang.kernels.ops.moe.up_prefill_gfx950 import up_prefill
 from sglang.srt.environ import envs
 
 _DIR = os.path.dirname(os.path.abspath(__file__))
@@ -40,6 +53,8 @@ DIM, SLOTS, BLOCK_M = 4096, 9, 64
 # Per-rank intermediate size -> smallest dispatched batch. Below it aiter's CK down kernel is as fast or faster
 # (the crossover is between 2,048 and 4,096 tokens at 512 and between 3,072 and 4,096 at 256).
 MIN_TOK_BY_INTER = {512: 4096, 256: 4096}
+# The same with the gate/up stage of up_prefill_gfx950: level with aiter at 512 tokens, faster above.
+MIN_TOK_WITH_UP = 512
 # Largest measured batch; it also bounds the scratch buffer (see the module docstring).
 MAX_TOK = 16384
 # fused_moe keyword arguments that fused_moe_prepare_stage2 also takes; `output` becomes the down stage's destination
@@ -143,17 +158,23 @@ def _get_kernels():
     return _kernels
 
 
-def _workspace(device, rows: int, routes: int):
-    """Scratch [rows, DIM] bf16 and pos [routes] int32, grown on demand and shared by every call: calls are
-    stream-ordered (MoE runs on the forward stream) and prefill batches of this size are never graph-captured."""
-    ws = _ws.get(device)
-    if ws is None or ws[0].shape[0] < rows or ws[1].shape[0] < routes:
-        _ws.pop(device, None)
-        ws = (
+def _workspace(device, blocks: int, max_blocks: int):
+    """Scratch [rows, DIM] bf16 and pos [rows] int32, for the rows of so many sorted blocks. Every eager call shares the
+    buffers for max_blocks: calls are stream-ordered (MoE runs on the forward stream). A graph keeps the addresses of
+    its capture, so it gets its own."""
+
+    def allocate(rows):
+        return (
             torch.empty(rows, DIM, dtype=torch.bfloat16, device=device),
-            torch.empty(routes, dtype=torch.int32, device=device),
+            torch.empty(rows, dtype=torch.int32, device=device),
         )
-        _ws[device] = ws
+
+    if torch.cuda.is_current_stream_capturing():
+        return allocate(blocks * BLOCK_M)
+    ws = _ws.get(device)
+    if ws is None or ws[0].shape[0] < blocks * BLOCK_M:
+        ws = _ws[device] = None  # frees the smaller buffers first
+        ws = _ws[device] = allocate(max_blocks * BLOCK_M)
     return ws
 
 
@@ -169,16 +190,18 @@ def down_prefill_supported(
     has_pad,
     extra: dict,
 ) -> bool:
-    """Shape gate, checked before aiter runs anything. There is no model-name check: any model with this shape and
-    aiter's shuffled block-scale FP8 layout takes the kernel, every other one keeps aiter's fused_moe."""
+    """Shape gate, checked before aiter runs anything. There is no model-name check: any model with this shape, a SiLU
+    clamp and aiter's shuffled block-scale FP8 layout takes the kernel, every other one keeps aiter's fused_moe. The
+    caller makes sure that the last slot is the fused shared expert, which down_tile_gfx950 relies on."""
     if not down_prefill_enabled():
         return False
     inter = w2.shape[-1] if w2.dim() == 3 else 0
     if inter not in MIN_TOK_BY_INTER:
         return False
+    min_tok = MIN_TOK_WITH_UP if inter == UP_INTER else MIN_TOK_BY_INTER[inter]
     if (
         hidden_states.dim() != 2
-        or not MIN_TOK_BY_INTER[inter] <= hidden_states.shape[0] <= MAX_TOK
+        or not min_tok <= hidden_states.shape[0] <= MAX_TOK
         or hidden_states.shape[1] != DIM
         or hidden_states.dtype != torch.bfloat16
         or topk_ids.dim() != 2
@@ -201,7 +224,32 @@ def down_prefill_supported(
         return False
     if not set(extra) <= _PREPARE_KWARGS:
         return False
-    return not torch.cuda.is_current_stream_capturing()
+    if not extra.get("swiglu_limit"):
+        # aiter runs experts without the clamp in one stage: fused_moe_prepare_stage2 raises a RuntimeError
+        return False
+    # at 256 a captured graph would hold the scratch buffer of the two launches, 0.45 GB for 4,096 tokens
+    return inter == UP_INTER or not torch.cuda.is_current_stream_capturing()
+
+
+def build_kernels(w13, w2, w2_scale, slots: int, swiglu_limit: Optional[float]) -> None:
+    """Builds the kernels that a layer with these weights, routes per token and clamp dispatches to. Called when its
+    weights are loaded, so that no prompt waits for their build."""
+    x = torch.empty(MAX_TOK, DIM, dtype=torch.bfloat16, device="meta")
+    ids = torch.empty(MAX_TOK, SLOTS, dtype=torch.int32, device="meta")
+    extra = {"swiglu_limit": swiglu_limit}
+    if slots != SLOTS or not down_prefill_supported(
+        x, w13, w2, ids, w2_scale, None, False, False, False, extra
+    ):
+        return
+    if w2.shape[-1] == UP_INTER and w2.shape[0] <= MAX_EXPERTS:
+        load_up_prefill()
+        load_down_few()
+        if load_down_tile() is not None:
+            return
+    try:
+        _get_kernels()
+    except DownPrefillUnavailable:
+        pass  # aiter keeps the down stage; the reason is in the log
 
 
 def _down_operands(inputs, tok: int, inter: int):
@@ -247,15 +295,36 @@ def fused_moe_down_prefill(
     a1_scale,
     a2_scale,
     extra: dict,
+    max_tokens: int = MAX_TOK,
 ) -> Optional[torch.Tensor]:
-    """aiter's sorting, gate/up and intermediate quantization, then this module's down stage. Returns the bf16
-    [tokens, 4096] output; falls back to aiter's own down stage when its operands do not have the expected layout.
-    Call only after down_prefill_supported()."""
+    """Sorting, gate/up and intermediate quantization by up_prefill_gfx950 or, where that does not take the call, by
+    aiter, then the down stage. Returns the bf16 [tokens, 4096] output; falls back to aiter's own down stage when its
+    operands do not have the expected layout. None for batches below MIN_TOK_BY_INTER without up_prefill_gfx950, which
+    aiter's fused_moe computes faster. Call only after down_prefill_supported(). ``max_tokens``: the caller's largest
+    prefill batch, which sizes the scratch memory; 0 if it is not known."""
     from aiter.fused_moe import fused_moe_prepare_stage2, fused_moe_run_stage2
 
-    kk = _get_kernels()
     kwargs = dict(extra)
     out = kwargs.pop("output", None)
+    tok = hidden_states.shape[0]
+    inter = w2.shape[-1]
+    if inter == UP_INTER:
+        ops = up_prefill(
+            hidden_states,
+            w13,
+            w13_scale,
+            a1_scale,
+            topk_weights,
+            topk_ids,
+            activation,
+            kwargs,
+        )
+        if ops is not None:
+            if out is None:
+                out = hidden_states.new_empty(hidden_states.shape)
+            return _down_stage(*ops, w2, w2_scale, out, max_tokens)
+    if tok < MIN_TOK_BY_INTER[inter]:
+        return None
     inputs = fused_moe_prepare_stage2(
         hidden_states,
         w13,
@@ -270,10 +339,11 @@ def fused_moe_down_prefill(
         a2_scale=a2_scale,
         **kwargs,
     )
-    tok = hidden_states.shape[0]
-    inter = w2.shape[-1]
     ops = _down_operands(inputs, tok, inter)
     if ops is None:
+        logger.warning_once(
+            "moe down_prefill: aiter keeps its down stage, whose operands are laid out differently"
+        )
         return fused_moe_run_stage2(inputs, out=out)
     a2, a2s, sid, swt, seid, nvalid, moe_out = ops
     if out is None:
@@ -284,8 +354,21 @@ def fused_moe_down_prefill(
         or not out.is_contiguous()
     ):
         return fused_moe_run_stage2(inputs, out=out)
-    nblk = seid.numel()
-    scratch, pos = _workspace(hidden_states.device, nblk * BLOCK_M, tok * SLOTS)
+    return _down_stage(a2, a2s, sid, swt, seid, nvalid, w2, w2_scale, out, max_tokens)
+
+
+def _down_stage(a2, a2s, sid, swt, seid, nvalid, w2, w2_scale, out, max_tokens: int):
+    """Fills ``out``: at intermediate 512 in down_few_gfx950 or down_tile_gfx950, else in the two launches."""
+    tok, inter, nblk = out.shape[0], w2.shape[-1], seid.numel()
+    # The eager calls share scratch memory for the sorted blocks of the largest batch. One above max_tokens, such as the
+    # verify step of many requests, takes it for MAX_TOK.
+    largest = min(max_tokens, MAX_TOK) if tok <= max_tokens else MAX_TOK
+    max_blocks = nblk + math.ceil((largest - tok) * SLOTS / BLOCK_M)
+    operands = (a2, a2s, w2, w2_scale, sid, swt, seid, nvalid, out)
+    if inter == UP_INTER and (down_few(*operands) or down_tile(*operands, max_blocks)):
+        return out
+    kk = _get_kernels()
+    scratch, pos = _workspace(out.device, nblk, max_blocks)
     # down_gemm records the scratch row of every routed (token, slot); a slot with expert id -1 (a DP padding
     # row) is skipped by aiter's sort and must not be read
     pos[: tok * SLOTS].fill_(-1)
