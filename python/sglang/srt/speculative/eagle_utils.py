@@ -681,12 +681,17 @@ def _can_use_sparse_uno_tree_target_sampling(
 
     from sglang.srt.speculative.uno_utils import _SPARSE_TOP_K_LIMIT
 
+    spec = get_spec()
     return bool(
         _is_cuda
         and max_top_k <= _SPARSE_TOP_K_LIMIT
         and not sampling_info.facts.seeded
         and not sampling_info.facts.need_min_p
-        and not get_spec().speculative_use_rejection_sampling
+        and not spec.speculative_use_rejection_sampling
+        # A draft is accepted by matching the target sample, which has no probability
+        # to compare with a threshold.
+        and spec.speculative_accept_threshold_single == 1.0
+        and spec.speculative_accept_threshold_acc == 1.0
     )
 
 
@@ -786,14 +791,18 @@ def _apply_top_k(probs, sampling_info, draft_token_num, top_k_renorm_prob):
 
 
 def compact_verify_max_top_k(batch: ScheduleBatch) -> Optional[int]:
-    """The top-k support for eagle_sample's top-k branches, or None for dense. On when
-    SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING is set, or unset with rejection sampling
-    on the AITER path. Every request needs a finite top-k within the compact limit."""
-    enabled = _COMPACT_VERIFY_SAMPLING or (
-        _use_aiter
-        and not _COMPACT_VERIFY_SAMPLING_SET
-        and get_spec().speculative_use_rejection_sampling
-    )
+    """The top-k support for eagle_sample's top-k branches, or None for dense. Every
+    request needs a finite top-k within the compact limit."""
+    enabled = _COMPACT_VERIFY_SAMPLING
+    if not enabled and not _COMPACT_VERIFY_SAMPLING_SET:
+        if get_spec().speculative_use_rejection_sampling:
+            enabled = _use_aiter
+        else:
+            # Capturing the compact branch in a post-verify graph can fail:
+            # https://github.com/sgl-project/sglang/issues/49206
+            enabled = (
+                _is_cuda and not envs.SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.get()
+            )
     if not enabled or batch.forward_mode.is_idle():
         return None
     from sglang.srt.speculative.uno_utils import _SPARSE_TOP_K_LIMIT

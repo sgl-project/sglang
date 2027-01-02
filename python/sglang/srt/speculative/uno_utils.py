@@ -16,10 +16,12 @@ from sglang.srt.speculative.dflash_utils import (
     build_speculative_verify_target_probs,
 )
 from sglang.srt.speculative.spec_utils import fast_sample
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import is_flashinfer_available
 
-if is_cuda():
+if is_flashinfer_available():
     from flashinfer import top_k as _flashinfer_top_k
+else:
+    _flashinfer_top_k = None
 
 _SPARSE_TOP_K_LIMIT = 128
 _FUSED_TOP_P_MASS = envs.SGLANG_OPT_SPEC_FUSED_TOP_P_MASS.get()
@@ -151,12 +153,15 @@ def _build_sparse_target_support_tensors(
     # Runs outside torch.compile: Dynamo cannot trace FlashInfer's stream-keyed
     # scratch-buffer lookup, which calls torch._C._cuda_getCurrentRawStream since 0.7.4.
     logits = next_token_logits.contiguous()
-    topk_logits, topk_ids = _flashinfer_top_k(
-        logits,
-        max_top_k,
-        sorted=True,
-        deterministic=False,
-    )
+    if _flashinfer_top_k is not None:
+        topk_logits, topk_ids = _flashinfer_top_k(
+            logits,
+            max_top_k,
+            sorted=True,
+            deterministic=False,
+        )
+    else:
+        topk_logits, topk_ids = torch.topk(logits, max_top_k, dim=-1, sorted=True)
     adjusted_top_ps = None
     if top_ps is not None and _FUSED_TOP_P_MASS:
         adjusted_top_ps = top_p_for_top_k_support(

@@ -2142,7 +2142,8 @@ class Envs:
     # with build_chain_tree instead of a full-context tree mask.
     SGLANG_OPT_TRTLLM_MHA_CHAIN_VERIFY = EnvBool(_nv_mega_default)
     # A verify whose requests all sample with a finite top-k within the compact limit
-    # samples on that support (eagle_sample's compact branch), graphed or eager.
+    # samples on that support (eagle_sample's compact branch), graphed or eager. Unset,
+    # eagle_utils.compact_verify_max_top_k decides; 0 forces the dense branch.
     SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING = EnvBool(_nv_mega_default)
     # The compact verify support's full-distribution top-p bound in two split-row
     # launches (the bound differs from the compiled one by fp32 summation order).
