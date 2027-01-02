@@ -129,6 +129,84 @@ class TestTokenizerManagerCrashDump(CustomTestCase):
         # an inherited SGLANG_RUST_SERVER=1.
         self.enterContext(envs.SGLANG_RUST_SERVER.override(False))
 
+    def test_cuda_coredump_wait_skipped_when_not_triggered(self):
+        from sglang.srt.managers import tokenizer_manager as tokenizer_module
+        from sglang.srt.utils import cudacore_pyspy_dump_utils as dump_utils
+
+        fake_proc = SimpleNamespace(pid=999999)
+
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch.object(dump_utils, "collect_scheduler_processes", return_value=[]),
+        ):
+            os.environ.pop("CUDA_ENABLE_USER_TRIGGERED_COREDUMP", None)
+            self.assertFalse(dump_utils.trigger_cuda_user_coredump(scheduler_only=True))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pipe_template = os.path.join(tmpdir, "corepipe.cuda.%p")
+            pipe_path = os.path.join(tmpdir, f"corepipe.cuda.{fake_proc.pid}")
+
+            def run_crash_dump(enable_env: bool) -> list[float]:
+                tm = SimpleNamespace(crash_dump_folder=None, crash_dump_performed=False)
+                env_updates = {"CUDA_COREDUMP_PIPE": pipe_template}
+                if enable_env:
+                    env_updates["CUDA_ENABLE_USER_TRIGGERED_COREDUMP"] = "1"
+                caller_thread = threading.get_ident()
+                orig_sleep = time.sleep
+                waits: list[float] = []
+
+                def record_sleep(secs: float) -> None:
+                    if threading.get_ident() == caller_thread:
+                        waits.append(secs)
+                    else:
+                        orig_sleep(secs)
+
+                with (
+                    patch.dict(os.environ, env_updates, clear=False),
+                    envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH.override(True),
+                    envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH_WAIT_SECS.override(60),
+                    envs.SGLANG_PYSPY_DUMP_BEFORE_CRASH.override(False),
+                    patch.object(
+                        tokenizer_module.current_platform,
+                        "is_cuda",
+                        return_value=True,
+                    ),
+                    patch.object(
+                        tokenizer_module,
+                        "collect_scheduler_processes",
+                        return_value=[fake_proc],
+                    ),
+                    patch.object(
+                        dump_utils,
+                        "collect_scheduler_processes",
+                        return_value=[fake_proc],
+                    ),
+                    patch.object(
+                        tokenizer_module.time, "sleep", side_effect=record_sleep
+                    ),
+                ):
+                    if not enable_env:
+                        os.environ.pop("CUDA_ENABLE_USER_TRIGGERED_COREDUMP", None)
+                    TokenizerManager.dump_requests_before_crash(tm)
+                    return waits
+
+            # 1. Pipe does not exist (e.g. CUDA_ENABLE_USER_TRIGGERED_COREDUMP unset):
+            # skips the 60s coredump wait.
+            self.assertEqual(run_crash_dump(enable_env=False), [5])
+
+            # 2. Pipe exists on disk without an active reader (ENXIO):
+            # skips the 60s coredump wait.
+            os.mkfifo(pipe_path)
+            self.assertEqual(run_crash_dump(enable_env=True), [5])
+
+            # 3. Pipe has an active reader: writes trigger byte and keeps the 60s wait.
+            reader_fd = os.open(pipe_path, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                self.assertEqual(run_crash_dump(enable_env=True), [5, 60])
+                self.assertEqual(os.read(reader_fd, 16), b"1")
+            finally:
+                os.close(reader_fd)
+
     def test_secrets_redacted_whatever_the_writer_passes(self):
         """`write_crash_dump` redacts on its own, so the dump carries no
         secret even when the writer passes the server args unredacted, as a
