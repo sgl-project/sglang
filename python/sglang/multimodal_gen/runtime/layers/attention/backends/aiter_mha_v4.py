@@ -9,6 +9,7 @@ import functools
 import importlib
 import inspect
 import math
+import os
 from dataclasses import dataclass
 
 import torch
@@ -42,6 +43,60 @@ def _load_mha_v4(enabled: bool):
 
 
 _MHA_V4 = _load_mha_v4(USE_AITER_GFX95)
+
+# Opt-in quantized MHA v4 attention on AMD gfx950 (default OFF).
+# Supported values: "mxfp8" (E8M0_PER_1X32 Q/K + FP8 V, recommended), "fp8",
+# "i8fp8", "bf16fp8", "mxfp6".
+_ROCM_MHA_V4_FP8_MODE = os.getenv("SGLANG_ROCM_MHA_V4_FP8_MODE", "").strip().lower()
+_ROCM_MHA_V4_OPTIN_QUANT_MODES = frozenset({"fp8", "mxfp8", "i8fp8", "bf16fp8", "mxfp6"})
+_ROCM_MHA_V4_OPTIN_MIN_SEQLEN = 1024
+_SUSPEND_OPTIN_FP8_ATTN = False
+
+
+def is_mha_v4_optin_fp8_active() -> bool:
+    """True when opt-in gfx950 quantized MHA v4 attention is actively enabled."""
+    return (
+        USE_AITER_GFX95
+        and _MHA_V4 is not None
+        and _ROCM_MHA_V4_FP8_MODE in _ROCM_MHA_V4_OPTIN_QUANT_MODES
+        and not _SUSPEND_OPTIN_FP8_ATTN
+    )
+
+
+def try_mha_v4_optin_quant_forward(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    softmax_scale: float,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Run opt-in quantized gfx950 MHA v4 attention when eligible, else None."""
+    if not is_mha_v4_optin_fp8_active():
+        return None
+    if (
+        q.dtype != torch.bfloat16
+        or q.shape[-1] != 128
+        or q.shape[1] < _ROCM_MHA_V4_OPTIN_MIN_SEQLEN
+        or k.shape[1] < _ROCM_MHA_V4_OPTIN_MIN_SEQLEN
+    ):
+        return None
+    qk_fmt, v_fmt, scale_kwargs = _resolve_mha_v4_format_spec(_ROCM_MHA_V4_FP8_MODE)
+    qc = q if q.is_contiguous() else q.contiguous()
+    kc = k if k.is_contiguous() else k.contiguous()
+    vc = v if v.is_contiguous() else v.contiguous()
+    return _MHA_V4.mha_v4(
+        qc,
+        kc,
+        vc,
+        qk_fmt,
+        qk_fmt,
+        v_fmt,
+        softmax_scale=softmax_scale,
+        out=out,
+        return_lse=False,
+        kv_splits="auto",
+        **scale_kwargs,
+    )
 
 _MHA_V4_SUPPORTED_FORMATS = frozenset(
     {"bf16", "bf16fp8", "i8fp8", "fp8", "mxfp8", "mxfp6", "mxfp6_all", "f6f4"}
