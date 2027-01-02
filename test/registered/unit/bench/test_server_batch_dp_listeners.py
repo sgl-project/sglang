@@ -288,7 +288,9 @@ class TestDpListenerSplit(CustomTestCase):
             self.assertEqual(warmed["input_ids"], [[g + 1] * 2 for g in prompts])
         # Control and metrics requests go to the base URL only.
         self.assertEqual({path for _, path, _ in rank1.requests}, {"/generate"})
-        self.assertIn(("POST", "/flush_cache", None), rank0.requests)
+        # The flush waits on the engine for idle instead of failing fast.
+        flush = f"/flush_cache?timeout={server_batch.FLUSH_IDLE_TIMEOUT_S}"
+        self.assertIn(("POST", flush, None), rank0.requests)
 
         # Chunks land under their batch index; timings span both sub-batches.
         (recorder,) = self.recorders

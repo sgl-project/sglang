@@ -32,6 +32,7 @@ import torch
 from diffusers.utils.torch_utils import randn_tensor
 
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.cache.cache_dit_integration import (
     refresh_context_on_dual_transformer,
     refresh_context_on_transformer,
@@ -578,7 +579,13 @@ class ProgressiveDenoisingStage(DenoisingStage):
                     # Unpack → spatial, upsample, repack
                     x_spatial = self._unpack_latent(ctx.latents, cur_h_lat, cur_w_lat)
 
-                    result = apply_upsample(x_spatial, sigma_t, upsample_seed, mode)
+                    result = apply_upsample(
+                        x_spatial,
+                        sigma_t,
+                        upsample_seed,
+                        mode,
+                        use_half_spectrum=quality_allows(batch.quality, "lossless"),
+                    )
 
                     if rewind:
                         x_spatial_up, t_eff = result

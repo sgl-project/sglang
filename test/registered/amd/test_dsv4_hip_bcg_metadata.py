@@ -239,6 +239,11 @@ class TestDSV4HipBreakableCudaGraphMetadata(unittest.TestCase):
                 ),
             ) as expand_prefill,
             mock.patch(f"{_HIP_RADIX}.is_cp_active", return_value=True),
+            # gfx1250 also reindexes the unified metadata, which reads the CP rank.
+            mock.patch(
+                f"{_HIP_RADIX}.get_parallel",
+                return_value=SimpleNamespace(attn_cp_size=2, attn_cp_rank=1),
+            ),
         ):
             backend.init_forward_metadata_prefill(
                 max_seq_len=4096,

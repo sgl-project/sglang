@@ -10,6 +10,10 @@ from torch import nn
 
 from sglang.multimodal_gen.configs.models.vaes.magi2 import Magi2AudioVAEConfig
 from sglang.multimodal_gen.runtime.models.vaes.cosmos3_avae import OobleckDecoder
+from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
+    VaeFastPathGate,
+    register_vae_fast_path_gate,
+)
 
 # Module order matches sglang's OobleckDecoder, so this is an index -> name relabel.
 _CHECKPOINT_PREFIX = "pretransform.model."
@@ -107,6 +111,24 @@ class Magi2AudioVAE(nn.Module):
             upsampling_ratios=list(reversed(arch.strides)),
             channel_multiples=list(arch.c_mults),
         )
+        self._gpu_fast_gate = VaeFastPathGate()
+        register_vae_fast_path_gate(self, self._gpu_fast_gate)
+
+    def fold_weight_norm(self) -> int:
+        """Fold ``weight_norm`` into plain Conv1d/ConvTranspose1d weights. Idempotent."""
+        from sglang.multimodal_gen.runtime.models.vaes.magi2_ear import (
+            fold_oobleck_weight_norm,
+        )
+
+        return fold_oobleck_weight_norm(self)
+
+    def enable_gpu_fast_path(self) -> int:
+        """Install fused Triton ``Snake1d`` kernels gated by ``VaeFastPathGate``."""
+        from sglang.multimodal_gen.runtime.models.vaes.magi2_ear import (
+            install_fused_snake1d,
+        )
+
+        return install_fused_snake1d(self, self._gpu_fast_gate)
 
     def num_output_samples(self, num_latent_frames: int) -> int:
         native = num_latent_frames * self.downsampling_ratio
