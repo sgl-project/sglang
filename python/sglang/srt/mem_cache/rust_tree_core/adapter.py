@@ -461,12 +461,14 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def _match_result_from_binding(self, result) -> MatchResult:
         """Build the Python MatchResult for the binding's match result."""
+        full_kv_hit_length = result.full_kv_hit_length
         return MatchResult(
             device_prefix_len=result.device_prefix_len,
             last_device_node=result.last_device_node_id,
             last_host_node=result.last_host_node_id,
             best_match_node=result.best_match_node_id,
             last_visited_node_id=result.last_visited_node_id,
+            tree_full_kv_hit_length=full_kv_hit_length,
             full_device_match_len=result.full_device_match_len,
             host_hit_length=result.host_hit_length,
             window_host_hit_lengths=(
@@ -477,7 +479,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             swa_branching_seqlen=result.swa_branching_seqlen,
             mamba_host_hit_length=result.mamba_host_hit_length,
             mamba_branching_seqlen=result.mamba_branching_seqlen,
-            full_kv_hit_length=result.full_kv_hit_length,
+            full_kv_hit_length=full_kv_hit_length,
             cache_actions=self._cache_actions_from_tagged(result.cache_actions),
         )
 
@@ -977,14 +979,18 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
         key = params.key
-        result = self._binding.match_prefix(
-            self._bindings.MatchParamsBinding(
-                key=_radix_key_buffer(key),
-                extra_key=key.extra_key,
-                cache_salt=key.cache_salt,
-                media_boundaries=key.media_identity.slice(0, key._raw_len()).boundaries,
-            )
+        binding_params = self._bindings.MatchParamsBinding(
+            key=_radix_key_buffer(key),
+            extra_key=key.extra_key,
+            cache_salt=key.cache_salt,
+            media_boundaries=key.media_identity.slice(0, key._raw_len()).boundaries,
         )
+        if params.resume_from is None:
+            result = self._binding.match_prefix(binding_params)
+        else:
+            result = self._binding.match_prefix_resume(
+                binding_params, *params.resume_from
+            )
         return self._match_result_from_binding(result)
 
     def match_full_device_prefix(self, key: RadixKey) -> tuple[int, NodeId, int]:
