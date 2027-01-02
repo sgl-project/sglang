@@ -648,6 +648,7 @@ POSITIONAL_FIELD_ORDER = (
     "elastic_ep_live_scale",
     "model_forward_backend",
     "hicache_mamba_size",
+    "enable_bf16_indexer",
     "encoder_peer_hosts",
 )
 # fmt: on

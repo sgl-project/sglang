@@ -934,7 +934,12 @@ class TestPrepareServerArgs(CustomTestCase):
         ):
             self.assertTrue(mega_moe_needs_token_budget(arch, {}, None), arch)
         # MXFP4 DeepSeek-family models keep their runtime fallback.
-        self.assertFalse(mega_moe_needs_token_budget("DeepseekV3ForCausalLM", {}, None))
+        for arch in (
+            "DeepseekV3ForCausalLM",
+            "GlmMoeDsaForCausalLM",
+            "Glm5NextForConditionalGeneration",
+        ):
+            self.assertFalse(mega_moe_needs_token_budget(arch, {}, None), arch)
         # NVFP4 experts are repacked at load: every model is checked.
         self.assertTrue(
             mega_moe_needs_token_budget(
@@ -4050,6 +4055,33 @@ class TestDecoupledSpecArgs(CustomTestCase):
 
 
 @patch("sglang.srt.arg_groups.speculative_hook.current_platform", CudaSRTPlatform())
+class TestEagleSpecParamsArgs(CustomTestCase):
+    def test_topk_or_draft_tokens_without_num_steps_is_rejected(self):
+        """The error must name the missing flag and still fire under `python -O`."""
+        for flags in (
+            {"speculative_eagle_topk": 2},
+            {"speculative_num_draft_tokens": 6},
+        ):
+            args = ServerArgs(
+                model_path="dummy",
+                speculative_algorithm="EAGLE",
+                device="cuda",
+                **flags,
+            )
+            args._model_config = SimpleNamespace(
+                hf_config=SimpleNamespace(
+                    architectures=["LlamaForCausalLM"],
+                    get_text_config=lambda: SimpleNamespace(),
+                )
+            )
+            with (
+                self.subTest(**flags),
+                self.assertRaisesRegex(ValueError, "--speculative-num-steps"),
+            ):
+                handle_speculative_decoding(args)
+
+
+@patch("sglang.srt.arg_groups.speculative_hook.current_platform", CudaSRTPlatform())
 class TestAdaptiveSpecArgs(CustomTestCase):
     def test_adaptive_defaults_to_config_step_when_spec_params_omitted(self):
         with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
@@ -5431,16 +5463,6 @@ class TestGrpcServerArgs(CustomTestCase):
     def test_start_sidecar_passes_endpoint_and_provider_argv_separately(self):
         from sglang.srt.runtime_context import get_context as get_context_for_config
 
-        server_args = SimpleNamespace(
-            sidecar="example.sidecar",
-            sidecar_args=[
-                "--sidecar-shutdown-timeout",
-                "42",
-                "--grpc-connections",
-                "2",
-            ],
-            host="127.0.0.1",
-        )
         # Every value the sidecar reads is resolved config, so the case states
         # them all through the context rather than half here and half in a
         # stand-in the readers no longer consult.

@@ -46,6 +46,8 @@ def _reference_gate(
     """Definition-based eager reference for the fused-gate semantics."""
     if scoring_func == "sigmoid":
         activated = scores.sigmoid()
+    elif scoring_func == "softmax_noaux":
+        activated = scores.softmax(dim=-1)
     else:
         activated = torch.nn.functional.softplus(scores).sqrt()
 
@@ -107,6 +109,9 @@ _REFERENCE_CASES = get_ci_test_range(
         (1024, 512, 8, "sqrtsoftplus", 1, True, True),
         (7, 512, 4, "sigmoid", 1, True, False),
         (256, 256, 8, "sqrtsoftplus", 0, False, True),
+        (1, 256, 6, "softmax_noaux", 0, True, True),
+        (64, 128, 4, "softmax_noaux", 1, False, False),
+        (1024, 256, 6, "softmax_noaux", 0, True, False),
     ],
     [
         (1, 128, 4, "sigmoid", 0, True, True),
@@ -115,6 +120,7 @@ _REFERENCE_CASES = get_ci_test_range(
         (256, 384, 6, "sqrtsoftplus", 0, True, False),
         (1024, 128, 4, "sigmoid", 1, False, False),
         (1024, 512, 8, "sqrtsoftplus", 1, True, True),
+        (1024, 256, 6, "softmax_noaux", 0, True, False),
     ],
 )
 
@@ -583,6 +589,45 @@ def test_moe_fused_gate_accepts_non_fp32_bias(
         rtol=0,
         atol=0,
     )
+
+
+def test_softmax_noaux_select_experts_keeps_the_bias() -> None:
+    """select_experts must rank a softmax router with a correction bias on
+    prob + bias, which the plain softmax route drops, and route no padded row."""
+    from sglang.srt.layers.moe.topk import TopKConfig, select_experts
+
+    M, num_real, num_experts, topk, scale = 64, 45, 256, 6, 1.5
+    logits, bias = _make_inputs(M, num_experts, seed=1)
+    # Correction biases are on the scale of the probabilities they shift.
+    bias = bias * 0.02
+    config = TopKConfig(
+        top_k=topk,
+        renormalize=True,
+        correction_bias=bias,
+        scoring_func="softmax_noaux",
+        routed_scaling_factor=scale,
+        apply_routed_scaling_factor_on_output=True,
+    )
+    output = select_experts(
+        torch.randn(M, 16, dtype=torch.bfloat16, device=DEVICE),
+        logits,
+        config,
+        num_token_non_padded=torch.tensor(num_real, dtype=torch.int32, device=DEVICE),
+    )
+    weights, ids = output.topk_weights, output.topk_ids
+    ref_w, ref_i = _reference_gate(
+        logits[:num_real], bias, topk, "softmax_noaux", 0, True, scale, True
+    )
+    torch.cuda.synchronize()
+
+    torch.testing.assert_close(
+        _scatter_by_expert(weights[:num_real], ids[:num_real], num_experts),
+        _scatter_by_expert(ref_w, ref_i, num_experts),
+        rtol=1e-5,
+        atol=1e-6,
+    )
+    # Padded ids are -1 on CUDA and 0 on HIP.
+    assert (weights[num_real:] == 0).all() and (ids[num_real:] <= 0).all()
 
 
 if __name__ == "__main__":

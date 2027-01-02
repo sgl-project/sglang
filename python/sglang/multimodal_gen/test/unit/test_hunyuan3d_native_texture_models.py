@@ -34,6 +34,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.h
     Hunyuan3DPaintPostprocessStage,
     Hunyuan3DPaintPreprocessStage,
     Hunyuan3DPaintTexGenStage,
+    _resolve_paint_inference_steps,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.hunyuan3d.shape import (
     Hunyuan3DShapeSaveStage,
@@ -241,13 +242,24 @@ class TestHunyuan3DComponentResidency(unittest.TestCase):
 
 
 class TestHunyuan3DPaintTurboSchedule(unittest.TestCase):
-    def test_uses_standard_lcm_schedule_without_custom_timesteps(self):
-        stage = Hunyuan3DPaintTexGenStage.__new__(Hunyuan3DPaintTexGenStage)
-        stage.config = Hunyuan3D2PipelineConfig(paint_turbo_mode=True)
-        stage.scheduler = LCMScheduler(
-            num_train_timesteps=1000,
-            original_inference_steps=50,
+    def _make_stage(self) -> Hunyuan3DPaintTexGenStage:
+        vae = SimpleNamespace(
+            config=SimpleNamespace(
+                arch_config=SimpleNamespace(block_out_channels=(128, 256, 512, 512))
+            )
         )
+        return Hunyuan3DPaintTexGenStage(
+            config=Hunyuan3D2PipelineConfig(paint_turbo_mode=True),
+            transformer=None,
+            scheduler=LCMScheduler(
+                num_train_timesteps=1000,
+                original_inference_steps=50,
+            ),
+            vae=vae,
+        )
+
+    def test_uses_standard_lcm_schedule_without_custom_timesteps(self):
+        stage = self._make_stage()
 
         timesteps = stage._timesteps(torch.device("cpu"))
 
@@ -256,6 +268,22 @@ class TestHunyuan3DPaintTurboSchedule(unittest.TestCase):
             [989, 890, 791, 692, 593, 494, 395, 296, 197, 98],
         )
         self.assertFalse(stage.scheduler.custom_timesteps)
+
+    def test_warmup_caps_paint_and_delight_steps_without_affecting_serving(self):
+        """Warmup probes vary num_inference_steps (e.g. 4 vs 2) for black-box
+        calibration; paint and delight schedules must honor that cap during
+        warmup while keeping full target steps during serving."""
+        stage = self._make_stage()
+
+        warmup_4 = SimpleNamespace(is_warmup=True, num_inference_steps=4)
+        warmup_2 = SimpleNamespace(is_warmup=True, num_inference_steps=2)
+        serving = SimpleNamespace(is_warmup=False, num_inference_steps=4)
+
+        self.assertEqual(len(stage._timesteps(torch.device("cpu"), warmup_4)), 4)
+        self.assertEqual(len(stage._timesteps(torch.device("cpu"), warmup_2)), 2)
+        self.assertEqual(len(stage._timesteps(torch.device("cpu"), serving)), 10)
+        self.assertEqual(_resolve_paint_inference_steps(50, warmup_4), 4)
+        self.assertEqual(_resolve_paint_inference_steps(50, serving), 50)
 
 
 class TestHunyuan3DPaintRemesh(unittest.TestCase):

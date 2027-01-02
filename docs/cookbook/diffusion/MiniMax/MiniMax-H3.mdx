@@ -100,6 +100,20 @@ For single-node BF16 FL2VA serving with `lmsysorg/sglang:v1.0.1` (and newer nigh
 - **Online FP8 on B200 (1, 2, 4, or 8 GPUs) / B300:** add `--quantization fp8` to the resident command above (or select **Online FP8** under **Precision** in the command builder). Online FP8 quantizes eligible DiT linear weights per channel at load with dynamic per-token activations while keeping dense attention kernels, protected projections, the text encoder, and the VAE in native BF16/FP32.
 - **Runtime defaults (omitted from the builder command):** `--encoder-parallel auto`, `--enable-torch-compile false`, `--minimax-h3-adaln-online true` (auto-enabled on CUDA when the DiT is not layerwise-offloaded and `--tp-size <= 8`, saving 24.2 GiB of resident `adaln_proj` weights), and `--dit-cpu-offload false` (under `--performance-mode speed`) are runtime defaults. Default CUDA attention follows `cuda.py`: `FlashAttention` on Ampere/Ada/Hopper (`sm_80`–`sm_90`, including RTX 4090 and RTX 6000 Ada), `Torch SDPA` on `sm_120`/`sm_121` GeForce and DGX Spark (RTX 5090/5080/5070 Ti/5070, GB10), `Dynamic cuDNN / SDPA` on `sm_120` RTX PRO 6000 Blackwell, `Dynamic cuDNN / FA` on `sm_103` (B300/GB300), and `FlashInfer cute-dsl` hybrid on `sm_100` (B200/GB200 on `main`). Non-uniform/varlen Ulysses head-group pipelining and zero-copy CUDA VAE tile assembly are also enabled by default without extra flags.
 
+### Experimental Sol-Attn2 on B300
+
+For approximate FL2VA inference, install Sol-Attn2 and apply it only to the transformer.
+
+```bash
+python -m pip install "git+https://github.com/NVlabs/Sana.git@03bd0029455e1295cd9055352c7ea67bc2adfb9d#subdirectory=techniques/sparse_backends"
+```
+
+```bash Add to the four-GPU serve command
+--attention-backend fa \
+--component-attention-backends text_encoder=torch_sdpa,transformer=sol_attn \
+--attention-backend-config '{"version":2,"dense_steps":3}'
+```
+
 ### Grace Blackwell
 
 Select **GB300** or **GB200** in the builder. The default is one Linux ARM64

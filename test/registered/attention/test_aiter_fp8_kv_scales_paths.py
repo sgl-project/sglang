@@ -26,7 +26,7 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
-from sglang.srt.utils import is_gfx95_supported, is_hip
+from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -35,6 +35,10 @@ register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd")
 register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 _RUNNABLE = is_hip()
+# AITER builds paged_attention_ragged and the CK batch prefill for GFX9 only.
+_skip_on_gfx1250 = unittest.skipIf(
+    is_gfx1250_supported(), "AITER lacks this kernel on gfx1250"
+)
 if _RUNNABLE:
     from sglang.kernels.ops.attention.extend_attention import extend_attention_fwd
     from sglang.kernels.ops.kvcache.shuffle_5d_cache import (
@@ -173,6 +177,7 @@ class TestAiterFp8KvScalesPaths(CustomTestCase):
         # few percent of error; a misused scale is off by more than 50%.
         self.assertLess(rel_err, 0.15, f"relative L2 error {rel_err:.4f}")
 
+    @_skip_on_gfx1250
     def test_paged_attention_ragged_decode(self):
         seq_lens = [384, 1000, 17]
         batch = len(seq_lens)
@@ -216,6 +221,7 @@ class TestAiterFp8KvScalesPaths(CustomTestCase):
                 )
                 self._assert_close(out, expected)
 
+    @_skip_on_gfx1250
     def test_mha_batch_prefill(self):
         seq_lens = [300, 77, 512]
         batch = len(seq_lens)
@@ -281,6 +287,7 @@ class TestAiterFp8KvScalesPaths(CustomTestCase):
                 )
                 self._assert_close(out, expected)
 
+    @_skip_on_gfx1250
     def test_mha_batch_prefill_vectorized_5d(self):
         # With no cached prefix in the batch the new K / V are read directly;
         # otherwise every request's K / V are gathered from the SHUFFLE 5D pool.
@@ -456,6 +463,7 @@ class TestAiterFp8KvScalesPaths(CustomTestCase):
         )
         self._assert_close(out, expected)
 
+    @_skip_on_gfx1250
     def test_fp8_prefill_with_a_prefix_vectorized_5d(self):
         # With a cached prefix the SHUFFLE 5D prefill gathers every request's
         # K and V from the pool and runs on fp8 q, K and V.
