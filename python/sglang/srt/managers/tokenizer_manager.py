@@ -4697,27 +4697,66 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             all_paused_requests = [r.num_paused_requests for r in result]
             return all_success, all_message, all_paused_requests
 
+    @staticmethod
+    def _validate_dump_folder(folder: str, field_name: str) -> str:
+        if folder == "":
+            return ""
+        if "\x00" in folder or not os.path.isabs(folder):
+            raise ValueError(
+                f"{field_name} must be an absolute path to an existing directory, "
+                f"got {folder!r}"
+            )
+        sep_parts = folder.replace("\\", "/").split("/")
+        if ".." in sep_parts:
+            raise ValueError(
+                f"{field_name} must not contain parent directory traversal ('..'), "
+                f"got {folder!r}"
+            )
+        resolved = os.path.realpath(folder)
+        if not os.path.isdir(resolved):
+            raise ValueError(
+                f"{field_name} must be an existing directory, got {folder!r}"
+            )
+        if not os.access(resolved, os.W_OK | os.X_OK):
+            raise ValueError(
+                f"{field_name} must be a writable directory, got {folder!r}"
+            )
+        return resolved
+
     def configure_logging(self, obj: ConfigureLoggingReq):
+        dump_requests_folder = (
+            self._validate_dump_folder(obj.dump_requests_folder, "dump_requests_folder")
+            if obj.dump_requests_folder is not None
+            else None
+        )
+        crash_dump_folder = (
+            self._validate_dump_folder(obj.crash_dump_folder, "crash_dump_folder")
+            if obj.crash_dump_folder is not None
+            else None
+        )
+        log_level = None
+        if obj.log_level is not None:
+            level_name = obj.log_level.upper()
+            if not isinstance(logging.getLevelName(level_name), int):
+                raise ValueError(f"Unknown level: {obj.log_level!r}")
+            log_level = level_name
         self.request_logger.configure(
             log_requests=obj.log_requests,
             log_requests_level=obj.log_requests_level,
             log_requests_format=obj.log_requests_format,
         )
-        if obj.dump_requests_folder is not None:
-            self.dump_requests_folder = obj.dump_requests_folder
+        if dump_requests_folder is not None:
+            self.dump_requests_folder = dump_requests_folder
         if obj.dump_requests_threshold is not None:
             self.dump_requests_threshold = obj.dump_requests_threshold
         if obj.dump_requests_exclude_meta_keys is not None:
             self.dump_requests_exclude_meta_keys = list(
                 obj.dump_requests_exclude_meta_keys
             )
-        if obj.crash_dump_folder is not None:
-            self.crash_dump_folder = obj.crash_dump_folder
-        if obj.log_level is not None:
-            # setLevel() may raise exception if obj.log_level is illegal string.
-            # Let the exception propagate to the caller.
-            # Only legal requests will be sent to scheduler.
-            logging.getLogger().setLevel(obj.log_level.upper())
+        if crash_dump_folder is not None:
+            self.crash_dump_folder = crash_dump_folder
+        if log_level is not None:
+            logging.getLogger().setLevel(log_level)
             self._dispatch_to_scheduler(obj)
         logging.info(f"Config logging: {obj=}")
 

@@ -28,8 +28,9 @@ python3 -m sglang.srt.managers.configure_logging --url http://localhost:30000 --
 
 You can dump all requests and replay them later for benchmarking or other purposes.
 
-To start dumping, use the following command to send a request to a server:
+Before enabling request dumping, create a writable directory on the server and pass its absolute path:
 ```bash Command
+mkdir -p /tmp/sglang_request_dump
 python3 -m sglang.srt.managers.configure_logging --url http://localhost:30000 --dump-requests-folder /tmp/sglang_request_dump --dump-requests-threshold 100
 ```
 The server writes every 100 finished requests to a pickle file in the folder. Pass `--dump-requests-folder ""` to stop; requests short of the threshold are then not written.
