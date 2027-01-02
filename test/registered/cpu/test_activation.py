@@ -105,5 +105,26 @@ def test_silu_and_mul_clamp(m, n, dtype):
     _assert_close(ref, out_wrapper)
 
 
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("shape", [(2, 0), (0, 8), (0, 0)])
+def test_activation_empty_input(shape, dtype):
+    x = torch.empty(shape, dtype=dtype)
+    expected_shape = (*shape[:-1], shape[-1] // 2)
+
+    for op in (
+        torch.ops.sgl_kernel.silu_and_mul_cpu,
+        torch.ops.sgl_kernel.gelu_and_mul_cpu,
+        torch.ops.sgl_kernel.gelu_tanh_and_mul_cpu,
+    ):
+        out = op(x)
+        assert out.shape == expected_shape
+        assert out.dtype == dtype
+
+    out_clamp = torch.empty(expected_shape, dtype=dtype)
+    torch.ops.sgl_kernel.silu_and_mul_clamp_cpu(x, out_clamp, 10.0)
+    assert out_clamp.shape == expected_shape
+    assert out_clamp.dtype == dtype
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
