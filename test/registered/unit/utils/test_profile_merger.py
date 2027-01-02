@@ -217,6 +217,35 @@ class TestProfileMergerEdgeCases(CustomTestCase):
             merged_data = json.load(f)
         self.assertNotIn("deviceProperties", merged_data)
 
+    def test_failed_merge_preserves_previous_trace(self):
+        """A missing later rank must not publish partial output or replace a good trace."""
+        first = os.path.join(self.temp_dir, f"{self.profile_id}-TP-0.trace.json.gz")
+        second = os.path.join(self.temp_dir, f"{self.profile_id}-TP-1.trace.json.gz")
+        with gzip.open(first, "wt") as f:
+            json.dump({"traceEvents": [{"pid": 1}]}, f)
+        merged = self.merger.merge_chrome_traces()
+        with open(merged, "rb") as f:
+            original = f.read()
+
+        with gzip.open(first, "wt") as f:
+            json.dump({"traceEvents": [{"pid": 2}]}, f)
+        os.symlink("missing-rank", second)
+        before = set(os.listdir(self.temp_dir))
+        with self.assertRaises(FileNotFoundError):
+            self.merger.merge_chrome_traces()
+        with open(merged, "rb") as f:
+            self.assertEqual(f.read(), original)
+        self.assertEqual(set(os.listdir(self.temp_dir)), before)
+
+        os.remove(merged)
+        with self.assertRaises(FileNotFoundError):
+            self.merger.merge_chrome_traces()
+        self.assertFalse(os.path.exists(merged))
+
+        os.remove(second)
+        with gzip.open(self.merger.merge_chrome_traces(), "rt") as f:
+            self.assertEqual(json.load(f)["traceEvents"], [{"pid": "[TP00] 2"}])
+
     def test_mixed_rank_scenarios(self):
         trace_scenarios = [
             {
