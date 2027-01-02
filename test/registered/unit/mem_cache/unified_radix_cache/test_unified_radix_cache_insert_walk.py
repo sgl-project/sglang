@@ -58,7 +58,9 @@ register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=10, suite="base-b-test-1-gpu-small-amd")
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "cache fixtures need CUDA")
+@unittest.skipUnless(
+    torch.accelerator.is_available(), "cache fixtures need an accelerator"
+)
 class TestResumableInsertWalk(UnifiedRadixCacheFixtures, CustomTestCase):
     cfg = CacheConfig()
 
@@ -310,7 +312,9 @@ class TestResumableInsertWalk(UnifiedRadixCacheFixtures, CustomTestCase):
         cache.sanity_check()
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "cache fixtures need CUDA")
+@unittest.skipUnless(
+    torch.accelerator.is_available(), "cache fixtures need an accelerator"
+)
 class TestResumableInsertWalkSWA(ResumableInsertWalkSWAFixtures, CustomTestCase):
     cfg = CacheConfig(
         components=(ComponentType.FULL, ComponentType.SWA), sliding_window_size=8
@@ -442,7 +446,9 @@ class TestResumableInsertWalkSWA(ResumableInsertWalkSWAFixtures, CustomTestCase)
         cache.sanity_check()
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "cache fixtures need CUDA")
+@unittest.skipUnless(
+    torch.accelerator.is_available(), "cache fixtures need an accelerator"
+)
 class TestResumableInsertWalkWriteBack(UnifiedRadixCacheFixtures, CustomTestCase):
     cfg = CacheConfig()
 
@@ -507,7 +513,9 @@ class TestResumableInsertWalkWriteBack(UnifiedRadixCacheFixtures, CustomTestCase
         cache.sanity_check()
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "cache fixtures need CUDA")
+@unittest.skipUnless(
+    torch.accelerator.is_available(), "cache fixtures need an accelerator"
+)
 class TestReturnedValuesDrain(UnifiedRadixCacheFixtures, CustomTestCase):
     """Each tree-core step result is drained exactly once, in insertion order."""
 
@@ -672,7 +680,9 @@ class TestReturnedValuesDrain(UnifiedRadixCacheFixtures, CustomTestCase):
         self.assertEqual(cache.get_prefix_hash_values(child), ["h1", "h2"])
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "cache fixtures need CUDA")
+@unittest.skipUnless(
+    torch.accelerator.is_available(), "cache fixtures need an accelerator"
+)
 class TestSegmentLockProtocol(SegmentLockProtocolFixtures, CustomTestCase):
     """A lock covers the node segment [start, boundary-uuid] counting tombstones;
     a release needs only its receipt, and any ref==0 inside the segment is a
@@ -963,7 +973,9 @@ class TestSegmentLockProtocol(SegmentLockProtocolFixtures, CustomTestCase):
         cache.sanity_check()
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "cache fixtures need CUDA")
+@unittest.skipUnless(
+    torch.accelerator.is_available(), "cache fixtures need an accelerator"
+)
 class TestSegmentLockFuzz(SegmentLockFuzzFixtures, CustomTestCase):
     """Random lock/insert/evict interleavings, with sanity_check as the oracle."""
 
@@ -984,7 +996,9 @@ class TestSegmentLockFuzz(SegmentLockFuzzFixtures, CustomTestCase):
         self._run_seed(2)
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "cache fixtures need CUDA")
+@unittest.skipUnless(
+    torch.accelerator.is_available(), "cache fixtures need an accelerator"
+)
 class TestSegmentLockFuzzWithMamba(TestSegmentLockFuzz):
     """The FULL+SWA+MAMBA shape adds the Mamba opt-out and Mamba evictions."""
 

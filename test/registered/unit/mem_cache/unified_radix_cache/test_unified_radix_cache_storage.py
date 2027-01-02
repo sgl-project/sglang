@@ -53,6 +53,7 @@ from sglang.srt.multimodal.cache.prefix_identity import (
     MediaCacheSpan,
     MediaPrefixIdentity,
 )
+from sglang.srt.platforms import current_platform
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.utils.device import is_pin_memory_available
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -1632,7 +1633,7 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
                 source.device_pool.v_buffer[layer][transfer.device_indices] = (
                     segment + 17
                 )
-        torch.cuda.synchronize()
+        current_platform.synchronize()
         self._buffer_backup_and_wait(cache, leaf)
 
         keys = list(cache.tree_core.get_hash_values(node))
@@ -1829,6 +1830,8 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
     def test_buffer_only_load_back_admission_never_waits_for_the_gpu(self):
         """init_load_back returns while a queued GPU stall still runs: in
         serving that stall is the forward the scheduler stream waits on."""
+        if not torch.cuda.is_available():
+            self.skipTest("needs torch.cuda._sleep and the CUDA sync debug mode")
         if not is_pin_memory_available("cuda"):
             self.skipTest("without pinned memory the flag copy waits for the GPU")
         storage_dir = self._make_storage_dir()
@@ -3217,7 +3220,9 @@ class TestBufferLoadBackOwnershipCheck(CustomTestCase):
         self.assertFalse(pipeline._ownership_checks)
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "cache fixtures need CUDA")
+@unittest.skipUnless(
+    torch.accelerator.is_available(), "cache fixtures need an accelerator"
+)
 class TestUnifiedTreeCoreSWAPrefetchBackends(UnifiedRadixCacheFixtures, CustomTestCase):
     cfg = CacheConfig(
         components=(ComponentType.FULL, ComponentType.SWA), sliding_window_size=4
