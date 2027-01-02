@@ -264,6 +264,56 @@ mod tests {
         assert_eq!(tracker.state_of(&id), Some(BootstrapState::Recovered));
     }
 
+    /// A store the snapshot already reflects is no second copy, so the one removal drops the block,
+    /// on whichever side of the graft the two batches arrive.
+    #[tokio::test]
+    async fn store_the_snapshot_reflects_is_not_a_second_copy() {
+        let id = worker_id("http://w1", 0);
+        for held in 0..=2 {
+            let tracker = pending_tracker(std::slice::from_ref(&id));
+            let h = spawn_pump_with_bootstrap(std::slice::from_ref(&id), tracker.clone());
+            let removed = KvCacheEvent::BlockRemoved(crate::state::kv_events::wire::BlockRemoved {
+                block_hashes: vec![100, 200],
+                medium: None,
+            });
+            let mut before = vec![(6, stored(None, vec![100, 200])), (7, removed)];
+            let after = before.split_off(held);
+
+            let send = |(seq, event)| {
+                h.tx.send(WorkerEvent::Batch {
+                    worker: id.clone(),
+                    seq,
+                    batch: batch(vec![event]),
+                })
+            };
+            for item in before {
+                send(item).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            h.ctrl_tx
+                .send(PumpControl::ApplySnapshot {
+                    obligations: obligations(&tracker, std::slice::from_ref(&id)),
+                    vetted: Box::new(vetted_for(&id, 5)),
+                })
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            for item in after {
+                send(item).await.unwrap();
+            }
+            drop(h.tx);
+            drop(h.ctrl_tx);
+            h.pump.await.unwrap();
+
+            assert_eq!(tracker.state_of(&id), Some(BootstrapState::Recovered));
+            assert_eq!(
+                h.tree.match_prefix(None, &[100, 200]).matched_blocks,
+                0,
+                "{held} of the two batches held for the graft",
+            );
+        }
+    }
+
     /// The gap boundary, both directions, on both the deferred and the held path.
     ///
     /// A one-batch hole is the likeliest ZMQ-HWM drop, and it is exactly the case

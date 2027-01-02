@@ -268,6 +268,8 @@ pub struct Node<K: ChildKeyType> {
     pub rotation_base: Option<i64>,
     /// The in-flight write-through backup's ack id.
     pub write_through_pending_id: Option<usize>,
+    /// A committed Full host copy whose CPU store event waits for the ack.
+    pub host_store_unpublished: bool,
     /// Queued for its demote by the running write-back eviction walk.
     pub write_back_queued: bool,
     /// Load-back anchor currently reading this node's Full host slots.
@@ -534,6 +536,7 @@ impl<K: ChildKeyType> Node<K> {
             external_cache_stored: false,
             rotation_base: None,
             write_through_pending_id: None,
+            host_store_unpublished: false,
             write_back_queued: false,
             load_back_pending_id: None,
             last_access_counter: 0,
@@ -564,6 +567,7 @@ impl<K: ChildKeyType> Node<K> {
             external_cache_stored: false,
             rotation_base: None,
             write_through_pending_id: None,
+            host_store_unpublished: false,
             write_back_queued: false,
             load_back_pending_id: None,
             last_access_counter: 0,

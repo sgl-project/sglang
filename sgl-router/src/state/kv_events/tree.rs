@@ -89,6 +89,11 @@
 //! inverse. The tree therefore has to converge either way, and it does: a
 //! removal clears only its own tier, and a later store re-adds the chain.
 //!
+//! One worker can cache a block twice on one tier under one hash,
+//! and publishes a store and a removal for each copy.
+//! A removal therefore takes one copy, and clears the tier with the last;
+//! see [`Hold::copies`].
+//!
 //! WHY the tree keeps the tiers apart instead of treating any `BlockRemoved`
 //! as "the worker lost the block": a device eviction that leaves a host copy
 //! behind does not end the worker's ability to serve the prefix — it loads
@@ -388,6 +393,41 @@ const _: () = {
 /// [`Tiers::SLOTS`]. A node held on device and host counts under both.
 pub type TierCounts = [u64; TIER_SLOT_COUNT];
 
+/// One carrier's hold on a block.
+#[derive(Clone, Copy, Debug, Default)]
+struct Hold {
+    tiers: Tiers,
+    /// Copies stored on each held tier, indexed like [`Tiers::SLOTS`]; each takes its own removal.
+    /// Zero on a held tier means unknown: the bit came from a peer snapshot or predates lost batches.
+    copies: [u8; TIER_SLOT_COUNT],
+}
+
+impl Hold {
+    /// Take one copy off each of `tiers`, clearing and returning those with no other known copy.
+    fn take_copy(&mut self, tiers: Tiers) -> Tiers {
+        let mut released = Tiers::default();
+        for (slot, (tier, _)) in Tiers::SLOTS.iter().enumerate() {
+            if self.tiers.intersection(tiers).contains(*tier) {
+                self.copies[slot] = self.copies[slot].saturating_sub(1);
+                if self.copies[slot] == 0 {
+                    released.insert(*tier);
+                }
+            }
+        }
+        self.tiers.remove(released);
+        released
+    }
+}
+
+/// What one store says about how many copies the carrier holds.
+#[derive(Clone, Copy, Debug)]
+enum StoreCount {
+    /// One more than before.
+    OneCopy,
+    /// Sets the tier bits only: the caller dedupes stores itself, or never knew the number.
+    Uncounted,
+}
+
 /// Count one node's worth of `bits` into `counts`.
 fn tally_tiers(counts: &mut TierCounts, bits: Tiers) {
     for (slot, (tier, _)) in Tiers::SLOTS.iter().enumerate() {
@@ -403,21 +443,25 @@ fn tally_tiers(counts: &mut TierCounts, bits: Tiers) {
 /// already holds on device, the common case — and two on first sight. Never
 /// leaves an entry with no bits, which [`TreeState::remove`] relies on.
 fn add_tiers(
-    carriers: &mut HashMap<KvWorkerId, Tiers>,
+    carriers: &mut HashMap<KvWorkerId, Hold>,
     worker: &KvWorkerId,
     tiers: Tiers,
+    count: StoreCount,
 ) -> Tiers {
-    match carriers.get_mut(worker) {
-        Some(held) => {
-            let added = tiers.difference(*held);
-            held.insert(tiers);
-            added
-        }
-        None => {
-            carriers.insert(worker.clone(), tiers);
-            tiers
+    let hold = match carriers.get_mut(worker) {
+        Some(hold) => hold,
+        None => carriers.entry(worker.clone()).or_default(),
+    };
+    let added = tiers.difference(hold.tiers);
+    hold.tiers.insert(tiers);
+    if matches!(count, StoreCount::OneCopy) {
+        for (slot, (tier, _)) in Tiers::SLOTS.iter().enumerate() {
+            if tiers.contains(*tier) {
+                hold.copies[slot] = hold.copies[slot].saturating_add(1);
+            }
         }
     }
+    added
 }
 
 /// Result of [`HashTree::match_prefix`]. `Default` is the no-match result:
@@ -501,7 +545,7 @@ struct Node {
     /// Carriers of the chain ending here, each with the tiers it holds the
     /// block on. A carrier is dropped the moment its last tier bit clears;
     /// an entry with empty tiers never exists (see [`TreeState::insert`]).
-    workers: HashMap<KvWorkerId, Tiers>,
+    workers: HashMap<KvWorkerId, Hold>,
     /// Children keyed by next-block hash.
     children: FxHashMap<i64, NodeId>,
     last_used: AtomicU64,
@@ -790,6 +834,7 @@ impl TreeState {
         parent: ParentLink,
         block_hashes: &[i64],
         tiers: Tiers,
+        count: StoreCount,
     ) {
         if block_hashes.is_empty() || tiers.is_empty() {
             return;
@@ -815,13 +860,21 @@ impl TreeState {
                 );
                 break;
             };
-            let added = add_tiers(&mut child.workers, worker, tiers);
+            let added = add_tiers(&mut child.workers, worker, tiers, count);
             child.last_used.store(now, Ordering::Relaxed);
             tally_tiers(&mut delta, added);
             current = child_id;
             prev_hash = Some(h);
         }
         self.account_add(worker, delta);
+    }
+
+    fn forget_copies(&mut self, worker: &KvWorkerId) {
+        for node in self.nodes.values_mut() {
+            if let Some(hold) = node.workers.get_mut(worker) {
+                hold.copies = Default::default();
+            }
+        }
     }
 
     /// Whether this shard's reverse index carries any of `block_hashes`, so
@@ -834,6 +887,7 @@ impl TreeState {
     /// Clear `tiers` from `worker`'s hold on every node carrying any hash in
     /// `block_hashes`. The worker leaves a node once no tier bit remains, and
     /// a node that becomes empty + childless is pruned.
+    /// A tier with another known copy loses one copy instead of its bit.
     fn remove(&mut self, worker: &KvWorkerId, block_hashes: &[i64], tiers: Tiers) {
         // Collect all node ids to touch (fixed snapshot — avoids iterator
         // invalidation when pruning mutates `by_hash`).
@@ -849,10 +903,9 @@ impl TreeState {
             let (prunable, released) = match self.nodes.get_mut(&id) {
                 Some(node) => {
                     let mut released = Tiers::default();
-                    if let Some(held) = node.workers.get_mut(worker) {
-                        released = held.intersection(tiers);
-                        held.remove(tiers);
-                        if held.is_empty() {
+                    if let Some(hold) = node.workers.get_mut(worker) {
+                        released = hold.take_copy(tiers);
+                        if hold.tiers.is_empty() {
                             node.workers.remove(worker);
                         }
                     }
@@ -889,7 +942,7 @@ impl TreeState {
                     .map(|held| (held, node.workers.is_empty() && node.children.is_empty()))
             });
             if let Some((held, prunable)) = removed {
-                tally_tiers(&mut delta, held);
+                tally_tiers(&mut delta, held.tiers);
                 if prunable {
                     prune_candidates.push(id);
                 }
@@ -1025,7 +1078,12 @@ impl TreeState {
         let tiers: HashMap<KvWorkerId, Tiers> = (matched > 0)
             .then(|| self.nodes.get(&current))
             .flatten()
-            .map(|n| n.workers.clone())
+            .map(|n| {
+                n.workers
+                    .iter()
+                    .map(|(w, hold)| (w.clone(), hold.tiers))
+                    .collect()
+            })
             .unwrap_or_default();
         MatchResult {
             matched_blocks: matched,
@@ -1171,12 +1229,12 @@ impl TreeState {
             return 0;
         }
         let count_before = self.nodes.len();
-        let carriers: Vec<(KvWorkerId, Tiers)> = match self.nodes.get_mut(&victim) {
+        let carriers: Vec<(KvWorkerId, Hold)> = match self.nodes.get_mut(&victim) {
             Some(node) => node.workers.drain().collect(),
             None => Vec::new(),
         };
         for (worker, held) in &carriers {
-            self.account_remove(worker, *held);
+            self.account_remove(worker, held.tiers);
         }
         self.prune_cascade(victim);
         count_before - self.nodes.len()
@@ -1481,12 +1539,15 @@ impl HashTree {
                     tiers: tiers.bits(),
                     component_mask: None,
                 });
+        // The LoRA map counts copies itself, as distinct IDs owning one lookup key;
+        // it also passes on stores it already had, so a repeat here is no copy.
         for store in stores {
-            self.insert_tiered(
+            self.store_chain(
                 worker,
                 store.parent,
                 &store.hashes,
                 Tiers::from_bits(store.tiers),
+                StoreCount::Uncounted,
             );
         }
     }
@@ -1522,12 +1583,30 @@ impl HashTree {
     /// `block_hashes`, marking every visited node as held by `worker` on
     /// `tiers` in addition to any tier it already holds there. Empty
     /// `block_hashes` or empty `tiers` is a no-op.
+    /// A store on a tier the worker already holds adds a copy, which takes its own removal.
     pub fn insert_tiered(
         &self,
         worker: &KvWorkerId,
         parent_hash: Option<i64>,
         block_hashes: &[i64],
         tiers: Tiers,
+    ) {
+        self.store_chain(
+            worker,
+            parent_hash,
+            block_hashes,
+            tiers,
+            StoreCount::OneCopy,
+        );
+    }
+
+    fn store_chain(
+        &self,
+        worker: &KvWorkerId,
+        parent_hash: Option<i64>,
+        block_hashes: &[i64],
+        tiers: Tiers,
+        count: StoreCount,
     ) {
         if block_hashes.is_empty() || tiers.is_empty() {
             return;
@@ -1539,7 +1618,7 @@ impl HashTree {
         let (idx, parent) = self.route_insert(worker, parent_hash, block_hashes);
         self.shards[idx]
             .write()
-            .insert(worker, parent, block_hashes, tiers);
+            .insert(worker, parent, block_hashes, tiers, count);
     }
 
     /// Apply an untagged `BlockRemoved` event: the worker loses the blocks on
@@ -1557,6 +1636,8 @@ impl HashTree {
     /// host backup leaves the worker a host-tier owner. Once no tier remains
     /// the worker is dropped, and nodes that become empty AND childless are
     /// pruned (cascading upward).
+    ///
+    /// A tier the worker stored more than once loses one copy instead of its bit.
     ///
     /// Removing the worker from a node does NOT remove the node if other
     /// workers still hold it.
@@ -1598,6 +1679,15 @@ impl HashTree {
         self.media.forget_worker(&worker.url);
         self.media_ranks
             .forget_worker(&format!("{}#{}", worker.url, worker.dp_rank));
+    }
+
+    /// Make `worker`'s copy counts unknown, keeping its tier bits:
+    /// lost batches may have held removals, and a count left too high strands the block.
+    pub(in crate::state::kv_events) fn forget_copies(&self, worker: &KvWorkerId) {
+        let _writer = self.writer.lock();
+        for shard in &self.shards {
+            shard.write().forget_copies(worker);
+        }
     }
 
     /// Find the longest path from the root that matches a prefix of
@@ -1854,7 +1944,7 @@ impl HashTree {
             s.read()
                 .nodes
                 .values()
-                .all(|n| n.workers.values().all(|t| !t.is_empty()))
+                .all(|n| n.workers.values().all(|h| !h.tiers.is_empty()))
         })
     }
 
@@ -1930,7 +2020,7 @@ impl HashTree {
                 }
                 for (worker, held) in &node.workers {
                     let acc = total.entry(worker.clone()).or_default();
-                    tally_tiers(acc, *held);
+                    tally_tiers(acc, held.tiers);
                 }
             }
         }
@@ -3043,6 +3133,71 @@ mod tests {
         let m = tree.match_prefix(None, &[1, 2, 3]);
         assert_eq!(m.matched_blocks, 3);
         assert_eq!(m.workers(), workers(&[&a]));
+    }
+
+    /// Two stores of one block on one tier take two removals to clear.
+    #[test]
+    fn a_block_stored_twice_survives_one_removal() {
+        let tree = HashTree::new();
+        let a = worker("http://a", 0);
+        let store = crate::state::kv_events::wire::BlockStored {
+            block_hashes: vec![1, 2],
+            parent_block_hash: None,
+            token_ids: vec![10, 11],
+            block_size: 1,
+            lora_id: None,
+            lora_name: None,
+            cache_salt: None,
+            is_bigram: false,
+            medium: Some("GPU".into()),
+        };
+        tree.store_event(&a, &store);
+        tree.store_event(&a, &store);
+
+        tree.remove_event(&a, &[1, 2], Tiers::DEVICE);
+        let m = tree.match_prefix(None, &[1, 2]);
+        assert_eq!(m.matched_blocks, 2, "the second copy is still cached");
+        assert_eq!(m.device_workers(), workers(&[&a]));
+
+        tree.remove_event(&a, &[1, 2], Tiers::DEVICE);
+        assert_eq!(tree.match_prefix(None, &[1, 2]).matched_blocks, 0);
+
+        // The engine merges adjacent removals, so one event can name a block twice.
+        tree.store_event(&a, &store);
+        tree.store_event(&a, &store);
+        tree.remove_event(&a, &[1, 2, 1, 2], Tiers::DEVICE);
+        assert_eq!(tree.match_prefix(None, &[1, 2]).matched_blocks, 0);
+        assert_eq!(tree.tier_occupancy(), tree.debug_recount_occupancy());
+    }
+
+    /// Copies are counted per tier, so a second device copy keeps no host hold alive;
+    /// an untagged removal takes one copy on every tier.
+    #[test]
+    fn copies_are_counted_per_tier() {
+        let tree = HashTree::new();
+        let a = worker("http://a", 0);
+        tree.insert_tiered(&a, None, &[1], Tiers::DEVICE);
+        tree.insert_tiered(&a, None, &[1], Tiers::DEVICE);
+        tree.insert_tiered(&a, None, &[1], Tiers::HOST);
+
+        tree.remove_tiered(&a, &[1], Tiers::HOST);
+        let m = tree.match_prefix(None, &[1]);
+        assert_eq!(
+            m.device_workers(),
+            workers(&[&a]),
+            "both device copies remain"
+        );
+
+        tree.insert_tiered(&a, None, &[1], Tiers::HOST);
+        tree.remove_tiered(&a, &[1], Tiers::ALL);
+        assert_eq!(
+            tree.match_prefix(None, &[1]).device_workers(),
+            workers(&[&a]),
+            "an untagged removal took one device copy and the host copy",
+        );
+        tree.remove_tiered(&a, &[1], Tiers::ALL);
+        assert_eq!(tree.match_prefix(None, &[1]).matched_blocks, 0);
+        assert_eq!(tree.tier_occupancy(), tree.debug_recount_occupancy());
     }
 
     #[test]

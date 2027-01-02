@@ -670,6 +670,37 @@ async fn pump_filters_out_of_order_seq() {
     assert_eq!(cursors.lock().get(&id).copied(), Some(5));
 }
 
+/// A removal lost in transit must not leave a copy count behind:
+/// the next store and removal of the block still drop it.
+#[tokio::test]
+async fn pump_forgets_copy_counts_at_a_sequence_gap() {
+    let id = worker_id("http://w1", 0);
+    let h = spawn_pump(std::slice::from_ref(&id));
+    let removed = KvCacheEvent::BlockRemoved(BlockRemoved {
+        block_hashes: vec![100, 200],
+        medium: None,
+    });
+    // Seq 2 is the lost removal.
+    for (seq, event) in [
+        (1, stored(None, vec![100, 200])),
+        (3, stored(None, vec![100, 200])),
+        (4, removed),
+    ] {
+        h.tx.send(WorkerEvent::Batch {
+            worker: id.clone(),
+            seq,
+            batch: batch(vec![event]),
+        })
+        .await
+        .unwrap();
+    }
+    drop(h.tx);
+    h.pump.await.unwrap();
+
+    assert_eq!(h.tally.batches_lost(), 1);
+    assert_eq!(h.tree.match_prefix(None, &[100, 200]).matched_blocks, 0);
+}
+
 /// AllBlocksCleared wipes the worker's tree state entirely.
 #[tokio::test]
 async fn pump_handles_all_blocks_cleared() {
