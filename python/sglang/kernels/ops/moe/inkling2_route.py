@@ -17,7 +17,7 @@ ROUTE_MAX_IDS = 4096
 ROUTE_CUDA_MIN_IDS = 512
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["CountFirstRow"])
 def _route_topk(
     P,
     Bias,
@@ -34,7 +34,15 @@ def _route_topk(
     TOPK_POW2: tl.constexpr,
     BLOCK_N: tl.constexpr,
     RENORM: tl.constexpr,
+    Counts=None,
+    COUNT: tl.constexpr = False,
+    CountRows=None,
+    CountFirstRow=0,
+    COUNT_BOUND: tl.constexpr = False,
+    COUNT_MIN_ROWS: tl.constexpr = 0,
     USE_PDL: tl.constexpr = False,
+    SlotMap=None,
+    MAPPED: tl.constexpr = False,
 ):
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
@@ -42,7 +50,22 @@ def _route_topk(
     _topk_row(
         P, Bias, Logits, Ids, Weights, GlobalScale, route_scale, M,
         tl.program_id(0), N, GROUPS, HAS_BIAS, TOPK, TOPK_POW2, BLOCK_N, RENORM,
+        SlotMap, MAPPED,
     )  # fmt: skip
+    if COUNT:
+        # routed rows per expert, for Inkling-2's dynamic expert placement (inkling2_eplb)
+        tl.debug_barrier()
+        slots = tl.arange(0, TOPK_POW2)
+        live = slots < TOPK
+        if COUNT_BOUND:
+            # The step's real rows, read on device: rows past them (a padded graph bucket, or padding up to the
+            # sequence-parallel block size) are not traffic, and a step with fewer than COUNT_MIN_ROWS real rows is
+            # not counted at all. CountFirstRow is the step row of this call's first row.
+            real = tl.load(CountRows)
+            row = CountFirstRow + tl.program_id(0)
+            live = live & (row < real) & (real >= COUNT_MIN_ROWS)
+        ids = tl.load(Ids + tl.program_id(0) * TOPK + slots, slots < TOPK, other=0)
+        tl.atomic_add(Counts + ids, 1, mask=live, sem="relaxed")
 
 
 @triton.jit
@@ -63,6 +86,8 @@ def _topk_row(
     TOPK_POW2: tl.constexpr,
     BLOCK_N: tl.constexpr,
     RENORM: tl.constexpr,
+    SlotMap=None,
+    MAPPED: tl.constexpr = False,
 ):
     cols = tl.arange(0, BLOCK_N)
     mask = cols < N
@@ -74,11 +99,16 @@ def _topk_row(
     if HAS_BIAS:
         selection = selection + tl.load(Bias + cols, mask, other=0)
     # A negative NaN (inf - inf) keys below the -inf padding columns; as -inf, the row picks
-    # experts 0-7 (ties go to the lowest column), never an id >= N. Bit test: x == x missed it.
+    # experts 0-7 (ties go to the lowest expert id), never an id >= N. Bit test: x == x missed it.
     is_nan = (selection.to(tl.uint32, bitcast=True) & 0x7FFFFFFF) > 0x7F800000
     selection = tl.where(mask & ~is_nan, selection, float("-inf"))
     keys = fpval_to_key(selection.to(tl.uint32, bitcast=True)).to(tl.uint64) << 16
-    keys = keys | (BLOCK_N - cols).to(tl.uint64)
+    # Ties go to the lowest expert id: the column or, when a runtime placement has moved experts between columns
+    # (SlotMap: the expert id of each column, then the column of each id), that id. Padding columns rank last.
+    order = cols
+    if MAPPED:
+        order = tl.load(SlotMap + cols, mask, other=BLOCK_N)
+    keys = keys | (BLOCK_N - order).to(tl.uint64)
     top = tl.sort(
         tl.topk(tl.reshape(keys, (1, BLOCK_N)), TOPK_POW2, dim=1),
         dim=1,
@@ -86,6 +116,8 @@ def _topk_row(
     )
     slots = tl.arange(0, TOPK_POW2)
     ids = key_to_indx((tl.reshape(top, (TOPK_POW2,)) & 0xFFFF).to(tl.int32), BLOCK_N)
+    if MAPPED:
+        ids = tl.load(SlotMap + N + ids, slots < TOPK, other=0)  # the winners' columns
     tl.store(Ids + row * TOPK + slots, ids, slots < TOPK)
     if RENORM:
         tl.debug_barrier()
@@ -119,15 +151,32 @@ def _logsigmoid_renorm8(logits, slots):
     return libdevice.exp(log_probs - (max_log_probs + libdevice.log(total)))
 
 
-def route_topk(partials, bias, topk, route_scale=None, global_scale=None):
+def route_topk(
+    partials,
+    bias,
+    topk,
+    route_scale=None,
+    global_scale=None,
+    counts=None,
+    count_rows=None,
+    count_min_rows=0,
+    count_first_row=0,
+    slot_map=None,
+):
     """Sum the router's split-K partials in group order, then sigmoid, bias, and
     stable top-k. With route_scale (top-8 only), also return the
-    renorm_topk_logits_scaled weights."""
+    renorm_topk_logits_scaled weights. counts (int32, one per expert) gains 1 per
+    routed row; with count_rows (a device integer holding the step's real rows),
+    only rows below it count, and only when it is at least count_min_rows.
+    count_first_row is the step row of partials' first row.
+    slot_map (int32 [2, experts], inkling2_eplb) breaks ties by the expert each
+    column holds; ids stay columns."""
     groups, m, n = partials.shape
     logits = torch.empty((m, n), device=partials.device, dtype=torch.float32)
     ids = torch.empty((m, topk), device=partials.device, dtype=torch.int32)
     fuse_renorm = route_scale is not None
     assert not fuse_renorm or topk == 8
+    bounded = counts is not None and count_rows is not None
     weights = (
         torch.empty((m, topk), device=partials.device, dtype=torch.float32)
         if fuse_renorm
@@ -150,6 +199,14 @@ def route_topk(partials, bias, topk, route_scale=None, global_scale=None):
             triton.next_power_of_2(topk),
             triton.next_power_of_2(n),
             fuse_renorm,
+            counts,
+            counts is not None,
+            CountRows=count_rows if bounded else None,
+            CountFirstRow=count_first_row,
+            COUNT_BOUND=bounded,
+            COUNT_MIN_ROWS=count_min_rows if bounded else 0,
+            SlotMap=slot_map,
+            MAPPED=slot_map is not None,
             enable_fp_fusion=False,
             **({"USE_PDL": True, "launch_pdl": True} if PDL else {}),
         )

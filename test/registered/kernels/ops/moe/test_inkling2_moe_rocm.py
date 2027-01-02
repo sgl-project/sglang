@@ -2,6 +2,7 @@
 determinism (two ROCm Triton miscompilations showed up only as nondeterminism)."""
 
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -230,6 +231,203 @@ def test_fused_route_matches_separate_kernels(rank, with_bias, local_heavy, toke
         assert torch.equal(f_weights.view(torch.int32), weights.view(torch.int32))
         for a, b in zip(f_meta, meta):
             assert torch.equal(a.view(torch.int32), b.view(torch.int32))
+
+
+@pytest.mark.parametrize("renorm", [False, True])
+@pytest.mark.parametrize("tokens", [1, 300, 8192])
+def test_route_topk_counts_routed_rows(renorm, tokens):
+    """route_topk with a counts buffer (the expert placement's counting variant) routes
+    bitwise as without it, and adds exactly each expert's routed rows, across calls."""
+    from sglang.kernels.ops.moe.inkling2_route import route_topk
+
+    experts = 384
+    torch.manual_seed(tokens + renorm)
+    partials = torch.randn(5, tokens, experts, device="cuda") * 3
+    bias = torch.randn(experts, device="cuda") * 0.1
+    one = torch.ones((), device="cuda")
+    args = (8.0, one) if renorm else (None, None)
+    ref = route_topk(partials, bias, 8, *args)
+    counts = torch.zeros(experts, dtype=torch.int32, device="cuda")
+    for call in range(2):
+        out = route_topk(partials, bias, 8, *args, counts=counts)
+        for a, b in zip(out, ref):
+            assert torch.equal(a.view(torch.int32), b.view(torch.int32))
+        expected = torch.bincount(ref[1].flatten().long(), minlength=experts) * (
+            call + 1
+        )
+        assert torch.equal(counts.long(), expected)
+
+
+@pytest.mark.parametrize("renorm", [False, True])
+@pytest.mark.parametrize(
+    "tokens,real,minimum",
+    [
+        (8704, 8704, 8192),  # a full bucket
+        (8704, 8300, 8192),  # padding rows past the real ones
+        (8704, 8192, 8192),  # exactly the minimum
+        (8704, 8191, 8192),  # one row under it: nothing counts
+        (300, 150, 0),  # no minimum
+        (300, 0, 0),  # no real rows
+    ],
+)
+def test_route_topk_counts_only_real_rows(renorm, tokens, real, minimum):
+    """route_topk with count_rows (the step's real rows, a device integer) routes bitwise as without it, counts only
+    the rows below it, and counts nothing when it is under count_min_rows: a captured graph's padding rows are no
+    traffic."""
+    from sglang.kernels.ops.moe.inkling2_route import route_topk
+
+    experts = 384
+    torch.manual_seed(tokens + real + renorm)
+    partials = torch.randn(5, tokens, experts, device="cuda") * 3
+    bias = torch.randn(experts, device="cuda") * 0.1
+    one = torch.ones((), device="cuda")
+    args = (8.0, one) if renorm else (None, None)
+    ref = route_topk(partials, bias, 8, *args)
+    counts = torch.zeros(experts, dtype=torch.int32, device="cuda")
+    rows = torch.tensor([real], dtype=torch.int32, device="cuda")
+    counted = ref[1][: real if real >= minimum else 0]
+    for call in range(2):
+        out = route_topk(
+            partials, bias, 8, *args, counts, count_rows=rows, count_min_rows=minimum
+        )
+        for a, b in zip(out, ref):
+            assert torch.equal(a.view(torch.int32), b.view(torch.int32))
+        expected = torch.bincount(counted.flatten().long(), minlength=experts) * (
+            call + 1
+        )
+        assert torch.equal(counts.long(), expected)
+
+
+@pytest.mark.parametrize("rank,ranks", [(0, 1), (0, 8), (7, 8)])
+def test_route_topk_counts_real_rows_under_graph_replay(rank, ranks):
+    """Captured once at the bucket's size, a replay counts the real rows its device integer holds at that replay:
+    steps of different sizes share one graph, and the ones under the minimum count nothing. Under sequence
+    parallelism a rank routes only its block of the bucket, whose rows count by their step row."""
+    from sglang.kernels.ops.moe.inkling2_route import route_topk
+
+    experts, bucket, minimum = 384, 8704, 8192
+    block = bucket // ranks
+    first = rank * block
+    torch.manual_seed(bucket)
+    partials = torch.randn(5, block, experts, device="cuda") * 3
+    bias = torch.randn(experts, device="cuda") * 0.1
+    one = torch.ones((), device="cuda")
+    counts = torch.zeros(experts, dtype=torch.int32, device="cuda")
+    rows = torch.tensor([bucket], dtype=torch.int32, device="cuda")
+
+    def route():
+        return route_topk(
+            partials,
+            bias,
+            8,
+            8.0,
+            one,
+            counts,
+            count_rows=rows,
+            count_min_rows=minimum,
+            count_first_row=first,
+        )
+
+    route()  # compiles outside the capture
+    counts.zero_()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ids = route()[1]
+    expected = torch.zeros(experts, dtype=torch.int64, device="cuda")
+    for real in (8704, 8300, 8192, 8191, 7700, 8704):
+        rows.fill_(real)
+        graph.replay()
+        if real >= minimum:
+            counted = ids[: max(real - first, 0)]
+            expected += torch.bincount(counted.flatten().long(), minlength=experts)
+        assert torch.equal(counts.long(), expected), real
+
+
+def test_eplb_move_keeps_a_tied_winner(monkeypatch):
+    """An expert move renumbers the gate's columns. A tie for the eighth place still goes to the same logical expert,
+    with the same weights, in eager calls and in a graph captured before the move."""
+    from sglang.srt.models.inkling_common import inkling2_eplb as eplb
+    from sglang.srt.models.inkling_common import inkling2_moe as moe
+
+    config = SimpleNamespace(
+        num_experts_per_tok=8,
+        route_scale=2.5,
+        n_routed_experts=384,
+        hidden_size=4608,
+        use_gate_bias=True,
+    )
+    gate = moe.Inkling2Gate(config).cuda()
+    # x is all ones, so expert e's logit is exactly 4608 / 4096 * level[e]
+    level = torch.full((384,), -4.0)
+    level[1:8] = torch.arange(3.0, 10.0)
+    level[[0, 48]] = 2.0  # tied for the eighth place
+    gate.weight.data = (level[:, None] / 4096).expand(-1, 4608).bfloat16().cuda()
+    gate.bias.data.zero_()
+    experts = SimpleNamespace(
+        w13_weight=torch.empty(48, 1), num_global_experts=384, expert_slots=None
+    )
+    layer = SimpleNamespace(gate=gate, experts=experts)
+    monkeypatch.setattr(
+        eplb.InklingExpertPlacement,
+        "_open_transfers",
+        lambda self: setattr(self, "staging", torch.empty(0)),
+    )
+    eplb.InklingExpertPlacement(
+        moes=[layer], group=SimpleNamespace(rank_in_group=1, world_size=8)
+    )
+    x = torch.ones(2, 4608, device="cuda", dtype=torch.bfloat16)
+
+    def logical(weights, ids):
+        slots = gate.expert_slots
+        ids = ids.cpu().long()
+        return (ids if slots is None else slots[ids]).tolist(), weights.cpu()
+
+    ids_before, weights_before = logical(*gate(x))
+    assert ids_before == [[7, 6, 5, 4, 3, 2, 1, 0]] * 2
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = gate(x)
+    src = list(range(384))
+    src[0], src[300] = 300, 0  # logical 0 moves past the tied logical 48
+    eplb._renumber(moe=layer, src=src, num_experts=384)
+    graph.replay()
+    for ids, weights in (logical(*gate(x)), logical(*captured)):
+        assert ids == ids_before
+        assert torch.equal(weights, weights_before)
+
+
+@pytest.mark.parametrize("tokens", [1, 16, 300, 8192])
+def test_route_topk_slot_map_matches_unplaced(tokens):
+    """With a slot map, route_topk over permuted gate columns picks the unplaced router's experts, returned as
+    columns, with bitwise its weights, ties (small integer logits) and a NaN row included; counts stay per column."""
+    from sglang.kernels.ops.moe.inkling2_route import route_topk
+    from sglang.srt.models.inkling_common.inkling2_eplb import _slot_map
+
+    g = torch.Generator(device="cuda").manual_seed(tokens)
+    partials = torch.randint(
+        -2, 3, (5, tokens, 384), device="cuda", generator=g
+    ).float()
+    bias = torch.randint(0, 2, (384,), device="cuda", generator=g).float() / 4
+    if tokens > 1:
+        partials[0, 1] = float("nan")  # the row picks experts 0-7
+    perm = torch.randperm(384, device="cuda", generator=g)  # column p: expert perm[p]
+    one = torch.ones((), device="cuda")
+    _, ref_ids, ref_weights = route_topk(partials, bias, 8, 2.5, one)
+    for order in (torch.arange(384, device="cuda"), perm):
+        counts = torch.zeros(384, dtype=torch.int32, device="cuda")
+        _, ids, weights = route_topk(
+            partials[:, :, order],
+            bias[order],
+            8,
+            2.5,
+            one,
+            counts=counts,
+            slot_map=_slot_map(order.cpu()).cuda(),
+        )
+        assert torch.equal(order[ids.long()], ref_ids.long())
+        assert torch.equal(weights.view(torch.int32), ref_weights.view(torch.int32))
+        expected = torch.bincount(ids.flatten().long(), minlength=384)
+        assert torch.equal(counts.long(), expected)
 
 
 @pytest.mark.parametrize(
@@ -561,6 +759,34 @@ def test_fused_front_matches_aiter_chain(tokens, start, fp8, case):
             s.view(torch.uint8).flatten()[idx], r_s.view(torch.uint8).flatten()[idx]
         )
         assert (moe_buf == 0).all()
+
+
+@_needs_gfx950_front
+@pytest.mark.parametrize("tokens", [1, 16])
+def test_fused_front_slot_map_matches_unplaced(tokens):
+    """The front's top-8 takes the same slot map: over permuted gate columns, ties included, the experts and weights
+    of the unplaced route_topk."""
+    from sglang.kernels.ops.moe.inkling2_aiter_front import FrontState, fused_front
+    from sglang.kernels.ops.moe.inkling2_route import route_topk
+    from sglang.srt.models.inkling_common.inkling2_eplb import _slot_map
+
+    g = torch.Generator(device="cuda").manual_seed(tokens)
+    partials = torch.randint(
+        -2, 3, (5, tokens, EXPERTS), device="cuda", generator=g
+    ).float()
+    bias = torch.randint(0, 2, (EXPERTS,), device="cuda", generator=g).float() / 4
+    x = torch.randn(tokens, HIDDEN, device="cuda", generator=g).bfloat16()
+    perm = torch.randperm(EXPERTS, device="cuda", generator=g)
+    one = torch.ones((), device="cuda")
+    _, ref_ids, ref_weights = route_topk(partials, bias, TOP_K, ROUTE_SCALE, one)
+    out = fused_front(
+        state=FrontState(torch.device("cuda"), LOCAL), partials=partials[:, :, perm], bias=bias[perm],
+        global_scale=one, route_scale=ROUTE_SCALE, x=x, start=LOCAL, num_experts=EXPERTS,
+        slot_map=_slot_map(perm.cpu()).cuda(),
+    )  # fmt: skip
+    weights, ids = out[0], out[1]
+    assert torch.equal(perm[ids.long()], ref_ids.long())
+    assert torch.equal(weights.view(torch.int32), ref_weights.view(torch.int32))
 
 
 @_needs_gfx950_front
