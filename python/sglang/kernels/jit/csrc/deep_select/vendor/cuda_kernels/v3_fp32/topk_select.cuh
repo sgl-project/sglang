@@ -376,6 +376,9 @@ public:
 
             static_assert(NUM_ELEMS_IN_INIT_WINDOW <= 0xFFFF);
 
+            uint32_t tail_padding_elems = num_local_tail_elems_padded - num_local_tail_elems;
+            uint32_t effective_topk = min(args.topk, num_elems_in_init_window_padded - tail_padding_elems);
+
             auto for_each_init_value = [&](const auto &fn) {
                 CUTE_UNROLL
                 for (uint32_t i = 0; i < NUM_UINT32_IN_INIT_WINDOW_PER_THREAD; i++) {
@@ -383,10 +386,50 @@ public:
                     fn(init_values[i]);
                 }
             };
-            auto [pivot_value_bits, start_pos_in_collector, eq_quota, cnt_nan] = compute_pivot_and_quota(args.topk, for_each_init_value);
+            auto [pivot_value_bits, start_pos_in_collector, eq_quota, cnt_nan] = compute_pivot_and_quota(effective_topk, for_each_init_value);
             // The init census walks the thread's whole slice of the window, i.e. every element of the init
             // window exactly once, so NaNs inside the window are caught here.
             have_nan |= cnt_nan != 0;
+
+            // Cold fix for legal -inf-masked rows: replace padded -INF tail slots in SMEM with quiet NaN
+            // (0x7FFFFFFF) and recompute equal-pivot quotas so OOB tail indices cannot win.
+            if (tail_padding_elems != 0 && pivot_value_bits == NEG_INF_BITS) {
+                __syncthreads();
+                if (num_perm_segs != 0) {
+                    Base::template fill_padded_tail_segments<0x7fffffff7fffffffull>(init_buf, num_local_tail_elems);
+                }
+                if (num_local_tail_elems % NUM_ELEMS_PER_SEG != 0) {
+                    uint32_t box_end = ku::ceil_div(num_local_tail_elems, (uint32_t)NUM_ELEMS_PER_SEG) * NUM_ELEMS_PER_SEG;
+                    for (uint32_t e = num_local_tail_elems + threadIdx.x; e < box_end; e += NUM_THREADS) {
+                        init_buf[Base::sw_elem(e)] = __uint_as_float(0x7fffffffu);
+                    }
+                }
+                __syncthreads();
+                CUTE_UNROLL
+                for (uint32_t j = 0; j < NUM_128b_INIT_PER_THREAD; ++j) {
+                    if (j * NUM_UINT32_PER_128b == num_my_elems) break;
+                    uint32_t u0 = my_elem_start_idx / NUM_ELEMS_PER_128b + j;
+                    topk_select_common::ld_shared<4>(init_values + j * NUM_UINT32_PER_128b, (const uint32_t*)(init_buf + Base::sw_b128(u0) * NUM_ELEMS_PER_128b));
+                }
+                float gt_m = 0.0f, eq_m = 0.0f;
+                float pv = __uint_as_float(pivot_value_bits);
+                for_each_init_value([&](uint32_t vb) {
+                    float v = __uint_as_float(vb);
+                    asm volatile (
+                        "{\n"
+                        ".reg .f32 g, e;\n"
+                        "set.gt.f32.f32 g, %2, %3;\n"
+                        "add.f32 %0, %0, g;\n"
+                        "set.eq.f32.f32 e, %2, %3;\n"
+                        "add.f32 %1, %1, e;\n"
+                        "}\n"
+                        : "+f"(gt_m), "+f"(eq_m)
+                        : "f"(v), "f"(pv));
+                });
+                auto eqgt_m = Base::compute_equal_quota_and_prefix((uint32_t)gt_m, (uint32_t)eq_m, effective_topk, warp_idx, lane_idx, smem.reconstruct_bucket_counter[0]);
+                start_pos_in_collector = eqgt_m.start_pos_in_collector;
+                eq_quota = eqgt_m.eq_quota;
+            }
 
             {
                 uint32_t out_ptr = cute::cast_smem_ptr_to_uint(smem.surviving_topk_pairs[0]) + start_pos_in_collector * (uint32_t)sizeof(uint64_t);

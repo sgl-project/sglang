@@ -251,7 +251,7 @@ void launch_kernel(const KernelLaunchConfig &cfg, KernelFunc kernel, Args&&... a
         }
 
         const unsigned int num_attrs = is_cluster ? 2 : 1;
-        cudaLaunchAttribute attrs[2];
+        cudaLaunchAttribute attrs[2]{};
         if (is_cluster) {
             attrs[0].id = cudaLaunchAttributeClusterDimension;
             attrs[0].val.clusterDim = {cfg.cluster.x, cfg.cluster.y, cfg.cluster.z};
