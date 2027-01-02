@@ -173,6 +173,8 @@ def _check_sizes(
     """
     moe, tensor = param.module, param.tensor
     halves = 2 if moe.moe_runner_config.is_gated else 1
+    if field == "input_scale" and value.numel() != 1:
+        raise Mismatch(f"{tuple(value.shape)} is not a scalar input scale")
     # FusedMoE has other loaders for a parameter with one value or one row per expert.
     if tensor.dim() != 3 or getattr(tensor, "is_transposed", False):
         return
@@ -191,9 +193,20 @@ def _check_sizes(
             f"{built_hidden}"
         )
     if field != "weight" and getattr(moe.quant_method, "w2_weight_block_size", None):
-        # The build keeps these scales on a finer grid than the checkpoint has.
-        return
-    if projection == "w2" and getattr(tensor, "quant_method", None) == "channel":
+        # The build keeps these scales on a finer grid than the checkpoint has;
+        # validate against the checkpoint's unrefined block grid instead.
+        ckpt_block = getattr(
+            getattr(moe, "quant_config", None), "weight_block_size", None
+        )
+        if not ckpt_block:
+            return
+        block = ckpt_block[1 if projection == "w2" else 0]
+        inter = (
+            getattr(tensor, "moe_intermediate_size", None)
+            or moe.intermediate_size_per_partition * moe.moe_tp_size
+        )
+        sizes = {-(-inter // block)}
+    elif projection == "w2" and getattr(tensor, "quant_method", None) == "channel":
         # One value for each row of w2, which every rank has in full.
         sizes = {built}
     else:
@@ -201,8 +214,10 @@ def _check_sizes(
         # size that the model has, which it notes on the parameter.
         sizes = {built * moe.moe_tp_size}
         if model_size := getattr(tensor, "moe_intermediate_size", None):
-            channels = moe.w13_weight.shape[1] // halves
-            sizes.add(-(-built * model_size // channels))
+            w13 = getattr(moe, "w13_weight", getattr(moe, "w13_weight_packed", None))
+            if w13 is not None:
+                channels = w13.shape[1] // halves
+                sizes.add(-(-built * model_size // channels))
     if size not in sizes:
         raise Mismatch(
             f"{tuple(value.shape)} has {size} along the intermediate size, not "
