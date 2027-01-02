@@ -49,6 +49,12 @@ def handle_nvfp4_prefill_kv_dequant_dtype(server_args: Any) -> None:
     """Resolve the public prefill dequantization dtype to attention backends."""
 
     cfg = resolving_view(server_args)
+    scale_search = cfg.nvfp4_kv_scale_search
+    if scale_search not in ("default", "4over6"):
+        raise ValueError(
+            f"--nvfp4-kv-scale-search must be 'default' or '4over6', got {scale_search!r}."
+        )
+
     requested_dtype = cfg.prefill_kv_cache_dequant_dtype
     if cfg.kv_cache_dtype != "nvfp4":
         if requested_dtype != "auto":
@@ -56,7 +62,16 @@ def handle_nvfp4_prefill_kv_dequant_dtype(server_args: Any) -> None:
                 "--prefill-kv-cache-dequant-dtype applies only with "
                 "--kv-cache-dtype=nvfp4."
             )
+        if scale_search != "default":
+            raise ValueError(
+                "--nvfp4-kv-scale-search applies only with --kv-cache-dtype=nvfp4."
+            )
         return
+
+    if scale_search == "4over6" and not (
+        get_platform().is_sm100 or get_platform().is_sm120
+    ):
+        raise ValueError("--nvfp4-kv-scale-search=4over6 requires SM100 or SM120.")
 
     # NVFP4 decode runs only on trtllm_mha, which is not batch-invariant. This
     # runs after the deterministic backend check, so reject the combination here

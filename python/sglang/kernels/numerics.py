@@ -127,11 +127,58 @@ def silu_f32(x):
     return tl.div_rn(x, 1.0 + cuda_expf(-x))
 
 
+# Four E2M1 pairs per 32-bit register; the first source lands in the high nibble.
+_E2M1X2_ASM = tl.constexpr(
+    """{
+.reg .b8 b<4>;
+cvt.rn.satfinite.e2m1x2.f32 b0, $5, $1;
+cvt.rn.satfinite.e2m1x2.f32 b1, $6, $2;
+cvt.rn.satfinite.e2m1x2.f32 b2, $7, $3;
+cvt.rn.satfinite.e2m1x2.f32 b3, $8, $4;
+mov.b32 $0, {b0, b1, b2, b3};
+}"""
+)
+
+
+@triton.jit
+def pack_e2m1_pairs(scaled):
+    """[rows, cols] fp32 -> [rows, cols // 2] uint8 with the even column low."""
+    rows: tl.constexpr = scaled.shape[0]
+    cols: tl.constexpr = scaled.shape[1]
+    even, odd = tl.split(tl.reshape(scaled, (rows, cols // 2, 2)))
+    return tl.inline_asm_elementwise(
+        _E2M1X2_ASM,
+        "=r,r,r,r,r,r,r,r,r",
+        [even, odd],
+        dtype=tl.uint8,
+        is_pure=True,
+        pack=4,
+    )
+
+
+@triton.jit
+def e2m1_pair_values(packed):
+    """[rows, pairs] packed E2M1 pairs -> [rows, 2 * pairs] fp32 values."""
+    rows: tl.constexpr = packed.shape[0]
+    pairs: tl.constexpr = packed.shape[1]
+    nibbles = tl.join(packed & 0x0F, packed >> 4)
+    magnitude = (nibbles & 7).to(tl.float32)
+    value = tl.where(
+        magnitude < 4,
+        magnitude * 0.5,
+        tl.where(magnitude < 6, magnitude - 2.0, (magnitude - 4.0) * 2.0),
+    )
+    value = tl.where((nibbles & 8) != 0, -value, value)
+    return tl.reshape(value, (rows, 2 * pairs))
+
+
 __all__ = [
     "cuda_expf",
     "cuda_rsqrtf",
     "div_rn_f32",
+    "e2m1_pair_values",
     "mul_rn_f32",
+    "pack_e2m1_pairs",
     "round_bf16_to_fp32",
     "rsqrt_approx_f32",
     "silu_approx_f32",

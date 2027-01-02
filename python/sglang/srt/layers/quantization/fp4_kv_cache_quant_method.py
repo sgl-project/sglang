@@ -459,6 +459,7 @@ class NVFP4KVCacheMethod(KVCacheQuantMethodBase):
         self.num_layers = num_layers
         self.device = device
         self.page_size = page_size
+        self._four_over_six = False
         self.use_trtllm_gen_native_scale_layout = (
             get_platform().is_sm100
             if native_scale_layout is None
@@ -469,6 +470,14 @@ class NVFP4KVCacheMethod(KVCacheQuantMethodBase):
         self.v_scales_gpu = torch.ones(num_layers, dtype=torch.float32, device=device)
         self.k_scales_float = [1.0] * num_layers
         self.v_scales_float = [1.0] * num_layers
+
+    def configure_attention_backends_from_server_args(self, server_args) -> None:
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        super().configure_attention_backends_from_server_args(server_args)
+        self._four_over_six = (
+            resolved_view(server_args).nvfp4_kv_scale_search == "4over6"
+        )
 
     def needs_global_scale(self) -> bool:
         return True
@@ -694,10 +703,10 @@ class NVFP4KVCacheMethod(KVCacheQuantMethodBase):
         )
 
         cache_k, cache_k_fp4_sf, _ = NVFP4KVQuantizeUtil.quantize(
-            cache_k.contiguous(), k_scale
+            cache_k.contiguous(), k_scale, self._four_over_six
         )
         cache_v, cache_v_fp4_sf, _ = NVFP4KVQuantizeUtil.quantize(
-            cache_v.contiguous(), v_scale
+            cache_v.contiguous(), v_scale, self._four_over_six
         )
 
         cache_k = cache_k.view(torch.uint8)

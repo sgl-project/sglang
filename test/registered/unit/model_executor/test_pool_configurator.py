@@ -531,6 +531,18 @@ class TestHybridSWAConfigurator(CustomTestCase):
         self.assertLessEqual(_actual_memory_used(mr, config), available)
 
 
+class TestMLAFP4Pool(CustomTestCase):
+    def test_rejects_nvfp4_scale_search(self):
+        """MLA's own FP4 store cannot honor the requested block-scale search."""
+        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+        from sglang.test.pool_configurator_fixtures import make_sizing_configurator
+
+        _publish_config(self, kv_cache_dtype="nvfp4", nvfp4_kv_scale_search="4over6")
+        cfg = make_sizing_configurator(KVCacheConfigurator, context_len=128)
+        with self.assertRaisesRegex(NotImplementedError, "nvfp4-kv-scale-search.*MLA"):
+            cfg._build_mla_fp4_kv_pool(max_total_num_tokens=128)
+
+
 class TestKVCacheDtypeSkipLayersSizing(CustomTestCase):
     """--kv-cache-dtype-skip-layers: FP8 full rows beside BF16 sliding-window rows."""
 

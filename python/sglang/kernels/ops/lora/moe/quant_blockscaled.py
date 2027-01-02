@@ -13,19 +13,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from sglang.kernels.numerics import div_rn_f32
-
-# Four E2M1 pairs per 32-bit register; the first source lands in the high nibble.
-_E2M1X2_ASM = tl.constexpr(
-    """{
-.reg .b8 b<4>;
-cvt.rn.satfinite.e2m1x2.f32 b0, $5, $1;
-cvt.rn.satfinite.e2m1x2.f32 b1, $6, $2;
-cvt.rn.satfinite.e2m1x2.f32 b2, $7, $3;
-cvt.rn.satfinite.e2m1x2.f32 b3, $8, $4;
-mov.b32 $0, {b0, b1, b2, b3};
-}"""
-)
+from sglang.kernels.numerics import div_rn_f32, e2m1_pair_values, pack_e2m1_pairs
 
 # Pairs per program; decode batches route a few hundred, prefill tens of thousands.
 _ROWS_PER_PROGRAM = 16
@@ -139,38 +127,6 @@ def _pow2(exponent):
 
 
 @triton.jit
-def _pack_e2m1_pairs(scaled):
-    """[rows, cols] fp32 -> [rows, cols // 2] uint8 with the even column low."""
-    rows: tl.constexpr = scaled.shape[0]
-    cols: tl.constexpr = scaled.shape[1]
-    even, odd = tl.split(tl.reshape(scaled, (rows, cols // 2, 2)))
-    return tl.inline_asm_elementwise(
-        _E2M1X2_ASM,
-        "=r,r,r,r,r,r,r,r,r",
-        [even, odd],
-        dtype=tl.uint8,
-        is_pure=True,
-        pack=4,
-    )
-
-
-@triton.jit
-def _e2m1_pair_values(packed):
-    """[rows, pairs] packed E2M1 pairs -> [rows, 2 * pairs] fp32 values."""
-    rows: tl.constexpr = packed.shape[0]
-    pairs: tl.constexpr = packed.shape[1]
-    nibbles = tl.join(packed & 0x0F, packed >> 4)
-    magnitude = (nibbles & 7).to(tl.float32)
-    value = tl.where(
-        magnitude < 4,
-        magnitude * 0.5,
-        tl.where(magnitude < 6, magnitude - 2.0, (magnitude - 4.0) * 2.0),
-    )
-    value = tl.where((nibbles & 8) != 0, -value, value)
-    return tl.reshape(value, (rows, 2 * pairs))
-
-
-@triton.jit
 def _per_row_candidate(scaled, block_scale):
     """Pack one E4M3 scale candidate per block and its E2M1 codes."""
     rows: tl.constexpr = scaled.shape[0]
@@ -181,7 +137,7 @@ def _per_row_candidate(scaled, block_scale):
     denom = tl.where(live, decoded, 1.0)[:, :, None]
     codes = div_rn_f32(scaled, tl.broadcast_to(denom, scaled.shape))
     codes = tl.where(live[:, :, None], codes, 0.0)
-    codes = _pack_e2m1_pairs(tl.reshape(codes, (rows, cols)))
+    codes = pack_e2m1_pairs(tl.reshape(codes, (rows, cols)))
     return codes, sf.to(tl.uint8, bitcast=True), decoded
 
 
@@ -266,7 +222,7 @@ def _candidate_error(
     rows: tl.constexpr = x.shape[0]
     groups: tl.constexpr = x.shape[1]
     vec: tl.constexpr = x.shape[2]
-    values = tl.reshape(_e2m1_pair_values(codes), (rows, groups, vec))
+    values = tl.reshape(e2m1_pair_values(codes), (rows, groups, vec))
     candidate = values * decoded[:, :, None]
     if ERR_FAST:
         original = x * tl.broadcast_to(encode_scale[:, :, None], x.shape)
@@ -396,7 +352,7 @@ def quantize_tile(
             sf_bytes = (exponent + 127).to(tl.uint8)
         codes = tl.reshape(scaled, (rows, cols))
         if PACK_E2M1:
-            codes = _pack_e2m1_pairs(codes)
+            codes = pack_e2m1_pairs(codes)
     return codes, sf_bytes
 
 
