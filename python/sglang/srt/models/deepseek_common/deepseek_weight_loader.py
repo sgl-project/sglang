@@ -705,6 +705,7 @@ class DeepseekV2WeightLoaderMixin:
             unresolved_indexer_pairs=set(pending_indexer_wk),
         )
         self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
+        return loaded_params
 
     def _check_loaded_weights(
         self, unloaded_params: Set[str], unresolved_indexer_pairs: Set[str]

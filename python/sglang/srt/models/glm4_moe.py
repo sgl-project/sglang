@@ -1078,6 +1078,16 @@ class Glm4MoeForCausalLM(nn.Module):
     def end_layer(self):
         return self.model.end_layer
 
+    def _get_nextn_layer_id(self) -> int:
+        if not hasattr(self.config, "num_nextn_predict_layers"):
+            raise ValueError("num_nextn_predict_layers is not in the config")
+        num_nextn_layers = self.config.num_nextn_predict_layers
+        assert num_nextn_layers == 1, "Only 1 nextn layer is supported"
+        # compatible with old design
+        return (
+            0 if self.config.num_hidden_layers == 1 else self.config.num_hidden_layers
+        )
+
     def load_weights(
         self,
         weights: Iterable[Tuple[str, torch.Tensor]],
@@ -1085,17 +1095,7 @@ class Glm4MoeForCausalLM(nn.Module):
         params_dict=None,
     ):
         if is_nextn:
-            if hasattr(self.config, "num_nextn_predict_layers"):
-                num_nextn_layers = self.config.num_nextn_predict_layers
-                assert num_nextn_layers == 1, "Only 1 nextn layer is supported"
-                # compatible with old design
-                nextn_layer_id = (
-                    0
-                    if self.config.num_hidden_layers == 1
-                    else self.config.num_hidden_layers
-                )
-            else:
-                raise ValueError("num_nextn_predict_layers is not in the config")
+            nextn_layer_id = self._get_nextn_layer_id()
 
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
@@ -1149,6 +1149,7 @@ class Glm4MoeForCausalLM(nn.Module):
 
         if params_dict is None:
             params_dict = dict(self.named_parameters())
+        loaded_params: set[str] = set()
 
         for name, loaded_weight in weights:
             if not is_nextn:
@@ -1205,6 +1206,7 @@ class Glm4MoeForCausalLM(nn.Module):
                 param = params_dict[name]
                 weight_loader = param.weight_loader
                 weight_loader(param, loaded_weight, shard_id)
+                loaded_params.add(name)
                 break
             else:
                 # Track if this is an expert weight to enable early skipping
@@ -1232,6 +1234,7 @@ class Glm4MoeForCausalLM(nn.Module):
                         shard_id=shard_id,
                         expert_id=expert_id,
                     )
+                    loaded_params.add(name)
                     break
                 else:
                     if is_expert_weight:
@@ -1250,6 +1253,8 @@ class Glm4MoeForCausalLM(nn.Module):
                         param, "weight_loader", default_weight_loader
                     )
                     weight_loader(param, loaded_weight)
+                    loaded_params.add(name)
+        return loaded_params
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight
@@ -1358,14 +1363,19 @@ class GlmMoeDsaForCausalLMNextN(DeepseekV3ForCausalLMNextN):
                         f"{name}: PTPC cast expects a 2D expert weight, "
                         f"got {tuple(tensor.shape)}"
                     )
+                presliced = getattr(tensor, "_sglang_presliced_dim0", None)
                 weight = tensor.to(torch.float32)
                 scale = weight.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
                 scale /= fp8_max
-                yield (
-                    name,
-                    (weight / scale).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn),
+                fp8_weight = (
+                    (weight / scale).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
                 )
-                yield name[: -len("weight")] + "weight_scale", scale.squeeze(-1)
+                weight_scale = scale.squeeze(-1)
+                if presliced is not None:
+                    fp8_weight._sglang_presliced_dim0 = presliced
+                    weight_scale._sglang_presliced_dim0 = presliced
+                yield name, fp8_weight
+                yield name[: -len("weight")] + "weight_scale", weight_scale
 
         return _cast()
 
