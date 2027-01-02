@@ -293,6 +293,7 @@ class _LoopStage(mock.Mock):
     gracefully_exit = False
     _pp_may_launch = SchedulerPPMixin._pp_may_launch
     _pp_should_exit = SchedulerPPMixin._pp_should_exit
+    _pp_init_prefill_options = SchedulerPPMixin._pp_init_prefill_options
     event_loop_pp_disagg_prefill = SchedulerPPMixin.event_loop_pp_disagg_prefill
     _pp_launch_batch = SchedulerPPMixin._pp_launch_batch
     _pp_commit_send_output_work_and_preprocess_output_tensors = (
@@ -374,7 +375,7 @@ def _run_loop(is_last_rank, kv_writes, hf_config=None):
         mock.patch(
             "torch.distributed.all_gather_object",
             side_effect=lambda votes, vote, group: votes.__setitem__(
-                slice(None), [(False, True)] * 2
+                slice(None), [(False, True, None)] * 2
             ),
         ),
         mock.patch.object(
@@ -592,10 +593,10 @@ class TestLocalResult(CustomTestCase):
                     stage.increment_scheduler_iterations.side_effect = StopIteration
 
                     def gather(gathered, vote, *, group):
-                        self.assertEqual(vote, (not local_vote, local_vote))
+                        self.assertEqual(vote, (not local_vote, local_vote, None))
                         self.assertIs(group, stage.pp_group.cpu_group)
                         self.assertEqual(gathered, [None, None])
-                        gathered[:] = [(not local, local) for local in votes]
+                        gathered[:] = [(not local, local, None) for local in votes]
 
                     with (
                         mock.patch.object(

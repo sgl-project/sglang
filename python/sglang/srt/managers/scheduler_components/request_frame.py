@@ -20,6 +20,8 @@ class RequestHeader:
     """Rank-agreed per-step metadata piggybacked on the request-frame header."""
 
     clock_ns: int = 0
+    # Only the PP link in an adaptive TP=DP=1 prefill pipeline carries this.
+    pp_chunk_limit: Optional[int] = None
 
     WIRE_LEN: ClassVar[int] = 2
     SHM_LEN: ClassVar[int] = 3
@@ -29,12 +31,15 @@ class RequestHeader:
         return self.clock_ns / 1_000_000_000
 
     def pack_wire(self, payload_size: int) -> torch.Tensor:
-        return torch.tensor([payload_size, self.clock_ns], dtype=torch.int64)
+        fields = [payload_size, self.clock_ns]
+        if self.pp_chunk_limit is not None:
+            fields.append(self.pp_chunk_limit)
+        return torch.tensor(fields, dtype=torch.int64)
 
     @classmethod
     def unpack_wire(cls, tensor: torch.Tensor) -> tuple[int, RequestHeader]:
-        size, clock_ns = tensor.tolist()
-        return size, cls(clock_ns=clock_ns)
+        size, clock_ns, *limit = tensor.tolist()
+        return size, cls(clock_ns=clock_ns, pp_chunk_limit=limit[0] if limit else None)
 
     def pack_shm(self, payload_size: int) -> list[int]:
         return [payload_size, *fold_u64(self.clock_ns)]
@@ -146,8 +151,12 @@ def pp_send_req_frame(
     return works
 
 
-def pp_recv_req_frame(*, src: int, group, codec) -> tuple[List, RequestHeader]:
-    wire_header = torch.empty(RequestHeader.WIRE_LEN, dtype=torch.int64)
+def pp_recv_req_frame(
+    *, src: int, group, codec, adaptive_chunking: bool = False
+) -> tuple[List, RequestHeader]:
+    # Stages agree on the header width once at startup, even for full budgets.
+    width = RequestHeader.WIRE_LEN + int(adaptive_chunking)
+    wire_header = torch.empty(width, dtype=torch.int64)
     torch.distributed.irecv(wire_header, src=src, group=group).wait()
     size, header = RequestHeader.unpack_wire(wire_header)
     if size == 0:

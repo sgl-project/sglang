@@ -86,6 +86,7 @@ class SchedulerRequestReceiver:
     use_multimodal_ipc: bool = field(default_factory=lambda: uses_multimodal_ipc())
     batch_wire: Any = field(init=False)
     last_header: Optional[RequestHeader] = field(default=None, init=False)
+    pp_adaptive_chunking: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
         if self.use_multimodal_ipc:
@@ -174,6 +175,7 @@ class SchedulerRequestReceiver:
                 src=pp_peer_rank(parallel, stage_delta=-1),
                 group=parallel.world_group.cpu_group,
                 codec=self.batch_wire,
+                adaptive_chunking=self.pp_adaptive_chunking,
             )
 
         # Rust ringbuffer backend: drain the in-process ring fed by the
