@@ -457,6 +457,7 @@ pub(crate) fn resolve_event_config(
         load_port_base: block.load_endpoint_port_base,
         load_topic: block.load_topic,
         replay_port_base: block.replay_endpoint_port_base,
+        snapshot_port_base: block.snapshot_endpoint_port_base,
         block_size: block.block_size,
         dp_size: block.dp_size,
         is_bigram,
@@ -689,6 +690,8 @@ pub(crate) struct KvEventsBlock {
     /// by `dp_rank`). Absent or null on single-node workers and older engines.
     #[serde(default)]
     pub dp_rank_hosts: Option<Vec<String>>,
+    #[serde(default)]
+    pub snapshot_endpoint_port_base: Option<u16>,
     pub block_size: u32,
     pub dp_size: u32,
     /// Authoritative per-rank concrete endpoints for multi-node engines.
