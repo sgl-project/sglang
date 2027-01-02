@@ -31,7 +31,7 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["MAX_ROWS", "W4a16Experts", "prepare", "w4a16_experts_gfx942"]
+__all__ = ["MAX_ROWS", "W4a16Experts", "covers", "prepare", "w4a16_experts_gfx942"]
 
 # The one shape the kernels are written and measured for: MiniMax-M3.1 at TP4.
 HIDDEN = 6144
@@ -140,13 +140,10 @@ def _row_major_bytes(t: torch.Tensor, *, experts: int, n: int, k_bytes: int) -> 
     )
 
 
-# Why this layer is not covered, or None. Imports nothing of FlyDSL or AITER.
-def _rejection(
+# Why a layer of this shape and activation is not covered, or None. Like the two
+# checks below, it imports nothing of FlyDSL or AITER.
+def _config_rejection(
     *,
-    w13,
-    s13,
-    w2,
-    s2,
     w13_rows,
     num_experts,
     hidden_size,
@@ -168,6 +165,23 @@ def _rejection(
             f"{num_experts} experts of (hidden, intermediate, top-k) {shape}: only "
             f"up to {MAX_EXPERTS} of {(HIDDEN, INTER, TOP_K)} are covered"
         )
+    # torch clamps a BF16 tensor at the BF16 of the limit; the kernel at its f32.
+    if torch.tensor(limit, dtype=torch.bfloat16).item() != limit:
+        return f"clamp limit {limit} is not a BF16 value"
+    return None
+
+
+# Why these scales are not covered, or None. Their layout does not matter.
+def _scale_rejection(*scales):
+    for scale in scales:
+        lo, hi = torch.aminmax(scale)
+        if int(lo) not in SCALE_CODES or int(hi) not in SCALE_CODES:
+            return f"E8M0 scale codes {int(lo)}..{int(hi)} leave the exact BF16 range"
+    return None
+
+
+# Why the converted weights of a covered shape cannot be read in place, or None.
+def _layout_rejection(*, w13, s13, w2, s2, num_experts):
     layouts = (
         (w13, 2 * INTER, HIDDEN // 2),
         (s13, 2 * INTER, HIDDEN // 32),
@@ -178,14 +192,44 @@ def _rejection(
         _row_major_bytes(t, experts=num_experts, n=n, k_bytes=k) for t, n, k in layouts
     ):
         return "the weights are not in triton_kernels' strided MXFP4 layout"
-    for scale in (s13, s2):
-        lo, hi = torch.aminmax(scale)
-        if int(lo) not in SCALE_CODES or int(hi) not in SCALE_CODES:
-            return f"E8M0 scale codes {int(lo)}..{int(hi)} leave the exact BF16 range"
-    # torch clamps a BF16 tensor at the BF16 of the limit; the kernel at its f32.
-    if torch.tensor(limit, dtype=torch.bfloat16).item() != limit:
-        return f"clamp limit {limit} is not a BF16 value"
     return None
+
+
+def _log_rejection(reason: str) -> None:
+    if reason not in _logged:  # once a reason, not once a layer
+        _logged.add(reason)
+        logger.info("w4a16_experts_gfx942 is not used: %s", reason)
+
+
+def covers(
+    *,
+    s13: torch.Tensor,
+    s2: torch.Tensor,
+    w13_rows: str,
+    num_experts: int,
+    hidden_size: int,
+    intermediate_size: int,
+    top_k: Optional[int],
+    alpha: float,
+    limit: float,
+) -> bool:
+    """Whether ``prepare`` takes this layer once its weights are in triton_kernels'
+    strided layout, so that a caller can choose a layout before it converts anything.
+    ``s13`` / ``s2`` are the E8M0 scales in any layout; the rest is as in ``prepare``.
+    Compiles the kernels (once a process) and logs why a layer is not covered."""
+    reason = _config_rejection(
+        w13_rows=w13_rows,
+        num_experts=num_experts,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        top_k=top_k,
+        limit=limit,
+    ) or _scale_rejection(s13, s2)
+    if reason is not None:
+        _log_rejection(reason)
+        return False
+    kernels = _compile(alpha=float(alpha), limit=float(limit), device=s13.device)
+    return kernels is not None  # a failure is reported where it happened
 
 
 def prepare(
@@ -209,22 +253,20 @@ def prepare(
     ``[E, K / 32, N]`` views of row-major memory. ``w13_rows`` names the order of an
     expert's rows in ``w13``; only ``GATE_ROWS_FIRST`` is covered. Returns None, and
     logs why, when the layer is not covered or the kernels cannot be built here."""
-    reason = _rejection(
-        w13=w13,
-        s13=s13,
-        w2=w2,
-        s2=s2,
-        w13_rows=w13_rows,
-        num_experts=num_experts,
-        hidden_size=hidden_size,
-        intermediate_size=intermediate_size,
-        top_k=top_k,
-        limit=limit,
+    reason = (
+        _config_rejection(
+            w13_rows=w13_rows,
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            top_k=top_k,
+            limit=limit,
+        )
+        or _layout_rejection(w13=w13, s13=s13, w2=w2, s2=s2, num_experts=num_experts)
+        or _scale_rejection(s13, s2)
     )
     if reason is not None:
-        if reason not in _logged:  # once a reason, not once a layer
-            _logged.add(reason)
-            logger.info("w4a16_experts_gfx942 is not used: %s", reason)
+        _log_rejection(reason)
         return None
     kernels = _compile(alpha=float(alpha), limit=float(limit), device=w13.device)
     if kernels is None:  # reported where it failed
