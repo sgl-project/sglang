@@ -78,7 +78,11 @@ def _rel_bias_decode_packs(
 
 @lru_cache(maxsize=None)
 def _is_sm90(device: torch.device) -> bool:
-    return device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 9
+    return (
+        device.type == "cuda"
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability(device)[0] == 9
+    )
 
 
 @lru_cache(maxsize=None)
@@ -116,7 +120,7 @@ def _legacy_rel_bias_ok(
     window_size: Tuple[Optional[int], Optional[int]],
     pack_gqa: Optional[bool],
 ) -> bool:
-    if q.device.type != "cuda":
+    if q.device.type != "cuda" or torch.version.hip is not None:
         return False
     major = torch.cuda.get_device_capability(q.device)[0]
     head_dim = q.shape[-1]

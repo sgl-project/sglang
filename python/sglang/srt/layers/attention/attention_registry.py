@@ -405,7 +405,11 @@ def create_flashmla_backend(runner):
 
 @register_attention_backend("fa3")
 def create_flashattention_v3_backend(runner):
-
+    if _is_hip:
+        raise ValueError(
+            "The fa3 attention backend requires CUDA on SM8x or SM9x. "
+            "Use --attention-backend triton on ROCm."
+        )
     major, minor = get_device_capability()
     if not _is_musa:
         assert (

@@ -470,11 +470,13 @@ class FlashAttentionBackend(AttentionBackend):
         self._anchor_first_layer = {}
         device_capability = get_device_capability(current_device_index())
         self.device_capability = device_capability
-        if self.fa3_upgrades_to_fa4 and device_capability[0] < 9:
+        if self.fa3_upgrades_to_fa4 and (
+            get_platform().is_hip or device_capability[0] < 9
+        ):
             raise ValueError(
                 f"The fa3 backend runs head_dim {model_head_dim} layers on FA4, "
                 "which requires SM90 or newer for paged KV cache. "
-                "Use --attention-backend triton on SM8x."
+                "Use --attention-backend triton on this device."
             )
         # FA4 on SM90 reads an fp8 e4m3 cache with unquantized Q, casting K/V in-kernel.
         # Shared with the DFLASH draft KV dtype resolution, which must agree with it.

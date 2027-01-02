@@ -544,7 +544,7 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
     backend = Bf16GemmBackend(backend_str)
 
     if backend.is_gemv():
-        if torch.cuda.get_device_capability()[0] not in (9, 12):
+        if not _is_cuda or torch.cuda.get_device_capability()[0] not in (9, 12):
             raise ValueError("--bf16-gemm-backend gemv requires SM90 (Hopper) or SM12x")
 
         global _hopper_bf16_gemv, _use_hopper_bf16_gemv

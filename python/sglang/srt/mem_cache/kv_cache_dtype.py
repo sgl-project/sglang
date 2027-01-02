@@ -70,7 +70,8 @@ def fa4_casts_fp8_kv(
     head_dim in FA4_SM90_FP8_KV_HEAD_DIMS; callers check that against their layers.
     """
     return (
-        device_capability[0] == 9
+        not _is_hip
+        and device_capability[0] == 9
         and kv_cache_dtype == torch.float8_e4m3fn
         and kv_cache_dtype_str != "mxfp8"
         and not use_mla
