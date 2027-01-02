@@ -26,7 +26,18 @@ from concurrent.futures import Future
 from enum import Enum, auto
 from functools import cached_property
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    Union,
+)
 
 import numpy as np
 import torch
@@ -1505,7 +1516,16 @@ class Req(ReqDllmMixin):
         tail_len = self._stop_match_tail_len(new_accepted_len)
         if tail_len <= 0:
             return ""
-        return self.tokenizer.decode(self.output_ids[-tail_len:])
+        tail_ids = self.output_ids[-tail_len:]
+        # Only the stop-prefix check reuses a tail, and it reads only stop strings.
+        if not self.sampling_params.stop_strs:
+            return self.tokenizer.decode(tail_ids)
+        cached = self._stop_tail_cache
+        if cached is not None and cached[0] == tail_ids:
+            return cached[1]
+        tail_str = self.tokenizer.decode(tail_ids)
+        self._stop_tail_cache = (tail_ids, tail_str)
+        return tail_str
 
     def check_match_stop_str_prefix(self) -> bool:
         if not self.sampling_params.stop_strs:
@@ -1796,6 +1816,9 @@ class Req(ReqDllmMixin):
         self.finished_len = None
         # With ignore_eos the first stop is reported without trimming the output.
         self.ignored_stop_token_len: Optional[int] = None
+        # The last (tail ids, text) `tail_str` decoded; the finish check and the
+        # output streamer's stop-prefix check decode the same tail in one step.
+        self._stop_tail_cache: Optional[Tuple[Sequence[int], str]] = None
         self.weight_version_events: List[WeightVersionEvent] = []
 
         # Reasoning counts and stop-string matching share this boundary.
