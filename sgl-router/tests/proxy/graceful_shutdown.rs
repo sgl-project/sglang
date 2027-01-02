@@ -23,6 +23,7 @@
 //! integration suite (`tests/e2e/k8s_integration/test_shutdown_drain.py`)
 //! signals the shipped binary and covers that wiring.
 
+use axum::serve::Listener;
 use futures::future::join_all;
 use sgl_router::config::{
     Config, DiscoveryBackend, InflightLoadConfig, ModelConfig, ObservabilityConfig, PolicyKind,
@@ -35,7 +36,8 @@ use sgl_router::server::app::build_router;
 use sgl_router::server::app_context::AppContext;
 use sgl_router::tokenizer::TokenizerRegistry;
 use sgl_router::workers::WorkerRegistry;
-use std::sync::Arc;
+use std::future::Future;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -408,22 +410,57 @@ async fn readyz_flips_to_503_during_drain_while_still_serving() {
         .expect("server task joined cleanly");
 }
 
+/// Serves exactly as the wrapped `TcpListener` does; the paired `Weak` stops
+/// upgrading once axum drops it, which is when the listening socket closes.
+struct TrackedListener {
+    inner: TcpListener,
+    _alive: Arc<()>,
+}
+
+impl TrackedListener {
+    fn new(inner: TcpListener) -> (Self, Weak<()>) {
+        let alive = Arc::new(());
+        let tracker = Arc::downgrade(&alive);
+        (
+            Self {
+                inner,
+                _alive: alive,
+            },
+            tracker,
+        )
+    }
+}
+
+impl Listener for TrackedListener {
+    type Io = <TcpListener as Listener>::Io;
+    type Addr = <TcpListener as Listener>::Addr;
+
+    fn accept(&mut self) -> impl Future<Output = (Self::Io, Self::Addr)> + Send {
+        Listener::accept(&mut self.inner)
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Listener::local_addr(&self.inner)
+    }
+}
+
 /// After the drain elapses and the server future resolves, axum must have
-/// stopped accepting: a *new* connection is refused. This is the other half of
-/// the contract — the drain has to actually END in a closed listener, or the
+/// closed the listener, so new connections are refused. This is the other half
+/// of the contract: the drain has to actually END in a closed listener, or the
 /// pause merely postpones shutdown without ever handing traffic off. (What
 /// closes the rolling-update race is the pause itself, covered by
-/// `readyz_flips_to_503_during_drain_while_still_serving`.) Asserted on a raw
-/// TCP connect so the failure has to be `ConnectionRefused`; a `reqwest` error
-/// would also cover a timeout, which is a different (and on a loaded runner,
-/// plausible) outcome.
+/// `readyz_flips_to_503_during_drain_while_still_serving`.)
+///
+/// Observed on the listener itself, not by connecting to its port: once the
+/// socket closes, a test running in parallel may bind that port and accept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn new_connections_refused_after_drain_completes() {
+async fn listener_closed_after_drain_completes() {
     let worker = crate::common::mock_worker::MockWorker::start(vec![]).await;
     let ctx = build_ctx_with_worker(&worker.url);
     let app = build_router(ctx.clone());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let (listener, listener_alive) = TrackedListener::new(tcp);
 
     // Short drain so the test is fast; the point is the post-resolve state.
     let drain = Duration::from_millis(100);
@@ -456,14 +493,9 @@ async fn new_connections_refused_after_drain_completes() {
         .expect("server resolves after the drain elapses")
         .expect("server task joined cleanly");
 
-    // A fresh connection must now be refused — the listener is closed.
-    let err = tokio::net::TcpStream::connect(addr)
-        .await
-        .expect_err("a new connection must be refused after the drain completes");
-    assert_eq!(
-        err.kind(),
-        std::io::ErrorKind::ConnectionRefused,
-        "expected the closed listener to refuse, got {err:?}",
+    assert!(
+        listener_alive.upgrade().is_none(),
+        "axum must close the listener before its serve future resolves",
     );
 }
 
