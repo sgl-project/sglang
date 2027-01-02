@@ -542,7 +542,7 @@ async def create_video(
     video_path: Optional[str] = Form(None),
     model: Optional[str] = Form(None),
     task_type: Optional[str] = Form(None),
-    n: Optional[int] = Form(1),
+    n: Optional[int] = Form(None),
     num_outputs_per_prompt: Optional[int] = Form(None),
     allow_dynamic_batching: Optional[bool] = Form(None),
     seconds: Optional[int] = Form(None),
@@ -552,7 +552,7 @@ async def create_video(
     width: Optional[int] = Form(None),
     height: Optional[int] = Form(None),
     seed: Optional[int] = Form(None),
-    generator_device: Optional[str] = Form("cuda"),
+    generator_device: Optional[str] = Form(None),
     negative_prompt: Optional[str] = Form(None),
     guidance_scale: Optional[float] = Form(None),
     guidance_scale_2: Optional[float] = Form(None),
@@ -715,8 +715,12 @@ async def create_video(
                                 detail=f"Failed to process image source: {str(e)}",
                             )
 
-                def form_value(name: str, value: Any) -> Any:
-                    selected = value if value is not None else extra_from_form.get(name)
+                def form_value(name: str, value: Any, default: Any = None) -> Any:
+                    selected = (
+                        value
+                        if value is not None
+                        else extra_from_form.get(name, default)
+                    )
                     return parse_form_extra_value(selected)
 
                 def form_text_value(name: str, value: Any) -> Any:
@@ -757,7 +761,7 @@ async def create_video(
                     video_url=form_value("video_url", video_url),
                     model=form_value("model", model),
                     task_type=form_text_value("task_type", task_type),
-                    n=form_value("n", n),
+                    n=form_value("n", n, 1),
                     allow_dynamic_batching=form_value(
                         "allow_dynamic_batching", allow_dynamic_batching
                     ),
@@ -770,7 +774,9 @@ async def create_video(
                     width=width_val,
                     height=height_val,
                     seed=form_value("seed", seed),
-                    generator_device=form_value("generator_device", generator_device),
+                    generator_device=form_value(
+                        "generator_device", generator_device, "cuda"
+                    ),
                     negative_prompt=form_text_value("negative_prompt", negative_prompt),
                     num_inference_steps=form_value(
                         "num_inference_steps", num_inference_steps
