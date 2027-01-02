@@ -29,6 +29,7 @@ from sglang.kernels.ops.diffusion import (
     FUSED_LN_MODULATE,
     HELIOS_GATED_RESIDUAL,
     HUNYUAN_QKNORM,
+    KANDINSKY6_FUSED_OPS,
     LINGBOT_VIDEO_GATED_RESIDUAL,
     LINGBOT_VIDEO_RMSNORM,
     LTX2_QKNORM_SPLIT_ROPE,
@@ -232,6 +233,7 @@ _QUALITY_FUSION_HANDLERS: tuple[tuple[str, QualityGatedFusion], ...] = (
     ("lossless", LINGBOT_VIDEO_RMSNORM),
     ("lossless", LINGBOT_VIDEO_GATED_RESIDUAL),
     ("lossless", HELIOS_GATED_RESIDUAL),
+    ("high", KANDINSKY6_FUSED_OPS),
     ("lossless", MINIMAX_H3_NORM_MODULATE),
     ("lossless", VIDU_S3_FUSED_OPS),
     # the first attention GEMM takes BF16 inputs where the reference
@@ -946,7 +948,9 @@ class DenoisingStage(PipelineStage):
         (see :meth:`_maybe_get_bcg_runner`): changing level here cannot
         silently replay another level's kernels.
         """
-        quality = getattr(batch.sampling_params, "quality", "lossless")
+        quality = getattr(
+            getattr(batch, "sampling_params", None), "quality", "lossless"
+        )
         if quality == self._mounted_quality:
             return
         toggle_quality_fusions([self.transformer, self.transformer_2], quality)

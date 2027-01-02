@@ -286,7 +286,9 @@ def test_fused_linear_gelu_guards_and_lossless_path():
     assert torch.equal(good(x), ref)
 
     no_bias = nn.Linear(8, 8, bias=False, device="cuda", dtype=torch.bfloat16)
-    assert not linear_gelu.can_use_linear_gelu_static(no_bias)
+    assert linear_gelu.can_use_linear_gelu_static(no_bias)
+    f32_linear = nn.Linear(8, 8, bias=True, device="cuda", dtype=torch.float32)
+    assert not linear_gelu.can_use_linear_gelu_static(f32_linear)
     assert not linear_gelu.can_use_linear_gelu(good.proj, x.float())
 
 

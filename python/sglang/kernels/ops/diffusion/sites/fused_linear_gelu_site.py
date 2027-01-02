@@ -15,7 +15,7 @@ with ``FUSED_LINEAR_GELU.mark`` (unmounted: bit-exact reference path), and the
 denoising stage mounts it at batch boundaries for ``quality="lossless"`` (the
 default) and ``"high"`` requests and unmounts it for ``"exact"``. Mounting is
 all-or-nothing per transformer: if any marked site fails the static guards
-(quantized weights, missing bias, non-half dtype, ...) no site on that
+(quantized weights, non-half dtype, ...) no site on that
 transformer is fused. A mounted site still runs its linear's forward while a
 LoRA adapter on that linear adds output: the epilogue multiplies only the base
 weight.
@@ -47,7 +47,7 @@ _HAS_ADDMM_ACTIVATION = hasattr(torch, "_addmm_activation")
 
 
 def _fused_linear_gelu_tanh_fake(
-    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
 ) -> torch.Tensor:
     return x.new_empty((*x.shape[:-1], weight.shape[0]))
 
@@ -58,7 +58,7 @@ def _fused_linear_gelu_tanh_fake(
     fake_impl=_fused_linear_gelu_tanh_fake,
 )
 def fused_linear_gelu_tanh(
-    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
 ) -> torch.Tensor:
     """``gelu_tanh(x @ weight.T + bias)`` fused in the cublasLt GELU epilogue.
 
@@ -66,15 +66,32 @@ def fused_linear_gelu_tanh(
     as a custom op so it is opaque under torch.compile.
     """
     x2d = x.reshape(-1, x.shape[-1])
+    if bias is None:
+        bias = _zero_bias(x.device, x.dtype, weight.shape[0])
     out = torch._addmm_activation(bias, x2d, weight.t(), use_gelu=True)
     return out.view(*x.shape[:-1], weight.shape[0])
+
+
+_ZERO_BIAS_CACHE: dict[tuple[torch.device, torch.dtype, int], torch.Tensor] = {}
+
+
+def _zero_bias(
+    device: torch.device, dtype: torch.dtype, out_features: int
+) -> torch.Tensor:
+    """Return a cached zero bias vector so bias-free linears can use cublasLt GELU+bias."""
+    key = (device, dtype, out_features)
+    buf = _ZERO_BIAS_CACHE.get(key)
+    if buf is None:
+        buf = torch.zeros(out_features, dtype=dtype, device=device)
+        _ZERO_BIAS_CACHE[key] = buf
+    return buf
 
 
 def _static_reject_reason(linear: Any) -> str | None:
     """Why ``linear`` may never use the epilogue, or None if it may.
 
     Input-independent guards: requires the fused API and an unquantized,
-    bias'd, non-bias-deferring linear with a half-precision 2D weight. A
+    non-bias-deferring linear with a half-precision 2D weight. A
     column-parallel layer that gathers across multiple ranks is excluded (the
     per-shard fused op would skip the cross-rank gather);
     ``gather_output=False`` sharded layers are fine because the local shard is
@@ -98,15 +115,15 @@ def _static_reject_reason(linear: Any) -> str | None:
         return "multi-rank gather_output"
     weight = getattr(linear, "weight", None)
     bias = getattr(linear, "bias", None)
-    if weight is None or bias is None:
-        return "missing bias or non-2D weight"
+    if weight is None:
+        return "missing or non-2D weight"
     # A layerwise-offloaded weight is a shared (1,) placeholder whenever its
     # layer is not on the device, so only the shape is judged at use time.
     if weight.dim() != 2 and not getattr(weight, "_sglang_layerwise_offloaded", False):
-        return "missing bias or non-2D weight"
+        return "missing or non-2D weight"
     if weight.dtype not in (torch.bfloat16, torch.float16):
         return f"non-half weight dtype {weight.dtype}"
-    if bias.dtype != weight.dtype:
+    if bias is not None and bias.dtype != weight.dtype:
         return f"bias dtype {bias.dtype} != weight dtype {weight.dtype}"
     return None
 
