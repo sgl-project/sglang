@@ -665,6 +665,8 @@ class DFlashWorkerV2(BaseSpecWorker):
     _megakernel_dflash_runtime = None
     _verify_planner: Optional[DSparkVerifyPlanner] = None
     _aux_graph_runner: Optional[DFlashAuxGraphRunner] = None
+    _info_dumper: Optional[DsparkInfoDumper] = None
+    _sparse_verify: Optional[DFlashSparseVerify] = None
     _aux_pending: bool = False
     _split_accept_group = None
     _selector_sampler_cls = _SelectorDraftSampler
@@ -776,6 +778,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         if not self._hosts_draft:
             self.draft_model_runner = None
             self.draft_model = None
+            self._verify_planner = None
+            self._info_dumper = None
+            self._sparse_verify = None
             return
         # The earlier stages returned above: the load must join no all-rank collective.
         load_group = get_pp_stage_load_group()
@@ -1194,15 +1199,18 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
 
     def get_confidence_budget_prepare(self):
-        if self._verify_planner is None:
+        if not self._hosts_draft or self._verify_planner is None:
             return None
         return self._verify_planner.confidence_budget_prepare()
 
     def set_dspark_forced_budget_frac(self, frac: Optional[float]) -> None:
-        if self._verify_planner is not None:
-            self._verify_planner.set_forced_budget_frac(frac)
+        if not self._hosts_draft or self._verify_planner is None:
+            return
+        self._verify_planner.set_forced_budget_frac(frac)
 
     def clear_info_records(self) -> None:
+        if not self._hosts_draft or self._info_dumper is None:
+            return
         self._info_dumper.clear()
 
     def extra_internal_state(self) -> dict[str, Any]:
