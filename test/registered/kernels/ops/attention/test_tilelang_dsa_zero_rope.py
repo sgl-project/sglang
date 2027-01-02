@@ -955,6 +955,79 @@ class TestTritonDSAZeroRope(CustomTestCase):
 
 @unittest.skipUnless(
     torch.cuda.is_available() and is_hip() and is_gfx95_supported(),
+    "aiter_sparse_mla is gfx950-only",
+)
+class TestAiterSparseMla(CustomTestCase):
+    @staticmethod
+    def _attend(q, kv, indices, row_ptr):
+        from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
+
+        return DeepseekSparseAttnBackend._forward_aiter_sparse_mla(
+            SimpleNamespace(aiter_dsa_identity_scale=torch.ones((), device="cuda")),
+            q_nope=q,
+            kv_cache=kv,
+            page_table_1=indices[:, 0],
+            sm_scale=1.0 / math.sqrt(256),
+            row_ptr=row_ptr,
+        )
+
+    def test_fp8_kv_matches_torch(self):
+        """A decode batch, whose keys AITER splits, and a prefill chunk."""
+        from sglang.srt.layers.attention.dsa_backend import (
+            _aiter_fp8_keeps_small_weights,
+        )
+
+        if not _aiter_fp8_keeps_small_weights():
+            self.skipTest("start-up refuses aiter_sparse_mla with this AITER")
+        for tokens, heads in ((48, 16), (512, 8)):
+            with self.subTest(tokens=tokens, heads=heads):
+                q, kv, indices = TestTritonDSAZeroRope._fp8_inputs(
+                    tokens, heads, seed=7
+                )
+                keys = 2048 + torch.arange(tokens, device="cuda") % 4
+                keys[:3] = torch.tensor([0, 1, 700])
+                keys[-2:] = 0
+                columns = torch.arange(2051, device="cuda")
+                # As in long prompts, the first key of rows 3 to 6 takes 60 % of the
+                # weight; the rest, in 2,000 small and equal parts, must not get lost.
+                kv[..., 448:] = 1
+                kv[0, :, 448:] = 2
+                q[3:7] = 0
+                q[3:7, :, 448:] = 2
+                indices[3:7] = columns
+                indices.masked_fill_(columns >= keys[:, None, None], -1)
+                expected = _torch_sparse_attention(
+                    q, kv, indices, 1.0 / math.sqrt(256), d_v=512
+                )
+                row_ptr = torch.nn.functional.pad(keys.cumsum(0), (1, 0)).int()
+                actual = self._attend(q, kv, indices, row_ptr)
+                torch.testing.assert_close(actual, expected, atol=0.05, rtol=0.05)
+                # Counted keys, then metadata that lacks the last two rows (MLP sync
+                # padded the query after planning) or has one row more than the query.
+                for given in (None, row_ptr[:-2], torch.cat((row_ptr, row_ptr[-1:]))):
+                    same = self._attend(q, kv, indices, given)
+                    torch.testing.assert_close(same, actual, atol=0, rtol=0)
+
+    def test_absorbed_query_strides_ignore_the_row_count(self):
+        """AITER's kernels are compiled for the query's strides: if those follow the
+        row count, every new prefill length compiles the kernels again."""
+        from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla_rocm import (
+            rocm_absorb_q_bmm,
+        )
+
+        # The GLM-5.3-Flash checkpoints keep kv_b_proj in BF16.
+        w_kc = torch.randn(16, 512, 256, device="cuda", dtype=torch.bfloat16)
+        attn = SimpleNamespace(w_kc=w_kc.transpose(1, 2), w_scale=1.0)
+        for tokens in (1, 300, 417):
+            q = torch.randn(tokens, 16, 256, device="cuda", dtype=torch.bfloat16)
+            absorbed = rocm_absorb_q_bmm(attn, q, is_capture_mode=False)
+            self.assertEqual(absorbed.transpose(0, 1).stride(), (16 * 512, 512, 1))
+            expected = torch.bmm(q.transpose(0, 1), attn.w_kc)
+            torch.testing.assert_close(absorbed, expected, atol=0.1, rtol=0.02)
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available() and is_hip() and is_gfx95_supported(),
     "the partial/combine TileLang DSA path runs on gfx950",
 )
 class TestTileLangDSABatchInvariant(CustomTestCase):

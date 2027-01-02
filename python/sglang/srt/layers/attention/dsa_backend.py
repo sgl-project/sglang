@@ -50,6 +50,7 @@ from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
 from sglang.kernels.ops.attention.dsa.metadata import gather_physical_token_table
 from sglang.kernels.ops.attention.dsa.shard_q_layout import swap_leading_dims
 from sglang.kernels.ops.attention.dsa.transform_index import (
+    pack_page_table_rows,
     prepare_trtllm_nope_sparse_metadata,
     transform_index_page_table_decode,
     transform_index_page_table_prefill,
@@ -167,6 +168,23 @@ from sglang.srt.utils import (
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 _IS_GFX95 = is_gfx95_supported()
+# Decode: Triton's kernel is faster while each row has a compute unit of its own. A layer
+# at 48 / 240 / 288 rows takes it 0.071 / 0.093 / 0.145 ms on MI355X (256 units), AITER's
+# FP8 kernel with its packing 0.097 / 0.097 / 0.104.
+_AITER_SPARSE_MLA_DECODE_MIN_TOKENS = 257
+
+
+def _aiter_fp8_keeps_small_weights() -> bool:
+    """AITER's first kernel for FP8 KV rows drops attention weights below 1/1792 of a
+    row's largest, which puts rows of long prompts up to 28 % off. An AITER without
+    FP8_TAIL_ARCHS has that kernel or none."""
+    try:
+        from aiter.ops.triton.attention.sparse_mla import FP8_TAIL_ARCHS
+    except ImportError:
+        return False
+    return "gfx950" in FP8_TAIL_ARCHS
+
+
 if _IS_GFX95:
     from sglang.srt.layers.attention.dsa import dsa_backend_hip
 
@@ -574,6 +592,7 @@ _DSA_IMPL_T: TypeAlias = Literal[
     "fa3",
     "tilelang",
     "triton",
+    "aiter_sparse_mla",
     "trtllm",
     "prims_ts",
     "intel_xpu",
@@ -1442,11 +1461,11 @@ class DeepseekSparseAttnBackend(
             self.workspace_buffer = None
 
     def _resolve_triton_kpool_tail_supported(self, model_dtype: torch.dtype) -> bool:
-        """Raise unless a K-pool Triton selection is inside the GLM-5.3 envelope."""
-        if self.dsa_index_kpool <= 1 or "triton" not in (
-            self.dsa_prefill_impl,
-            self.dsa_decode_impl,
-        ):
+        """Raise unless a K-pool Triton or AITER sparse-MLA selection is inside the
+        GLM-5.3 envelope."""
+        impls = (self.dsa_prefill_impl, self.dsa_decode_impl)
+        uses_aiter = "aiter_sparse_mla" in impls
+        if not uses_aiter and (self.dsa_index_kpool <= 1 or "triton" not in impls):
             return False
         from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
             can_use_glm53_triton_sparse_attention,
@@ -1467,8 +1486,9 @@ class DeepseekSparseAttnBackend(
             dsa_index_kpool=self.dsa_index_kpool,
         ):
             raise ValueError(
-                "Triton with index_kpool > 1 is only validated for GLM-5.3 "
-                "on gfx950 with BF16 queries, a BF16 or FP8 E4M3 KV cache, "
+                "aiter_sparse_mla, and Triton with index_kpool > 1, are only "
+                "validated for GLM-5.3 on gfx950 with BF16 queries, a BF16 or FP8 "
+                "E4M3 KV cache, "
                 "8 or 16 query heads, zero-width RoPE, 512-wide "
                 "Q/KV/output, index_topk=2048, and index_kpool=4; got "
                 f"model_dtype={model_dtype}, "
@@ -1479,6 +1499,17 @@ class DeepseekSparseAttnBackend(
                 f"kv_dim={self.kv_cache_dim}, "
                 f"index_topk={self.dsa_index_topk}, "
                 f"index_kpool={self.dsa_index_kpool}."
+            )
+        if uses_aiter and self.kv_cache_dtype != torch.float8_e4m3fn:
+            raise ValueError(
+                "aiter_sparse_mla needs --kv-cache-dtype fp8_e4m3; use the triton DSA "
+                f"backends for {self.kv_cache_dtype}."
+            )
+        if uses_aiter and not _aiter_fp8_keeps_small_weights():
+            raise ValueError(
+                "aiter_sparse_mla needs an AITER whose gfx950 FP8 kernel keeps small "
+                "attention weights: FP8_TAIL_ARCHS in aiter.ops.triton.attention."
+                "sparse_mla is missing or lacks gfx950. Use the triton DSA backends."
             )
         return True
 
@@ -3495,6 +3526,14 @@ class DeepseekSparseAttnBackend(
                 sm_scale=layer.scaling,
                 v_head_dim=layer.v_head_dim,
             )
+        elif dsa_impl == "aiter_sparse_mla":
+            return self._forward_aiter_sparse_mla(
+                q_nope=q_nope,
+                kv_cache=kv_cache,
+                page_table_1=page_table_1,
+                sm_scale=layer.scaling,
+                row_ptr=metadata.dsa_cu_seqlens_k,
+            )
         elif dsa_impl == "triton":
             if (
                 _is_hip
@@ -3898,6 +3937,28 @@ class DeepseekSparseAttnBackend(
                 page_table_1=page_table_1,
                 sm_scale=layer.scaling,
                 v_head_dim=layer.v_head_dim,
+            )
+        elif dsa_impl == "aiter_sparse_mla":
+            if q_nope.shape[0] < _AITER_SPARSE_MLA_DECODE_MIN_TOKENS:
+                return self._forward_triton_decode(
+                    q_nope=q_nope,
+                    q_rope=q_rope,
+                    kv_cache=kv_cache,
+                    v_head_dim=layer.v_head_dim,
+                    page_table_1=page_table_1,
+                    sm_scale=layer.scaling,
+                )
+            return self._forward_aiter_sparse_mla(
+                q_nope=q_nope,
+                kv_cache=kv_cache,
+                page_table_1=page_table_1,
+                sm_scale=layer.scaling,
+                # Rows an MTP step reuses do not have the lengths in its metadata.
+                row_ptr=(
+                    None
+                    if forward_batch.reuse_dsa_topk_indices
+                    else metadata.dsa_cu_seqlens_k
+                ),
             )
         elif dsa_impl == "triton":
             # CUDA keeps upstream's dispatch: #43735 wires DCP to the trtllm
@@ -4939,6 +5000,38 @@ class DeepseekSparseAttnBackend(
             lengths=owned_counts,
         )
         return out.view(rows, heads, v_head_dim), lse
+
+    def _forward_aiter_sparse_mla(
+        self,
+        q_nope: torch.Tensor,
+        kv_cache: torch.Tensor,
+        page_table_1: torch.Tensor,
+        sm_scale: float,
+        row_ptr: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """AITER's gfx950 kernel for raw FP8 KV rows; it takes no -1 entries."""
+        from aiter.ops.triton.attention.sparse_mla import sparse_mla_fwd
+
+        rows = q_nope.shape[0]
+        if row_ptr is not None:
+            # MLP sync may have padded only one of the two: cut the metadata to the query,
+            # or count the keys if the metadata was planned before the padding.
+            row_ptr = row_ptr[: rows + 1] if row_ptr.shape[0] > rows else None
+        row_ptr, slots = pack_page_table_rows(page_table_1, row_ptr)
+        out, _ = sparse_mla_fwd(
+            # The absorb product is token-major already. Any other layout is copied,
+            # since the kernel is compiled for the query's strides.
+            q_nope.contiguous(),
+            kv_cache.view(-1, kv_cache.shape[-1]),
+            row_ptr,
+            slots,
+            sm_scale,
+            kv_scale=self.aiter_dsa_identity_scale,
+            kv_lora_rank=kv_cache.shape[-1],
+            qk_rope_head_dim=0,
+            dot_precision="fp8",
+        )
+        return out
 
     def _forward_aiter(
         self,

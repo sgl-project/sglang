@@ -5,6 +5,7 @@ import torch
 
 import sglang.kernels.ops.attention.dsa.transform_index as transform_index_module
 from sglang.kernels.ops.attention.dsa.transform_index import (
+    pack_page_table_rows,
     transform_index_page_table_decode,
     transform_index_page_table_prefill,
 )
@@ -335,6 +336,13 @@ class TestDSATransformIndex(CustomTestCase):
                     page_table_is_expanded=False,
                     topk_width=topk_width,
                 )
+
+    def test_pack_names_no_slot_before_the_pool(self):
+        """A graph warm-up pass has rows that are shorter than its row pointers say."""
+        rows = torch.full((4, KPOOL_TOPK), -1, dtype=torch.int32, device=self.device)
+        row_ptr = torch.arange(0, 35, 7, dtype=torch.int32, device=self.device)
+        _, slots = pack_page_table_rows(rows, row_ptr)
+        self.assertTrue(torch.equal(slots[:28], torch.zeros_like(slots[:28])))
 
 
 if __name__ == "__main__":
