@@ -2,8 +2,10 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch, sentinel
 
+import msgspec
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
 from sglang.srt.layers.attention.linear import gdn_backend
 from sglang.srt.layers.attention.linear.gdn_backend import (
@@ -15,6 +17,7 @@ from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
     maybe_build_flashinfer_checkpoint_plan,
 )
 from sglang.srt.layers.attention.linear.selection import (
+    GdnPrefillGraphCapture,
     LinearAttnFamily,
     LinearAttnLaunch,
     LinearAttnModelFacts,
@@ -244,6 +247,281 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
                     self, enable_page_major_kv_layout=True, **runner_args
                 )
                 self.assertEqual(self.apply_policy(runner, **hardware), "flashinfer")
+
+    def graph_capture_runner(
+        self,
+        *,
+        buckets=(16, 32, 64, 8192),
+        max_context_size=None,
+        context_len=262144,
+        mamba_chunk_size=64,
+        prefill_backend="breakable",
+        **arg_overrides,
+    ):
+        """An SM90 GDN launch set up to capture the extend: the fp32-state
+        domain the FlashInfer default applies to, a ``prefill_backend`` prefill
+        CUDA graph with ``buckets`` (no CUDA graph configuration at all when
+        ``prefill_backend`` is None), and a model of ``context_len`` tokens."""
+        from sglang.srt.model_executor.cuda_graph_config import (
+            CudaGraphConfig,
+            PhaseConfig,
+        )
+
+        graph_config = (
+            None
+            if prefill_backend is None
+            else CudaGraphConfig(
+                prefill=PhaseConfig(
+                    backend=prefill_backend,
+                    bs=list(buckets),
+                    max_context_size=max_context_size,
+                )
+            )
+        )
+        runner = make_runner(
+            self,
+            state_dtype=torch.float32,
+            cuda_graph_config=graph_config,
+            **arg_overrides,
+        )
+        runner.facts = msgspec.structs.replace(
+            runner.facts, mamba_chunk_size=mamba_chunk_size, context_len=context_len
+        )
+        return runner
+
+    def apply_sm90_policy(self, runner, **hardware):
+        """The SM90 prefill default for the published launch."""
+        # The CPU-engine image imports gdn_backend without FLA_CHUNK_SIZE.
+        with patch.object(gdn_backend, "FLA_CHUNK_SIZE", 64, create=True):
+            return self.apply_policy(
+                runner, capability=(9, 0), cuda_version="12.9", **hardware
+            )
+
+    def test_sm90_prefers_triton_when_the_capture_is_eligible(self):
+        """A breakable prefill CUDA graph captures Triton's GDN extend and runs
+        FlashInfer's in its breaks, so a launch that captures the extend keeps
+        Triton instead of taking the FlashInfer default."""
+        with envs.SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND.override(True):
+            runner = self.graph_capture_runner()
+            self.assertEqual(
+                LinearAttnLaunch.from_published().gdn_prefill_graph_capture,
+                GdnPrefillGraphCapture(
+                    buckets=(16, 32, 64, 8192), max_context_size=None, max_seqs=128
+                ),
+            )
+            self.assertIsNone(self.apply_sm90_policy(runner))
+
+    def test_sm90_keeps_flashinfer_when_the_extend_is_not_captured(self):
+        """Each launch fact that makes the GDN layers break out of the prefill
+        CUDA graph, or leaves no graph to capture, keeps FlashInfer: its extend
+        is the faster one when neither is captured."""
+        cases = (
+            ("capture_off", {}, False),
+            ("multi_item_scoring", {"enable_mis": True}, True),
+            ("speculative_draft", {"speculative_algorithm": "EAGLE"}, True),
+            ("page_major_state", {"enable_page_major_kv_layout": True}, True),
+            ("no_prefill_graph", {"prefill_backend": "disabled"}, True),
+            ("full_prefill_graph", {"prefill_backend": "full"}, True),
+            ("no_capture_bucket", {"buckets": ()}, True),
+            (
+                "lora_without_prefill_graph",
+                {"enable_lora": True, "lora_backend": "torch_native"},
+                True,
+            ),
+            (
+                "pipeline_with_prefill_cp",
+                {"enable_prefill_cp": True, "pp_size": 2},
+                True,
+            ),
+        )
+        for name, runner_args, capture_on in cases:
+            with (
+                self.subTest(name=name),
+                envs.SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND.override(capture_on),
+            ):
+                runner = self.graph_capture_runner(**runner_args)
+                self.assertIsNone(
+                    LinearAttnLaunch.from_published().gdn_prefill_graph_capture
+                )
+                self.assertEqual(self.apply_sm90_policy(runner), "flashinfer")
+
+    def test_sm90_keeps_flashinfer_without_a_published_graph_config(self):
+        """A config published without CUDA graph resolution carries None where
+        the resolved one has the graph settings. With the capture flag on, the
+        SM90 default must still resolve, to FlashInfer."""
+        from sglang.srt.runtime_context import get_exec
+
+        with envs.SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND.override(True):
+            runner = self.graph_capture_runner(prefill_backend=None)
+            self.assertIsNone(get_exec().graph.cuda_graph_config)
+            self.assertIsNone(
+                LinearAttnLaunch.from_published().gdn_prefill_graph_capture
+            )
+            self.assertEqual(self.apply_sm90_policy(runner), "flashinfer")
+
+    def test_sm90_captures_under_a_lora_the_prefill_graph_supports(self):
+        """The LoRA kernels capture with the prefill graph for some backends
+        only; the others make capture_prefill_graph() return the eager runner.
+        """
+        for lora_backend, expected in (
+            ("triton", None),
+            ("torch_native", "flashinfer"),
+        ):
+            with (
+                self.subTest(lora_backend=lora_backend),
+                envs.SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND.override(True),
+            ):
+                runner = self.graph_capture_runner(
+                    enable_lora=True, lora_backend=lora_backend
+                )
+                self.assertEqual(self.apply_sm90_policy(runner), expected)
+
+    def test_sm90_capture_needs_few_enough_requests_per_bucket(self):
+        """The runner captures a bucket as ceil(bucket / context) synthetic
+        requests, and drops a bucket the request pool has fewer rows than
+        that. The GDN tables of a bucket hold at most
+        SGLANG_GDN_PREFILL_GRAPH_MAX_SEQS rows. The pool size is not a launch
+        fact, so Triton is chosen only where every bucket needs no more
+        requests than that cap."""
+        launch = LinearAttnLaunch(
+            backend="triton",
+            decode_backend=None,
+            prefill_backend=None,
+            verify_backend=None,
+            deterministic_inference=False,
+            chunked_prefill_size=8192,
+            dynamic_chunking=False,
+            two_batch_overlap=False,
+            full_prefill_cuda_graph=False,
+        )
+
+        def capture(buckets, max_context_size=None, max_seqs=128):
+            return GdnPrefillGraphCapture(
+                buckets=tuple(buckets),
+                max_context_size=max_context_size,
+                max_seqs=max_seqs,
+            )
+
+        def resolve(capture_plan, *, context_len=262144, mamba_chunk_size=64):
+            backends = select_linear_attn_backends(
+                launch=msgspec.structs.replace(
+                    launch, gdn_prefill_graph_capture=capture_plan
+                ),
+                model=LinearAttnModelFacts(
+                    family=LinearAttnFamily.GDN,
+                    linear_key_head_dim=128,
+                    linear_value_head_dim=128,
+                    state_dtype=torch.float32,
+                    mamba_chunk_size=mamba_chunk_size,
+                    context_len=context_len,
+                ),
+                platform=LinearAttnPlatformFacts(
+                    is_cuda=True,
+                    is_npu=False,
+                    device_capability=(9, 0),
+                    cuda_version="12.9",
+                    flashinfer_gdn_prefill_available=lambda: True,
+                ),
+            )
+            return "flashinfer" if backends.prefill.is_flashinfer() else None
+
+        cases = (
+            ("no_capture_launch", None, {}, "flashinfer"),
+            ("buckets_within_the_context", capture((16, 32, 64, 8192)), {}, None),
+            (
+                "bucket_at_the_context",
+                capture((16, 32, 64, 2048)),
+                {"context_len": 2048},
+                None,
+            ),
+            (
+                # 8192 / 2048 = 4 requests, below the default cap of 128
+                "bucket_beyond_the_context_within_the_cap",
+                capture((16, 32, 64, 8192)),
+                {"context_len": 2048},
+                None,
+            ),
+            (
+                "bucket_beyond_the_capture_context_within_the_cap",
+                capture((16, 32, 64, 8192), max_context_size=64),
+                {},
+                None,
+            ),
+            (
+                "requests_at_the_cap",
+                capture((16, 32, 64, 8192), max_seqs=4),
+                {"context_len": 2048},
+                None,
+            ),
+            (
+                "requests_beyond_the_cap",
+                capture((16, 32, 64, 8192), max_seqs=3),
+                {"context_len": 2048},
+                "flashinfer",
+            ),
+            (
+                "other_chunk_size",
+                capture((16, 32, 64)),
+                {"mamba_chunk_size": 32},
+                "flashinfer",
+            ),
+            ("bucket_moves_chunk_o_block", capture((20,)), {}, "flashinfer"),
+        )
+        with patch.object(gdn_backend, "FLA_CHUNK_SIZE", 64, create=True):
+            for name, capture_plan, model_args, expected in cases:
+                with self.subTest(name=name):
+                    self.assertEqual(resolve(capture_plan, **model_args), expected)
+
+    def test_sm90_reads_the_sequence_cap_from_the_launch(self):
+        """A short context keeps Triton under the default cap and keeps
+        FlashInfer under a cap below the requests its largest bucket needs."""
+        with (
+            envs.SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND.override(True),
+            envs.SGLANG_GDN_PREFILL_GRAPH_MAX_SEQS.override(2),
+        ):
+            runner = self.graph_capture_runner(context_len=2048)
+            self.assertEqual(
+                LinearAttnLaunch.from_published().gdn_prefill_graph_capture.max_seqs,
+                2,
+            )
+            self.assertEqual(self.apply_sm90_policy(runner), "flashinfer")
+        with envs.SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND.override(True):
+            runner = self.graph_capture_runner(context_len=2048)
+            self.assertEqual(
+                LinearAttnLaunch.from_published().gdn_prefill_graph_capture.max_seqs,
+                128,
+            )
+            self.assertIsNone(self.apply_sm90_policy(runner))
+
+    def test_sm100_keeps_flashinfer_when_the_capture_is_eligible(self):
+        """The capture was benchmarked on SM90 only."""
+        with envs.SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND.override(True):
+            runner = self.graph_capture_runner()
+            runner.facts = msgspec.structs.replace(
+                runner.facts, state_dtype=torch.bfloat16
+            )
+            self.assertIsNotNone(
+                LinearAttnLaunch.from_published().gdn_prefill_graph_capture
+            )
+            self.assertEqual(
+                self.apply_policy(runner, capability=(10, 0), cuda_version="13.0"),
+                "flashinfer",
+            )
+
+    def test_sm90_default_runs_without_the_kernel_chunk_size(self):
+        """The CPU-engine image imports gdn_backend without FLA_CHUNK_SIZE."""
+        with envs.SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND.override(True):
+            runner = self.graph_capture_runner()
+            saved = vars(gdn_backend).get("FLA_CHUNK_SIZE", sentinel.absent)
+            vars(gdn_backend).pop("FLA_CHUNK_SIZE", None)
+            try:
+                self.assertEqual(
+                    self.apply_policy(runner, capability=(9, 0), cuda_version="12.9"),
+                    "flashinfer",
+                )
+            finally:
+                if saved is not sentinel.absent:
+                    gdn_backend.FLA_CHUNK_SIZE = saved
 
     def test_builds_compact_checkpoint_plan_for_packed_sequences(self):
         extend_seq_lens = [63, 64, 65, 127, 128, 129]
