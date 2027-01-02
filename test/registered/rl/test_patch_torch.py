@@ -64,6 +64,37 @@ class TestReleaseMemoryOccupation(unittest.TestCase):
         for p in processes:
             p.join()
 
+    def test_a_patched_process_can_send_to_one_without_the_patch(self):
+        """A trainer patched for weight updates also sends CPU and CUDA tensors to
+        workers of other libraries, such as Megatron's async checkpoint writer."""
+        ctx = mp.get_context("spawn")
+        tensors, sums, done = ctx.Queue(), ctx.Queue(), ctx.Event()
+        processes = [
+            ctx.Process(target=_send_patched, args=(tensors, done), daemon=True),
+            ctx.Process(target=_sum_unpatched, args=(tensors, sums), daemon=True),
+        ]
+        for p in processes:
+            p.start()
+        try:
+            self.assertEqual([sums.get(timeout=60) for _ in range(2)], [3.0, 7.0])
+        finally:
+            done.set()
+            for p in processes:
+                p.join(timeout=60)
+
+
+def _send_patched(tensors, done):
+    monkey_patch_torch_reductions()
+    tensors.put(torch.tensor([1.0, 2.0]))
+    cuda_tensor = torch.tensor([3.0, 4.0], device="cuda:0")
+    tensors.put(cuda_tensor)
+    done.wait(timeout=60)
+
+
+def _sum_unpatched(tensors, sums):
+    for _ in range(2):
+        sums.put(tensors.get(timeout=60).sum().item())
+
 
 def _run_subprocess(
     role: str,
