@@ -46,6 +46,7 @@ from sglang.srt.disaggregation.common.bootstrap import (
     DecodeHandshake,
     DeferredBootstrap,
 )
+from sglang.srt.disaggregation.common.dcp.pages import DCPPageRoute, dcp_page_route
 from sglang.srt.disaggregation.common.header import (
     MsgType,
     TransportId,
@@ -220,6 +221,10 @@ class PrefillServerInfo:
     # recompute -- no router-injected pd_rebootstrap_prefill_url needed.
     prefill_http_port: Optional[int] = None
 
+    # (DCP degree, consecutive tokens per rank). Absent on legacy bootstrap servers.
+    dcp_layout: Optional[Tuple[int, int]] = None
+    kv_storage_dtype: Optional[str] = None
+
     # Pre-computed rank mapping (set by try_ensure_parallel_info on decode side)
     target_tp_rank: Optional[int] = None
     target_tp_ranks: Optional[List[int]] = None
@@ -281,6 +286,7 @@ class SendRecord:
         "held",
         "label_copies",
         "dropped_for_decode_prefix",
+        "page_transfer_bytes",
     )
 
     def __init__(self) -> None:
@@ -289,6 +295,8 @@ class SendRecord:
         self.held: Optional[list] = None
         self.label_copies: Optional[int] = None
         self.dropped_for_decode_prefix = False
+        # None uses normal replica accounting. Zero is a valid empty stripe.
+        self.page_transfer_bytes: Optional[int] = None
 
 
 _DEFERRED_ALLOCATION_STATE_TYPES = frozenset(
@@ -508,6 +516,11 @@ class CommonKVManager(BaseKVManager):
         self.state_tp_size = linear_attn_tp_size()
         self.dcp_size = parallel.attn_dcp_size
         self.dcp_rank = parallel.attn_dcp_rank
+        if self.dcp_size > 1 and args.dcp_interleave != 1:
+            if self.transfer_backend != "nixl" or args.dcp_interleave != args.page_size:
+                raise ValueError(
+                    "PD supports non-token DCP only for whole pages over NIXL"
+                )
         self.attn_dp_size = parallel.attn_dp_size
         self.attn_dp_rank = parallel.attn_dp_rank
         self.system_dp_size = get_parallel().dp_size
@@ -2332,6 +2345,12 @@ class CommonKVManager(BaseKVManager):
             return False
         info.header_ver, info.transport_ver = versions
 
+        try:
+            page_route = self._dcp_page_route(info)
+        except ValueError as exc:
+            logger.error("Incompatible DCP page route from %s: %s", bootstrap_addr, exc)
+            return False
+
         if info.page_size is not None and info.page_size != self.kv_args.page_size:
             raise RuntimeError(
                 f"Page size mismatch: prefill server has page_size={info.page_size}, "
@@ -2340,7 +2359,8 @@ class CommonKVManager(BaseKVManager):
             )
 
         if (
-            info.kv_cache_dtype is not None
+            page_route is None
+            and info.kv_cache_dtype is not None
             and info.kv_cache_dtype != self.kv_cache_dtype_str
         ):
             raise RuntimeError(
@@ -2451,7 +2471,7 @@ class CommonKVManager(BaseKVManager):
 
         self._check_prefill_canary_labels(info)
 
-        if self.dcp_size > 1:
+        if self.dcp_size > 1 and page_route is None:
             if not (self.is_mla_backend or self.is_hybrid_mla_backend):
                 raise RuntimeError(
                     "PD decode DCP requires an MLA or hybrid-MLA KV pool."
@@ -2467,17 +2487,77 @@ class CommonKVManager(BaseKVManager):
                     "--enable-kv-cache-sharding."
                 )
 
-        self._resolve_rank_mapping(info)
+        self._resolve_rank_mapping(info, page_route=page_route)
         info.generation = _prefill_generation_of(response.headers)
         self.prefill_info_table[bootstrap_addr] = info
         logger.debug(f"Prefill parallel info for [{bootstrap_addr}]: {info}")
         return True
 
-    def _resolve_rank_mapping(self, info: PrefillServerInfo) -> None:
+    def _dcp_page_route(self, info: PrefillServerInfo) -> Optional[DCPPageRoute]:
+        if info.dcp_layout is not None and (
+            not isinstance(info.dcp_layout, (tuple, list))
+            or len(info.dcp_layout) != 2
+            or not all(isinstance(n, int) and n > 0 for n in info.dcp_layout)
+        ):
+            raise ValueError(f"Invalid prefill DCP placement: {info.dcp_layout!r}")
+        src_size, src_run = info.dcp_layout or (1, 1)
+        dst_run = self.kv_args.dcp_interleave if self.dcp_size > 1 else 1
+        if src_run == dst_run == 1:
+            return None
+        if (
+            info.transfer_backend != "nixl"
+            or info.transport_ver is None
+            or info.transport_ver < 3
+            or info.dcp_layout is None
+        ):
+            raise ValueError(
+                "DCP page transfer requires NIXL v3 and explicit prefill placement"
+            )
+        if (
+            dst_run != self.kv_args.page_size
+            or dst_run != info.page_size
+            or src_run != (1 if src_size == 1 else dst_run)
+            or info.kv_layout != self.kv_layout
+        ):
+            raise ValueError("Incompatible page-interleaved DCP layouts")
+        if (
+            not info.kv_storage_dtype
+            or info.kv_storage_dtype != self.kv_args.kv_storage_dtype
+        ):
+            raise ValueError(
+                f"KV storage dtype mismatch: prefill={info.kv_storage_dtype}, "
+                f"decode={self.kv_args.kv_storage_dtype}"
+            )
+        if (
+            self.kv_args.state_types
+            or self.kv_args.num_draft_entries
+            or info.attn_cp_size != 1
+            or info.enable_kv_cache_sharding
+            or info.enable_cp_tp_group_sharing
+        ):
+            raise ValueError(
+                "DCP page transfer requires target KV only and independent attention TP"
+            )
+        return dcp_page_route(
+            src_tp=info.attn_tp_size,
+            src_size=src_size,
+            dst_tp=self.attn_tp_size,
+            dst_size=self.dcp_size,
+            dst_rank=self.kv_args.engine_rank % self.attn_tp_size,
+        )
+
+    def _resolve_rank_mapping(
+        self, info: PrefillServerInfo, *, page_route: Optional[DCPPageRoute] = None
+    ) -> None:
         """Compute TP/CP/PP rank mapping and store on the PrefillServerInfo object.
         Deterministic for a given (bootstrap_addr, decode engine) pair."""
         # TP rank mapping
-        if info.attn_cp_size == 1 and info.enable_kv_cache_sharding:
+        if page_route is not None:
+            target_tp_rank = page_route.prefill_rank
+            target_tp_ranks = [target_tp_rank]
+            required_dst_info_num = page_route.destinations_per_sender
+            required_prefill_response_num = 1
+        elif info.attn_cp_size == 1 and info.enable_kv_cache_sharding:
             # KV pages striped over the registered TP ranks (MLA attn-TP, or CP-TP
             # group sharing's CP ranks): pull from all (None marks every real sender).
             assert self.attn_tp_size == info.attn_tp_size, (
@@ -2650,6 +2730,12 @@ class CommonKVManager(BaseKVManager):
             "prefill_http_port": get_serving().port,
         }
 
+        if self.transfer_backend == "nixl":
+            payload["kv_storage_dtype"] = self.kv_args.kv_storage_dtype
+            payload["dcp_layout"] = (
+                self.dcp_size,
+                self.kv_args.dcp_interleave if self.dcp_size > 1 else 1,
+            )
         payload["header_vers"], payload["transport_vers"] = encode_route_versions(
             self.supported_versions
         )
@@ -4460,6 +4546,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.transfer_backend: Optional[str] = None
         self.header_vers: Optional[list] = None
         self.transport_vers: Optional[list] = None
+        self.dcp_layout: Optional[Tuple[int, int]] = None
+        self.kv_storage_dtype: Optional[str] = None
         self.kv_layout: Optional[str] = None
         self.dsv41_spec_layout: Optional[dict] = None
         self.spec_kv_layout: Optional[dict] = None
@@ -4600,6 +4688,20 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         transfer_backend = data.get("transfer_backend")
         header_vers = data.get("header_vers")
         transport_vers = data.get("transport_vers")
+        layout = data.get("dcp_layout")
+        dcp_layout = tuple(layout) if layout is not None else None
+        kv_storage_dtype = data.get("kv_storage_dtype")
+        cp_tp_sharing = bool(data.get("enable_cp_tp_group_sharing", False))
+        kv_sharding = bool(data.get("enable_kv_cache_sharding", False))
+        if self._registered_count and (
+            self.dcp_layout != dcp_layout
+            or self.kv_storage_dtype != kv_storage_dtype
+            or self.enable_cp_tp_group_sharing != cp_tp_sharing
+            or self.enable_kv_cache_sharding != kv_sharding
+        ):
+            return web.Response(
+                text="DCP layout differs across prefill ranks", status=400
+            )
 
         if self._registered_count and (
             self.transfer_backend,
@@ -4650,6 +4752,10 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.transfer_backend = transfer_backend
         self.header_vers = header_vers
         self.transport_vers = transport_vers
+        self.dcp_layout = dcp_layout
+        self.kv_storage_dtype = kv_storage_dtype
+        self.enable_cp_tp_group_sharing = cp_tp_sharing
+        self.enable_kv_cache_sharding = kv_sharding
         self.dsv41_spec_layout = dsv41_spec_layout
         if self.spec_kv_layout is None:
             self.spec_kv_layout = spec_kv_layout
@@ -4691,16 +4797,6 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         if self.enable_dsa_cache_layer_split is None:
             self.enable_dsa_cache_layer_split = bool(
                 data.get("enable_dsa_cache_layer_split", False)
-            )
-
-        if self.enable_cp_tp_group_sharing is None:
-            self.enable_cp_tp_group_sharing = bool(
-                data.get("enable_cp_tp_group_sharing", False)
-            )
-
-        if self.enable_kv_cache_sharding is None:
-            self.enable_kv_cache_sharding = bool(
-                data.get("enable_kv_cache_sharding", False)
             )
 
         if self.stores_to_linker is None:
@@ -4773,6 +4869,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 transfer_backend=self.transfer_backend,
                 header_vers=self.header_vers,
                 transport_vers=self.transport_vers,
+                dcp_layout=self.dcp_layout,
+                kv_storage_dtype=self.kv_storage_dtype,
                 kv_layout=self.kv_layout,
                 dsv41_spec_layout=self.dsv41_spec_layout,
                 spec_kv_layout=self.spec_kv_layout,
@@ -4793,6 +4891,10 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 decode_allocation_policy=self.decode_allocation_policy,
             )
             payload = dataclasses.asdict(info)
+            if info.kv_storage_dtype is None:
+                payload.pop("kv_storage_dtype")
+            if info.dcp_layout is None:
+                payload.pop("dcp_layout")
             if info.dsv41_spec_layout is None:
                 payload.pop("dsv41_spec_layout")
             if info.spec_kv_layout is None:

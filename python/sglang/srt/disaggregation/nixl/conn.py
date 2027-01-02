@@ -19,6 +19,7 @@ from sglang.srt.disaggregation.base.conn import (
     KV_CANARY_STATE_TYPES,
     KVArgs,
     KVPoll,
+    KVTransferMetric,
     StateType,
 )
 from sglang.srt.disaggregation.common import legacy
@@ -29,6 +30,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVReceiver,
     CommonKVSender,
 )
+from sglang.srt.disaggregation.common.dcp.pages import DCPPageTransfer, dcp_page_route
 from sglang.srt.disaggregation.common.dcp.plan import (
     build_dcp_token_transfer_plan,
     dcp_pack_windows,
@@ -112,6 +114,7 @@ from sglang.srt.disaggregation.utils import (
     slice_dsa_tail_dst_ptrs_for_pp,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.dcp.layout import DCPLayout
 from sglang.srt.runtime_context import (
     get_device,
     get_memory,
@@ -413,7 +416,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     # ABORT handler defers the ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
     enable_unified_memory: bool = False
-    supported_versions = {0: (0, 0), 1: (1, 2)}
+    supported_versions = {0: (0, 0), 1: (1, 3)}
     wire_bodies = nixl_v1.BODIES
 
     def __init__(
@@ -1371,6 +1374,78 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 "all state slots must have matching byte strides and regions"
             )
 
+    def _prepare_page_transfer(self, peer: NixlPeer) -> NixlPeer:
+        layout = peer.layout
+        args = self.kv_args
+        if (
+            args.state_types
+            or layout.state_item_lens
+            or args.num_draft_entries
+            or layout.staging_total_size
+            or layout.unified_layout is not None
+        ):
+            raise ValueError(
+                "DCP page transfers require unstaged target KV without state or draft entries"
+            )
+
+        src = DCPLayout(
+            size=self.dcp_size,
+            rank=self.dcp_rank,
+            page_size=args.page_size,
+            interleave_size=args.dcp_interleave,
+        )
+        dst = DCPLayout(
+            size=layout.dcp_size,
+            rank=layout.dcp_rank,
+            page_size=args.page_size,
+            interleave_size=layout.dcp_interleave,
+        )
+        route = dcp_page_route(
+            src_tp=self.attn_tp_size,
+            src_size=src.size,
+            dst_tp=layout.attn_tp_size,
+            dst_size=dst.size,
+            dst_rank=layout.tp_rank,
+        )
+        if (
+            route.prefill_rank != args.engine_rank % self.attn_tp_size
+            or layout.tp_rank % dst.size != dst.rank
+        ):
+            raise ValueError("DCP rank does not match attention TP placement")
+        slices, index = 1, 0
+        if not (self.is_mla_backend or self.is_hybrid_mla_backend):
+            heads = args.total_kv_head_num
+            if heads < 1:
+                raise ValueError("DCP requires the total KV head count")
+            replication, remainder = divmod(layout.attn_tp_size, heads)
+            if (
+                remainder
+                or replication % dst.size
+                or (self.attn_tp_size > heads and self.attn_tp_size % heads)
+            ):
+                raise ValueError("Each DCP group must share one KV head")
+            slices = max(1, heads // self.attn_tp_size)
+            if slices > 1 and (
+                heads % self.attn_tp_size or args.kv_layout != "head_major"
+            ):
+                raise ValueError(
+                    "DCP head slicing requires contiguous head-major KV pages"
+                )
+            index = layout.tp_rank // replication % slices
+
+        transfer = DCPPageTransfer(
+            src=src, dst=dst, head_slices=slices, head_slice=index
+        )
+        indices = self._build_transfer_dst_indices(
+            layout=layout, n_src=len(args.kv_item_lens), n_dst=len(layout.kv_item_lens)
+        )
+        for width, j in zip(args.kv_item_lens, indices, strict=True):
+            if width <= 0 or width != layout.kv_item_lens[j] * slices:
+                raise ValueError("DCP page byte strides differ between peers")
+        return msgspec.structs.replace(
+            peer, page_transfer=transfer, dcp_dst_region_indices=indices
+        )
+
     def _prepare_payload_xfer(self, peer: NixlPeer) -> NixlPeer:
         if peer.layout_rejection:
             raise ValueError(peer.layout_rejection)
@@ -1389,6 +1464,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             return peer
         decode_only_spec_dec = n_dst > n_src
 
+        if layout.dcp_interleave != 1:
+            return self._prepare_page_transfer(peer)
         if self.requires_dcp_relayout(layout.dcp_size, layout.dcp_rank):
             dst_indices = resolve_dcp_dst_entry_indices(
                 self.kv_args.kv_layer_ids,
@@ -1625,7 +1702,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         and self.kv_args.kv_data_ptrs
                     ):
                         is_dcp_transfer = peer.requires_dcp_relayout
-                        if not is_dcp_transfer:
+                        if not is_dcp_transfer and peer.page_transfer is None:
                             chunked_dst_kv_indice = req.dst_kv_indices[
                                 kv_chunk.index_slice
                             ]
@@ -1646,7 +1723,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
                         src_prefill_kv_indices = kv_chunk.prefill_kv_indices
 
-                        if (
+                        if peer.page_transfer is not None:
+                            self._send_dcp_pages(peer, req, kv_chunk)
+                        elif (
                             staging_strategy is not None
                             and not self.is_mla_backend
                             and not self.is_hybrid_mla_backend
@@ -1724,8 +1803,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                                 packer=packer,
                             )
 
-                        # One rank per decode slot writes the aux row.
-                        if self._is_aux_writer(
+                        # A page route has one sender even when the standard TP
+                        # head mapping would select a different auxiliary writer.
+                        if peer.page_transfer is not None or self._is_aux_writer(
                             dst_tp_rank=peer.layout.tp_rank,
                             dst_attn_tp_size=peer.layout.attn_tp_size,
                         ):
@@ -1903,6 +1983,12 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     f"NIXL DSA KV format mismatch: prefill={src_format}, decode={dst_format}"
                 )
             is_mla = self.is_mla_backend or self.is_hybrid_mla_backend
+            if layout.dcp_interleave != 1:
+                return None
+            if self.dcp_size > 1 and self.kv_args.dcp_interleave != 1:
+                raise ValueError(
+                    "Page-interleaved prefill cannot serve a token-interleaved decode"
+                )
             if not self.requires_dcp_relayout(layout.dcp_size, layout.dcp_rank) and (
                 is_mla or self.attn_tp_size == layout.attn_tp_size
             ):
@@ -1950,7 +2036,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
     def _import_peer(self, registration: KVArgsRegisterInfo) -> NixlPeer:
         layout = registration.layout
-        if self.requires_dcp_relayout(layout.dcp_size, layout.dcp_rank):
+        if layout.dcp_interleave == 1 and self.requires_dcp_relayout(
+            layout.dcp_size, layout.dcp_rank
+        ):
             self._init_dcp_pack_buffers_once(layout.dcp_size)
         remote = self.transport.import_buffers(
             registration.desc, registration.export_keys
@@ -2292,6 +2380,42 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             src_keys=self._local_keys.kv,
             dst_keys=peer.keys.kv,
         )
+
+    def _send_dcp_pages(
+        self, peer: NixlPeer, req: TransferInfo, chunk: TransferKVChunk
+    ) -> None:
+        plan = peer.page_transfer
+        if chunk.num_kv_tokens is None:
+            raise ValueError("PD DCP transfer requires num_kv_tokens")
+        src, dst = plan.pages(
+            chunk.prefill_kv_indices,
+            req.dst_kv_indices,
+            src_page_offset=chunk.index_slice.start or 0,
+            decode_prefix_len=req.decode_prefix_len or 0,
+            num_kv_tokens=chunk.num_kv_tokens,
+        )
+        # All chunks of a room run on one worker. Count each destination's
+        # selected pages, including partial final stripes and head slices.
+        record = chunk.send_record
+        if record.page_transfer_bytes is None:
+            record.page_transfer_bytes = 0
+        if not len(src):
+            return
+        # A head-major source page contains head_slices contiguous decode pages.
+        src_indices = src.astype(np.int64) * plan.head_slices + plan.head_slice
+        indices = peer.dcp_dst_region_indices
+        widths = [peer.layout.kv_item_lens[j] for j in indices]
+        self._transfer_copies(
+            peer,
+            _dcp_entry_copies(
+                sources=[(key, 0) for key in self._local_keys.kv],
+                dst_keys=[peer.keys.kv[j] for j in indices],
+                token_bytes=widths,
+                src_token_indices=src_indices,
+                dst_token_indices=dst.astype(np.int64),
+            ),
+        )
+        record.page_transfer_bytes += len(src) * sum(widths)
 
     def _send_kvcache_dcp_windows(
         self,
@@ -3727,6 +3851,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 state_layer_ids=[list(ids) for ids in kv_args.state_layer_ids],
                 dcp_size=self.dcp_size,
                 dcp_rank=self.dcp_rank,
+                dcp_interleave=kv_args.dcp_interleave if self.dcp_size > 1 else 1,
                 draft_rows_dcp_collapsed=kv_args.draft_rows_dcp_collapsed,
                 staging_total_size=staging_total_size,
                 kv_mem_kinds=[
@@ -3798,6 +3923,14 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
 
 class NixlKVSender(CommonKVSender):
+    def get_transfer_metric(self) -> KVTransferMetric:
+        # Page routes can partition the KV among multiple bootstrap peers.
+        record = (self.kv_mgr._send_records or {}).get(self.bootstrap_room)
+        if record is not None and record.page_transfer_bytes is not None:
+            self._transfer_metric.transfer_total_bytes = record.page_transfer_bytes
+            return self._transfer_metric
+        return super().get_transfer_metric()
+
     @property
     def supports_host_tensor_indices(self) -> bool:
         # Enable only for the whole-entry path; other layouts may inspect or

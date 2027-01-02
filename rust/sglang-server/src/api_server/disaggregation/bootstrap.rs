@@ -51,6 +51,12 @@ struct PrefillServerInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     transport_vers: Option<Vec<[u16; 2]>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    dcp_layout: Option<[i64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kv_storage_dtype: Option<String>,
+    enable_kv_cache_sharding: bool,
+    enable_cp_tp_group_sharing: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     kv_layout: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dsv41_spec_layout: Option<serde_json::Value>,
@@ -141,6 +147,10 @@ struct Topology {
     header_vers: Option<Vec<u16>>,
     /// Inclusive `[min, max]` `Transport Ver` under each `header_vers` entry.
     transport_vers: Option<Vec<[u16; 2]>>,
+    dcp_layout: Option<[i64; 2]>,
+    kv_storage_dtype: Option<String>,
+    enable_kv_cache_sharding: bool,
+    enable_cp_tp_group_sharing: bool,
     kv_layout: Option<String>,
     dsv41_spec_layout: Option<serde_json::Value>,
     spec_kv_layout: Option<serde_json::Value>,
@@ -247,6 +257,12 @@ struct Route {
     header_vers: Option<Vec<u16>>,
     #[serde(default)]
     transport_vers: Option<Vec<[u16; 2]>>,
+    dcp_layout: Option<[i64; 2]>,
+    kv_storage_dtype: Option<String>,
+    #[serde(default)]
+    enable_kv_cache_sharding: bool,
+    #[serde(default)]
+    enable_cp_tp_group_sharing: bool,
     #[serde(default)]
     kv_layout: Option<String>,
     #[serde(default)]
@@ -288,6 +304,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
     // Copy-on-write update. `rcu` may re-run the closure under write
     // contention, so it only reads `body` and clones what it stores.
     let mut wire_mismatch = false;
+    let mut dcp_mismatch = false;
     let mut layout_mismatch = false;
     let mut spec_mismatch = false;
     let mut watermark_mismatch = false;
@@ -301,6 +318,11 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
             && (topo.transfer_backend != body.transfer_backend
                 || topo.header_vers != body.header_vers
                 || topo.transport_vers != body.transport_vers);
+        dcp_mismatch = topo.registered_count > 0
+            && (topo.dcp_layout != body.dcp_layout
+                || topo.kv_storage_dtype != body.kv_storage_dtype
+                || topo.enable_kv_cache_sharding != body.enable_kv_cache_sharding
+                || topo.enable_cp_tp_group_sharing != body.enable_cp_tp_group_sharing);
         layout_mismatch =
             topo.registered_count > 0 && topo.dsv41_spec_layout != body.dsv41_spec_layout;
         spec_mismatch = topo.spec_kv_layout.is_some()
@@ -317,6 +339,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         policy_mismatch = topo.registered_count > 0
             && topo.decode_allocation_policy.as_deref().unwrap_or("early") != policy;
         if wire_mismatch
+            || dcp_mismatch
             || layout_mismatch
             || spec_mismatch
             || state_wire_mismatch
@@ -330,6 +353,10 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         topo.transfer_backend = body.transfer_backend.clone();
         topo.header_vers = body.header_vers.clone();
         topo.transport_vers = body.transport_vers.clone();
+        topo.dcp_layout = body.dcp_layout;
+        topo.kv_storage_dtype = body.kv_storage_dtype.clone();
+        topo.enable_kv_cache_sharding = body.enable_kv_cache_sharding;
+        topo.enable_cp_tp_group_sharing = body.enable_cp_tp_group_sharing;
         topo.dsv41_spec_layout = body.dsv41_spec_layout.clone();
         if topo.spec_kv_layout.is_none() {
             topo.spec_kv_layout = body.spec_kv_layout.clone();
@@ -378,6 +405,12 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         return json_error(
             StatusCode::BAD_REQUEST,
             "Transfer backend or PD versions differ across prefill ranks",
+        );
+    }
+    if dcp_mismatch {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "DCP layout differs across prefill ranks",
         );
     }
     if layout_mismatch {
@@ -474,6 +507,10 @@ async fn route_get(
             transfer_backend: topo.transfer_backend.clone(),
             header_vers: topo.header_vers.clone(),
             transport_vers: topo.transport_vers.clone(),
+            dcp_layout: topo.dcp_layout,
+            kv_storage_dtype: topo.kv_storage_dtype.clone(),
+            enable_kv_cache_sharding: topo.enable_kv_cache_sharding,
+            enable_cp_tp_group_sharing: topo.enable_cp_tp_group_sharing,
             kv_layout: topo.kv_layout.clone(),
             dsv41_spec_layout: topo.dsv41_spec_layout.clone(),
             spec_kv_layout: topo.spec_kv_layout.clone(),
@@ -743,6 +780,8 @@ mod tests {
                 "header_vers": [0], "transport_vers": [[0, 0]],
                 "follow_bootstrap_room": true,
                 "enable_dsa_cache_layer_split": false,
+                "enable_cp_tp_group_sharing": false,
+                "enable_kv_cache_sharding": false,
                 "stores_to_linker": false,
                 "prefill_http_port": 30000,
                 "decode_allocation_policy": "early",
@@ -771,6 +810,32 @@ mod tests {
             None,
         );
         assert_eq!(status, 404);
+    }
+
+    #[test]
+    fn dcp_page_admission_round_trip_and_rank_mismatch() {
+        let (_rt, addr) = start_on_free_port();
+        let fields = serde_json::json!({
+            "transfer_backend": "nixl", "dcp_layout": [1, 1],
+            "kv_storage_dtype": "torch.float16",
+            "enable_kv_cache_sharding": true, "enable_cp_tp_group_sharing": true,
+        });
+        let body = put_route(fields.clone());
+        assert_eq!(request(addr, "PUT", "/route", Some(&body)).0, 200);
+        for key in [
+            "kv_storage_dtype",
+            "enable_kv_cache_sharding",
+            "enable_cp_tp_group_sharing",
+        ] {
+            let mut incompatible = fields.clone();
+            incompatible.as_object_mut().unwrap().remove(key);
+            let body = put_route(incompatible);
+            assert_eq!(request(addr, "PUT", "/route", Some(&body)).0, 400);
+        }
+        let info = sentinel_info(addr);
+        for (key, value) in fields.as_object().unwrap() {
+            assert_eq!(&info[key.as_str()], value);
+        }
     }
 
     #[test]

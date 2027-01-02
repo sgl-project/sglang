@@ -4,7 +4,7 @@ metatags:
     description: "Shard MLA KV cache by token position across ranks to grow decode context capacity, then merge partial attention with an exact LSE reduction."
 ---
 
-Decode context parallelism (DCP) stripes a request's MLA KV cache across ranks in an existing tensor-parallel group. With DCP size `c`, rank `r` owns position `p` when `p mod c = r`, so each rank stores and reads roughly `1/c` of the cache.
+Decode context parallelism (DCP) stripes a request's MLA KV cache across ranks in an existing tensor-parallel group. With the default token interleave and DCP size `c`, rank `r` owns position `p` when `p mod c = r`, so each rank stores and reads roughly `1/c` of the cache.
 
 Local attention then sees only part of the context. The MLA path returns a partial output and log-sum-exp (LSE), exchanges both in one packed all-to-all, and merges them exactly. DCP complements TP and [attention data parallelism (DPA)](/docs/advanced_features/dp_dpa_router_guide) rather than replacing them. The primary path is absorbed MLA decode and static target verification. `dcp_size=1` retains existing non-DCP behavior.
 
@@ -22,15 +22,11 @@ On Kimi K3, DCP applies only to MLA layers. Request-indexed KDA state is unchang
 A DCP group must fit inside one attention-TP group and one attention-DP replica:
 
 ```text Topology
-attn_tp_size = tp_size / attn_dp_size
+attn_tp_size = tp_size / (attn_dp_size * attn_cp_size)
 attn_tp_size % dcp_size == 0
 ```
 
 For example, `TP=64, attention DP=4, DCP=16` creates four valid 16-rank attention replicas. `DCP=32` would cross replica boundaries and is invalid.
-
-<Warning>
-Startup currently checks only `tp_size % dcp_size == 0`, not the stronger condition above. Until that check is fixed, DPA+DCP deployments must enforce containment when choosing the topology.
-</Warning>
 
 MLA decode on DeepSeek-V3.1 with DCP 8 inside TP 8:
 
@@ -169,15 +165,36 @@ Draft steps use the same backend against the replicated draft cache, so they ski
 
 ### DCP × PD disaggregation
 
-A dense prefill page cannot be copied directly into striped decode storage. The PD sender uses the decode rank's DCP metadata to select and pack the right rows. See [PD disaggregation](/docs/advanced_features/pd_disaggregation) for the transfer engines.
+The default token interleave splits a dense prefill page across decode ranks. The PD sender uses the decode rank's DCP metadata to select and pack the right rows. See [PD disaggregation](/docs/advanced_features/pd_disaggregation) for the transfer engines.
 
 - Equal DCP sizes require matching DCP ranks and use the existing page path.
 - DCP1 prefill to DCP decode uses token relayout for MLA and hybrid-MLA pools.
-- All other DCP-size transitions are rejected.
+- Other transitions are unsupported for token interleaving.
 
 The plan includes the exact token count, so stale rows do not leak out of a partial final page. Mooncake and NIXL use the same plan. KDA state keeps its attention-TP mapping and bypasses DCP filtering.
 
 This composition requires Mooncake or NIXL, matching physical page size and KV dtype, and prefill attention CP `1`. Decode radix cache and HiCache are not supported here.
+
+#### Whole-page transfers with NIXL
+
+A pool that assigns consecutive physical pages to successive DCP ranks can set
+`KVCache.dcp_interleave` to its physical `page_size` (greater than one).
+The attention implementation must use the same placement. For page size
+`P` and degree `D`, rank `j % D` owns logical page `j` at local ordinal
+`j // D`. SRT selects the actual page IDs from each request's page tables.
+
+- A dense prefill can send pages directly to a page-striped decode. For MHA
+  each decode DCP group must share a KV head. A source with multiple KV heads
+  per page must declare `kv_head_major = True` for contiguous head slicing.
+- A page-striped prefill can send to an equal or larger DCP degree when the
+  number of DCP groups per attention replica stays fixed. The decode degree
+  must be an integer multiple of the prefill degree. With DCP 2 to 4, prefill
+  rank 0 supplies decode ranks 0 and 2, and rank 1 supplies ranks 1 and 3.
+
+Both peers need NIXL transport version 3, matching physical page sizes, KV
+formats and dtypes. This path transfers unstaged target KV only. It does not
+transfer recurrent state or draft KV. The existing token path remains the
+default and supports older peers.
 
 ### DCP × HiCache L2
 

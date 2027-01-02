@@ -487,7 +487,7 @@ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
                 polls[i] = int(KVPoll.Transferring)
 
 
-def kv_layout_signature(kv_args: KVArgs) -> int:
+def kv_layout_signature(kv_args: KVArgs, *, dcp_size: int = 1) -> int:
     """Identify the KV layout a checksum digests.
 
     Two sides can compare digests only if they cover the same bytes. A prefill
@@ -509,6 +509,10 @@ def kv_layout_signature(kv_args: KVArgs) -> int:
         [list(lens) for lens in kv_args.state_item_lens],
         list(getattr(kv_args, "state_window_tails", None) or ()),
     )
+    # Equal page widths can cover different sets of pages. Keep dense and
+    # legacy token-striped signatures unchanged for mixed-version peers.
+    if dcp_size > 1 and kv_args.dcp_interleave > 1:
+        layout += (dcp_size, kv_args.dcp_interleave)
     raw = hashlib.blake2b(repr(layout).encode(), digest_size=8).digest()
     return int.from_bytes(raw, "big") >> 1 | 1
 
@@ -2387,9 +2391,12 @@ def get_spec_kv_layout(kv_args: KVArgs) -> Optional[dict]:
 def get_pd_kv_layout(token_to_kv_pool) -> Optional[str]:
     """The KV byte layout both PD roles must share, for pools that have more than one."""
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+    from sglang.srt.mem_cache.memory_pool import KVCache
 
     if isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool):
         return token_to_kv_pool.pd_kv_layout()
+    if isinstance(token_to_kv_pool, KVCache) and token_to_kv_pool.kv_head_major:
+        return "head_major"
     return None
 
 

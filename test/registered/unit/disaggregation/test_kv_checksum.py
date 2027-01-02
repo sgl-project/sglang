@@ -120,7 +120,7 @@ class TestMetadataBuffers(unittest.TestCase):
 
 class TestKvLayoutSignature(unittest.TestCase):
     def test_tracks_layout_and_is_never_zero(self):
-        def make(**kw):
+        def make(*, dcp_size=1, **kw):
             base = dict(
                 page_size=1,
                 kv_cache_dtype_str="bf16",
@@ -131,7 +131,7 @@ class TestKvLayoutSignature(unittest.TestCase):
                 state_item_lens=[[32]],
             )
             base.update(kw)
-            return kv_layout_signature(SimpleNamespace(**base))
+            return kv_layout_signature(SimpleNamespace(**base), dcp_size=dcp_size)
 
         same = make()
         self.assertNotEqual(same, 0)
@@ -141,6 +141,11 @@ class TestKvLayoutSignature(unittest.TestCase):
         # A layer-sharded or PP prefill owns fewer buffers.
         self.assertNotEqual(same, make(kv_item_lens=[64]))
         self.assertNotEqual(same, make(page_size=16))
+        # A dense sender digests both pages while each DCP rank sees only one.
+        striped = make(page_size=16, dcp_size=2, dcp_interleave=16)
+        self.assertNotEqual(striped, make(page_size=16))
+        self.assertNotEqual(striped, make(page_size=16, dcp_size=4, dcp_interleave=16))
+        self.assertEqual(striped, make(page_size=16, dcp_size=2, dcp_interleave=16))
         self.assertNotEqual(same, make(state_item_lens=[[16]]))
         # Same byte sizes, other bytes: another dtype of the same width, or
         # another page layout of the same pool.

@@ -77,7 +77,7 @@ from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
 from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
 from sglang.srt.disaggregation.mooncake.wire import v1 as mooncake_v1
 from sglang.srt.disaggregation.nixl import conn as nixl_conn
-from sglang.srt.disaggregation.nixl.conn import NixlKVManager
+from sglang.srt.disaggregation.nixl.conn import NixlKVManager, NixlKVSender
 from sglang.srt.disaggregation.nixl.peer_info import (
     KVArgsRegisterInfo as NixlKVArgsRegisterInfo,
 )
@@ -4346,6 +4346,172 @@ class TestNixlWireHv1Tv1(_RegistrationWireTests, CustomTestCase):
                     None if version == self.HV1_TV1 else manager.kv_args.dsa_kv_format,
                 )
 
+    def test_page_routes_count_stripe_owners_in_each_attention_group(self):
+        """A contiguous TP split would pair decode rank 1 with the wrong prefill rank."""
+        manager = self._prefill_manager()
+        manager.attn_tp_size = 8
+        manager.attn_cp_size, manager.attn_cp_rank = 1, 0
+        manager.pp_rank = 0
+        manager.dcp_size = 4
+        manager.kv_layout = None
+        manager.kv_args.dcp_interleave = 16
+        manager.kv_args.kv_storage_dtype = "torch.bfloat16"
+        manager.kv_args.state_types = []
+        manager.kv_args.num_draft_entries = 0
+        info = PrefillServerInfo(
+            attn_tp_size=4,
+            attn_cp_size=1,
+            dp_size=1,
+            pp_size=1,
+            page_size=16,
+            kv_cache_dtype="bfloat16",
+            follow_bootstrap_room=True,
+            transfer_backend="nixl",
+            transport_ver=3,
+            dcp_layout=(2, 16),
+            kv_storage_dtype="torch.bfloat16",
+        )
+        sources = []
+        for rank in range(8):
+            manager.kv_args.engine_rank = rank
+            manager._resolve_rank_mapping(
+                info, page_route=manager._dcp_page_route(info)
+            )
+            sources.extend(info.target_tp_ranks)
+            self.assertEqual(info.required_prefill_response_num, 1)
+            self.assertEqual(info.required_dst_info_num, 2)
+        self.assertEqual(sources, [0, 1, 0, 1, 2, 3, 2, 3])
+        for invalid in (None, (2, 1), (2, 8), (4, 16)):
+            info.dcp_layout = invalid
+            with self.assertRaises(ValueError):
+                manager._dcp_page_route(info)
+
+    def test_page_stripe_writes_only_its_head_slice(self):
+        """One decode rank owns the odd pages of the second of two KV heads."""
+        prefill = self._prefill_manager()
+        prefill.attn_tp_size = 1
+        prefill.kv_args = SimpleNamespace(
+            engine_rank=0,
+            page_size=4,
+            dcp_interleave=1,
+            state_types=[],
+            num_draft_entries=0,
+            kv_layer_ids=[0],
+            kv_item_lens=[8],
+            total_kv_head_num=2,
+            kv_layout="head_major",
+        )
+        memory = np.zeros(256, dtype=np.uint8)
+        memory[:64] = np.arange(64)
+        attach_nixl_transport(
+            prefill,
+            _MemcpyNixlAgent(memory),
+            kv=[0],
+            peers=("decode",),
+            peer_kv=[128],
+            peer_layout=nixl_peer_layout(
+                attn_tp_size=4,
+                tp_rank=3,
+                dcp_size=2,
+                dcp_rank=1,
+                dcp_interleave=4,
+                kv_layer_ids=[0],
+                kv_item_lens=[4],
+            ),
+        )
+        peer = prefill._prepare_payload_xfer(prefill._peers["decode"])
+        chunk = TransferKVChunk(
+            room=1,
+            prefill_kv_indices=np.array([3, 6, 2], dtype=np.int32),
+            index_slice=slice(0, 3),
+            num_kv_tokens=11,
+            send_record=prefill.send_record(1),
+            prefill_aux_index=0,
+            state_indices=None,
+            is_last_chunk=True,
+        )
+        req = SimpleNamespace(dst_kv_indices=np.array([5, 1]), decode_prefix_len=0)
+        prefill._send_dcp_pages(peer, req, chunk)
+        expected = np.zeros(128, dtype=np.uint8)
+        self.assertEqual(chunk.send_record.page_transfer_bytes, 4)
+        expected[20:24] = [52, 53, 54, 55]
+        np.testing.assert_array_equal(memory[128:], expected)
+
+    def test_striped_mla_counts_only_transferred_pages(self):
+        """DCP 2 to 4 splits a sender's pages across two bootstrap peers."""
+        prefill = self._prefill_manager()
+        prefill.is_mla_backend = True
+        prefill.attn_tp_size = prefill.dcp_size = 2
+        prefill.dcp_rank = 1
+        prefill.kv_args = SimpleNamespace(
+            engine_rank=1,
+            page_size=4,
+            dcp_interleave=4,
+            state_types=[],
+            num_draft_entries=0,
+            kv_layer_ids=[0],
+            kv_item_lens=[4],
+        )
+        prefill.is_dummy_cp_rank = False
+        prefill.update_status = Mock()
+        with get_context().override_server_args(dp_size=1, enable_trace=False):
+            sender = NixlKVSender(prefill, "unused", 1)
+        prefill.resolve_kv_replica_factor(
+            {"decode": SimpleNamespace(required_dst_info_num=2)}
+        )
+        # The last virtual page contains a stripe for rank 0 only.
+        chunk = TransferKVChunk(
+            room=1,
+            prefill_kv_indices=np.array([3, 6, 2], dtype=np.int32),
+            index_slice=slice(0, 3),
+            num_kv_tokens=17,
+            prefill_aux_index=0,
+            state_indices=None,
+            is_last_chunk=True,
+            send_record=prefill.send_record(1),
+        )
+        memory = np.arange(256, dtype=np.uint8)
+        for rank, page in [(1, 3), (3, 6)]:
+            attach_nixl_transport(
+                prefill,
+                _MemcpyNixlAgent(memory),
+                kv=[0],
+                peers=("decode",),
+                peer_kv=[128],
+                peer_layout=nixl_peer_layout(
+                    attn_tp_size=4,
+                    tp_rank=rank,
+                    dcp_size=4,
+                    dcp_rank=rank,
+                    dcp_interleave=4,
+                    kv_layer_ids=[0],
+                    kv_item_lens=[4],
+                ),
+            )
+            peer = prefill._prepare_payload_xfer(prefill._peers["decode"])
+            req = SimpleNamespace(dst_kv_indices=np.array([rank]), decode_prefix_len=0)
+            prefill._send_dcp_pages(peer, req, chunk)
+            offset = 128 + 4 * rank
+            np.testing.assert_array_equal(
+                memory[offset : offset + 4], memory[4 * page : 4 * page + 4]
+            )
+        self.assertEqual(sender.get_transfer_metric().transfer_total_bytes, 8)
+
+    def test_page_interleave_cannot_silently_downgrade_to_token_striping(self):
+        """An older export cannot tell the sender which rank owns a whole page."""
+        manager = self._manager()
+        manager.kv_args.dcp_interleave = manager.kv_args.page_size
+        manager.dcp_size = 2
+        manager.dcp_rank = 1
+        for version in (LEGACY_WIRE, self.HV1_TV1, WireVersion(1, 2)):
+            with self.assertRaisesRegex(ValueError, "Page-interleaved DCP"):
+                manager.build_registration_frames(version=version)
+        frames = manager.build_registration_frames(version=WireVersion(1, 3))
+        layout = manager._parse_prefill_inbound(frames).layout
+        self.assertEqual(
+            (layout.dcp_size, layout.dcp_rank, layout.dcp_interleave), (2, 1, 16)
+        )
+
     def _assert_kv_destination(self, prefill, peer, key, base):
         self.assertEqual(peer.remote.bases[key], base)
         layout = peer.kv_xfer_segments[0].dst_layout
@@ -4629,7 +4795,11 @@ class TestNixlWireHv1Tv1(_RegistrationWireTests, CustomTestCase):
         export. Change either with a new Transport Ver."""
         self.assertEqual(
             NixlKVManager.wire_bodies,
-            {**common_v1.shared_bodies(1), **common_v1.shared_bodies(2)},
+            {
+                **common_v1.shared_bodies(1),
+                **common_v1.shared_bodies(2),
+                **common_v1.shared_bodies(3),
+            },
         )
         self.assertEqual(
             {

@@ -79,6 +79,8 @@ class KVArgs:
     kv_item_lens: List[int]
     kv_layer_ids: List[int]
     kv_cache_dtype_str: str
+    # Resolved dtype of the KV values even when the launch label is "auto".
+    kv_storage_dtype: Optional[str] = None
     # KV byte layout both PD roles must share; None for pools with only one.
     kv_layout: Optional[str] = None
     # Target DSA latent row encoding, independent of padding between host pages.
@@ -144,6 +146,7 @@ class KVArgs:
     # sliding-window; 0 sends all pages.
     draft_window_pages: int = 0
     page_size: int
+    dcp_interleave: int = 1
     draft_rows_dcp_collapsed: bool = False
     draft_kv_ring_paged: bool = False
     # Per-rank KV heads of a paged draft KV ring; 0 without one.

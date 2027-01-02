@@ -6,6 +6,7 @@ from typing import List, Optional, Tuple
 
 import msgspec
 
+from sglang.srt.disaggregation.common.dcp.pages import DCPPageTransfer
 from sglang.srt.disaggregation.common.peer import Peer, PeerLayout
 from sglang.srt.disaggregation.nixl.buffers import BufferKeys
 from sglang.srt.disaggregation.nixl.transport import NixlRemoteBuffers
@@ -51,3 +52,4 @@ class NixlPeer(Peer, frozen=True, eq=False):
     kv_xfer_segments: Optional[List[KVXferPreparedSegment]] = None
     slice_dst: Optional[SliceDstGeometry] = None
     state_layout_rejection: Optional[str] = None
+    page_transfer: Optional[DCPPageTransfer] = None

@@ -27,6 +27,7 @@ class PeerLayout(msgspec.Struct, frozen=True):
     state_layer_ids: List[List[int]]
     dcp_size: int = 1
     dcp_rank: int = 0
+    dcp_interleave: int = 1
     draft_rows_dcp_collapsed: bool = False
     kv_item_lens: List[int] = []
     aux_item_lens: Optional[List[int]] = None

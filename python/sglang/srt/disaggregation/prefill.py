@@ -738,7 +738,9 @@ class PrefillBootstrapQueue:
         self.kv_checksum_signature = 0
         if get_disagg().disaggregation_enable_kv_checksum:
             kv_args = self.kv_manager.kv_args
-            self.kv_checksum_signature = kv_layout_signature(kv_args)
+            self.kv_checksum_signature = kv_layout_signature(
+                kv_args, dcp_size=get_parallel().attn_dcp_size
+            )
             self.scheduler.kv_checksum_computer = KvChecksumComputer.for_kv_args(
                 kv_args, torch.device(f"cuda:{get_device().gpu_id}")
             )
@@ -759,9 +761,9 @@ class PrefillBootstrapQueue:
             if self.scheduler.rust_server is not None
             else None
         )
-        kv_args.kv_cache_dtype_str = (
-            self.scheduler.tp_worker.model_runner.kv_cache_dtype_str
-        )
+        runner = self.scheduler.tp_worker.model_runner
+        kv_args.kv_cache_dtype_str = runner.kv_cache_dtype_str
+        kv_args.kv_storage_dtype = str(runner.kv_cache_dtype)
         kv_args.kv_layout = get_pd_kv_layout(self.token_to_kv_pool)
         layer_shard_enabled = getattr(
             self.token_to_kv_pool, "layer_shard_enabled", False
@@ -861,6 +863,7 @@ class PrefillBootstrapQueue:
             draft_window_pages=draft_window_pages,
         )
         kv_args.page_size = self.token_to_kv_pool.page_size
+        kv_args.dcp_interleave = self.token_to_kv_pool.dcp_interleave
 
         kv_args.aux_data_ptrs, kv_args.aux_data_lens, kv_args.aux_item_lens = (
             self.metadata_buffers.get_buf_infos()
