@@ -167,13 +167,16 @@ _MODELOPT_CHECKPOINTS = [
 ]
 
 
-def _engine_load_config(weight_cache_mode: str) -> LoadConfig:
+def _engine_load_config(
+    weight_cache_mode: str, load_format="auto", **extra_kwargs
+) -> LoadConfig:
     """The engine's LoadConfig once ModelRunner has switched it onto the weight
     cache."""
     load_config = LoadConfig(
-        load_format="auto",
+        load_format=load_format,
         weight_cache_mode=weight_cache_mode,
         weight_cache_socket="/nonexistent/sglang_weight_cache.sock",
+        **extra_kwargs,
     )
     with mock.patch.object(
         load_model_utils,
@@ -182,6 +185,72 @@ def _engine_load_config(weight_cache_mode: str) -> LoadConfig:
     ):
         load_model_utils.maybe_enable_ipc_weight_cache(load_config=load_config)
     return load_config
+
+
+class TestShardFallback(_CheckpointCase):
+    def test_client_miss_uses_shard_loader(self):
+        """An absent daemon must not send sharded or remote weights to the default loader."""
+        model_config = ModelConfig(model_path=self.checkpoint("bf16", dict(_LLAMA)))
+        for fmt, expected in (
+            (LoadFormat.SHARDED_STATE, loader_mod.ShardedStateLoader),
+            (LoadFormat.PRESHARDED, loader_mod.PreshardedModelLoader),
+            (LoadFormat.RUNAI_STREAMER, loader_mod.RunaiModelStreamerLoader),
+        ):
+            with self.subTest(fmt=fmt):
+                sentinel = torch.nn.Identity()
+                config = _engine_load_config("client", fmt)
+                client = loader_mod.get_model_loader(config, model_config)
+                self.assertIsInstance(client, WeightSnapshotLoader)
+                with (
+                    mock.patch.object(expected, "load_model", return_value=sentinel),
+                    mock.patch.object(
+                        loader_mod.DefaultModelLoader,
+                        "load_model",
+                        side_effect=AssertionError("unexpected default loader"),
+                    ),
+                ):
+                    result = client.load_model(
+                        model_config=model_config, device_config=DeviceConfig("cpu")
+                    )
+                self.assertIs(result, sentinel)
+                self.assertEqual(config.load_format, LoadFormat.IPC_CACHE)
+                self.assertEqual(config.fallback_load_format, fmt)
+
+        with self.subTest(fmt=LoadFormat.REMOTE_INSTANCE):
+            sentinel = torch.nn.Identity()
+            config = _engine_load_config(
+                "client",
+                LoadFormat.REMOTE_INSTANCE,
+                remote_instance_weight_loader_backend="nccl",
+            )
+            client = loader_mod.get_model_loader(config, model_config)
+            self.assertIsInstance(client, WeightSnapshotLoader)
+            seen = []
+
+            def _capture_remote_load(loader, *, model_config, device_config):
+                seen.append(loader.load_config)
+                return sentinel
+
+            with (
+                mock.patch.object(
+                    loader_mod.RemoteInstanceModelLoader,
+                    "load_model",
+                    _capture_remote_load,
+                ),
+                mock.patch.object(
+                    loader_mod.DefaultModelLoader,
+                    "load_model",
+                    side_effect=AssertionError("unexpected default loader"),
+                ),
+            ):
+                result = client.load_model(
+                    model_config=model_config, device_config=DeviceConfig("cpu")
+                )
+            self.assertIs(result, sentinel)
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(seen[0].load_format, LoadFormat.REMOTE_INSTANCE)
+            self.assertEqual(seen[0].fallback_load_format, LoadFormat.AUTO)
+            self.assertEqual(seen[0].remote_instance_weight_loader_backend, "nccl")
 
 
 class TestModelOptCheckpointLoader(_CheckpointCase):
