@@ -127,3 +127,17 @@ Inkling-2-Mini runs on a 4-chip TPU7x slice (one host, 8 TensorCores) as one TP8
 Select **TPU7x** and **DSpark** above for the command. It sets only what Inkling-2-Mini needs; everything else is left at its default. The DSpark draft is bundled in the checkpoint.
 
 The DSpark command was verified with GSM8K and an image-input check; AIME26 and GPQA Diamond were also run with the tuned flags of the Inkling-2-Small recipe `recipe/configs/inkling2/server.py`. The **Balanced** recipe, the same command without speculative decoding, has not been run end to end. Not yet run on TPU7x: contexts above 131072 tokens, the **Loop Passes** and **Loop KV Cache** options, PD disaggregation, and HiCache.
+
+<a id="quark" />
+
+## 4. Quark-quantized checkpoints on AMD GPUs
+
+Inkling-2-Mini checkpoints quantized by [AMD Quark](https://quark.docs.amd.com/) with packed weights (`"quant_method": "quark"` in `config.json`) are served natively on MI355X (gfx950). Only the routed experts are quantized, and their weights stay packed in GPU memory. The method is read from `config.json`, so no `--quantization` flag is needed. UINT4-AWQ experts run on the split-K expert GEMM of the native Inkling-2 HIP path, which decodes the 4-bit weights and zero points per tile; MXFP4 experts run on aiter's fused MoE kernel, with MXFP4 activations or, in W4A8 exports, MXFP8 activations. An export may keep the native release's MXFP8 experts in some layers, with one `layer_quant_config` entry per layer; those layers run the native MXFP8 experts.
+
+| Export | Routed experts | Expert kernel | Weights in GPU memory |
+| --- | --- | --- | --- |
+| UINT4-AWQ | uint4, one scale and zero point per 128 weights; BF16 activations (W4A16) | Inkling-2 split-K expert GEMM, 4-bit weights decoded per tile, BF16 compute | 15.9 GiB |
+| MXFP4 | MXFP4, one E8M0 scale per 32 weights; activations quantized to MXFP4 (W4A4) | aiter fused MoE, FP4 weights and FP4 activations | 16.1 GiB |
+| MXFP4-MXFP8 (W4A8) | layers 0-19: MXFP4 as above, activations quantized to MXFP8 E4M3 with one E8M0 scale per 32 values; layers 20-23: the native release's MXFP8 experts | layers 0-19: aiter fused MoE, FP4 weights and FP8 activations; layers 20-23: the native Inkling-2 HIP expert path | 17.9 GiB |
+
+The native release (NVFP4 / MXFP8 experts) takes 18.3 GiB. To launch, select **MI355X** and **Balanced** above, replace the model path with the export directory and, on one GPU, use `--tp 1 --ep 1`. Keep `--ep` equal to `--tp`: the packed experts cannot be split by tensor parallelism. MXFP4 experts need MI350X / MI355X (gfx950); the server refuses them on other GPUs. W4A8 experts also need aiter 0.1.31 or newer: in older aiter the FP8 x FP4 MoE kernel corrupts some outputs at 256 to 1,024 tokens per batch, so the server refuses it at load. UINT4-AWQ also runs on MI300X / MI325X (gfx942) and, with an `sgl-kernel` built for gfx1151, on Strix Halo. `--enable-deterministic-inference` is refused for MXFP4 experts, because aiter accumulates them with atomic adds; UINT4-AWQ accepts it. Not supported: a quantized KV cache, and `POST /update_weights_from_disk` with MXFP4 experts.
