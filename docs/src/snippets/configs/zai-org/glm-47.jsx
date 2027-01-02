@@ -130,10 +130,10 @@ export const config = (() => {
         cmd += ` \\\n  --context-length 8192 \\\n  --mem-fraction-static 0.9`;
       }
       if (strategyArray.includes('dp')) {
-        cmd += ` \\\n  --attn-dp-size 8`;
+        cmd += ` \\\n  --attn-dp-size ${tpValue}`;
       }
       if (strategyArray.includes('ep')) {
-        cmd += ` \\\n  --ep 8`;
+        cmd += ` \\\n  --ep ${tpValue}`;
       }
     } else {
       // NVIDIA (B200 / GB200 / H200): TP follows the "Number of GPUs" selector,
