@@ -34,6 +34,7 @@ from sglang.srt.managers.data_parallel_controller import (
     DataParallelController,
     DPBudget,
     LoadBalanceMethod,
+    _node_round_robin_order,
 )
 from sglang.srt.managers.io_struct import (
     AbortReq,
@@ -91,6 +92,8 @@ def _make_controller(
     ctl._active_count_cache = num_dp_ranks
     ctl._draining_slots = set()
     ctl.load_balance_method = LoadBalanceMethod.ROUND_ROBIN
+    ctl._node_order = None
+    ctl._active_node_order = None
     ctl.round_robin_counter = 0
     ctl.health_round_robin_counter = 0
     ctl.dp_budget = DPBudget(num_dp_ranks=num_dp_ranks)
@@ -593,6 +596,46 @@ class TestDPBudgetUpdateBudget(CustomTestCase):
 
 
 class TestRoundRobinScheduler(CustomTestCase):
+    def test_node_round_robin_covers_nodes_then_local_ranks(self):
+        """Each group reaches every node, rotating which node goes first.
+        A full cycle visits each worker once, even after a worker rejoins."""
+        ctl = _make_controller(num_dp_ranks=6)
+        ctl._node_order = _node_round_robin_order(6, nnodes=3)
+        ctl._active_node_order = ctl._node_order
+        received = []
+
+        def dispatch(count):
+            received.clear()
+            for _ in range(count):
+                ctl.round_robin_scheduler(_req())
+            return list(received)
+
+        for rank, worker in enumerate(ctl.workers):
+            worker.send_pyobj.side_effect = lambda req, r=rank, **kw: received.append(r)
+
+        self.assertEqual(dispatch(6), [0, 2, 4, 3, 5, 1])
+        ctl.update_active_ranks(
+            ActiveRanksOutput(status=[True, True, False, True, True, True])
+        )
+        self.assertEqual(dispatch(5), [0, 4, 3, 5, 1])
+        self.assertEqual(ctl._active_workers, [0, 1, 3, 4, 5])
+        ctl.update_active_ranks(ActiveRanksOutput(status=[True] * 6))
+        ctl._draining_slots.add(2)
+        self.assertEqual(dispatch(5), [0, 1, 3, 4, 5])
+        ctl._draining_slots.clear()
+        self.assertEqual(dispatch(3), [0, 2, 4])
+        self.assertEqual(ctl.round_robin_counter, 3)
+        self.assertEqual(ctl._active_workers, list(range(6)))
+
+    def test_periodic_requests_span_both_nodes(self):
+        """Every second or fourth arrival must use both nodes equally."""
+        order = _node_round_robin_order(16, nnodes=2)
+        self.assertEqual(sorted(order), list(range(16)))
+        for stride in (2, 4, 8):
+            for offset in range(stride):
+                ranks = order[offset::stride]
+                self.assertEqual(sum(rank < 8 for rank in ranks), len(ranks) // 2)
+
     def test_routed_dp_rank_bypasses_counter(self):
         """External dp-rank routing must not advance the counter."""
         ctl = _make_controller(num_dp_ranks=4)

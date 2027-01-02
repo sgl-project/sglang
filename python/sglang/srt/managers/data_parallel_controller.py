@@ -109,6 +109,7 @@ class LoadBalanceMethod(Enum):
     FOLLOW_BOOTSTRAP_ROOM = auto()
     TOTAL_REQUESTS = auto()
     TOTAL_TOKENS = auto()
+    NODE_ROUND_ROBIN = auto()
 
     @classmethod
     def from_str(cls, method: str):
@@ -117,6 +118,22 @@ class LoadBalanceMethod(Enum):
             return cls[method]
         except KeyError as exc:
             raise ValueError(f"Invalid load balance method: {method}") from exc
+
+
+def _node_round_robin_order(num_ranks: int, nnodes: int) -> list[int]:
+    """Visit each node once before advancing to its next attention DP rank."""
+    per_node = num_ranks // nnodes
+    # Starting every group on node zero pins alternating long requests to
+    # one node. Rotate by the sum of the local rank's base-nnodes digits.
+    starts = [0] * per_node
+    for local in range(1, per_node):
+        prefix, digit = divmod(local, nnodes)
+        starts[local] = (starts[prefix] + digit) % nnodes
+    return [
+        ((start + step) % nnodes) * per_node + local
+        for local, start in enumerate(starts)
+        for step in range(nnodes)
+    ]
 
 
 class DPBudget:
@@ -193,6 +210,7 @@ class DataParallelController:
         self.health_round_robin_counter = 0
         dispatch_lookup = {
             LoadBalanceMethod.ROUND_ROBIN: self.round_robin_scheduler,
+            LoadBalanceMethod.NODE_ROUND_ROBIN: self.round_robin_scheduler,
             LoadBalanceMethod.FOLLOW_BOOTSTRAP_ROOM: self.follow_bootstrap_room_scheduler,
             LoadBalanceMethod.TOTAL_REQUESTS: self.total_requests_scheduler,
             LoadBalanceMethod.TOTAL_TOKENS: self.total_tokens_scheduler,
@@ -205,6 +223,12 @@ class DataParallelController:
 
         parallel = get_parallel()
         self.launch_dp_size: int = parallel.num_dp_ranks
+        self._node_order = (
+            _node_round_robin_order(self.launch_dp_size, parallel.nnodes)
+            if self.load_balance_method == LoadBalanceMethod.NODE_ROUND_ROBIN
+            else None
+        )
+        self._active_node_order = self._node_order
         self.attn_replica_size = attn_replica_size()
         if (
             get_exec().moe.elastic_ep_backend is not None
@@ -384,10 +408,17 @@ class DataParallelController:
         ]
 
     def _refresh_active_workers(self) -> None:
-        self._active_workers = [
-            i for i, active in enumerate(self.dp_active) if active and self.status[i]
+        active = [
+            i for i, enabled in enumerate(self.dp_active) if enabled and self.status[i]
         ]
-        self._active_count_cache = len(self._active_workers)
+        # Status reports can arrive every forward. Filter only on membership
+        # changes and preserve physical rank order for control broadcasts.
+        if self._node_order is not None and active != self._active_workers:
+            self._active_node_order = [
+                i for i in self._node_order if self.dp_active[i] and self.status[i]
+            ]
+        self._active_workers = active
+        self._active_count_cache = len(active)
 
     def refresh_load_budget(self):
         # Throttle to at most once per 20ms.  When a burst of requests
@@ -957,6 +988,8 @@ class DataParallelController:
                 "No active DP workers are available for routing."
             )
 
+        if self._active_node_order is not None and not self._draining_slots:
+            active = self._active_node_order
         slot = active[self.round_robin_counter % len(active)]
         self.round_robin_counter = (self.round_robin_counter + 1) % len(active)
         logger.debug(f"Choose worker {slot}")

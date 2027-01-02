@@ -311,6 +311,14 @@ def handle_load_balance_method(server_args: Any):
     if cfg.disaggregation_mode not in ("null", "prefill", "decode"):
         raise ValueError(f"Invalid disaggregation_mode={cfg.disaggregation_mode!r}")
 
+    if cfg.load_balance_method == "node_round_robin" and (
+        cfg.pp_size != 1 or cfg.attn_dp_size % cfg.nnodes
+    ):
+        raise ValueError(
+            "node_round_robin requires --pp-size 1 and --attn-dp-size "
+            "divisible by --nnodes so each node owns whole attention DP ranks."
+        )
+
     if cfg.load_balance_method == "auto":
         # Default behavior:
         # - non-PD: round_robin
