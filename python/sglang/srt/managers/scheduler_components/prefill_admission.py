@@ -54,6 +54,7 @@ from sglang.srt.managers.schedule_batch import (
     retract_victim,
     split_cached_prefix_by_tier,
 )
+from sglang.srt.mem_cache.allocator.base import scala_ledger_of
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
@@ -77,6 +78,7 @@ if TYPE_CHECKING:
         RequestRetirer,
     )
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+    from sglang.srt.scala.prefill_budget import ScalaPrefillGraph
 
 
 @lru_cache(maxsize=1)
@@ -207,6 +209,10 @@ class BlockConstraint(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class PrefillAdder:
+    _scala_admission = False
+    scala_prefill_graph: Optional[ScalaPrefillGraph] = None
+    unreplayable_prefill: Optional[Tuple[Req, int]] = None
+
     def __init__(
         self,
         page_size: int,
@@ -249,6 +255,7 @@ class PrefillAdder:
 
         if self.has_chunk_budget:
             self.rem_chunk_tokens -= num_mixed_decode_tokens
+        self._scala_admission = scala_ledger_of(token_to_kv_pool_allocator) is not None
         self.memory_budget = create_prefill_budget(
             token_to_kv_pool_allocator,
             tree_cache,
@@ -365,6 +372,26 @@ class PrefillAdder:
             )
         self.can_run_list.append(req)
         self.counted_reqs.append(req)
+
+    def _can_replay_prefill(
+        self, req: Req, extend_len: int, *, sharing: bool = False
+    ) -> bool:
+        graph = self.scala_prefill_graph
+        tokens = self.log_input_tokens + extend_len
+        if graph.can_replay(req, len(self.can_run_list) + 1, tokens):
+            # A shared cut can strand the final chunk in a padding gap.
+            if (self.can_run_list or sharing) and graph.chunk_size:
+                rest = len(req.full_untruncated_fill_ids) - req.prefix_len - extend_len
+                if sharing:
+                    rest %= graph.chunk_size
+                if 0 < rest <= graph.chunk_size:
+                    return graph.can_replay(req, 1, rest)
+            return True
+        # A combined size can land in a padding gap. Launch the current batch
+        # and retry the candidate alone before declaring it unsupported.
+        if not self.can_run_list and not sharing:
+            self.unreplayable_prefill = (req, tokens)
+        return False
 
     @property
     def rem_total_tokens(self):
@@ -710,7 +737,9 @@ class PrefillAdder:
         a chunk that finds no room waits and closes this pass. When ``expandable``
         is True, retains the committed floor for ``expand_chunked_req``."""
         assert not expandable or chunk_tokens > 0
-        committed = self._commit_chunked_req(req, chunk_tokens, truncation_align_size)
+        committed = self._commit_chunked_req(
+            req, chunk_tokens, truncation_align_size, expandable=expandable
+        )
         if committed is None:
             self.chunked_req_waits = True
             return req
@@ -790,6 +819,7 @@ class PrefillAdder:
         truncation_align_size: Optional[int],
         *,
         min_new_len: int = 0,
+        expandable: bool = False,
     ) -> Optional[Tuple[int, _ChunkedHold]]:
         expanding = min_new_len > 0
         if chunk_tokens == 0:
@@ -804,6 +834,21 @@ class PrefillAdder:
             )
             if fit is None:
                 return None
+            if (
+                expandable
+                and self.scala_prefill_graph
+                and not self._can_replay_prefill(req, fit[0], sharing=True)
+            ):
+                # Retry the ordinary cut without a second delayer collective.
+                expandable = False
+                fit = self._fit_next_chunk(
+                    req,
+                    self.chunk_budget(req),
+                    truncation_align_size,
+                    negotiate_delayer=False,
+                )
+                if fit is None:
+                    return None
             new_len, chunk_limit = fit
             if expanding and (
                 new_len <= min_new_len
@@ -834,11 +879,15 @@ class PrefillAdder:
             continuation=True,
             commit_unfinished=rest > 0,
         )
-        # fit_chunk has already checked everything except a request slot reserve.
-        if (
-            new_len
-            and slot_reserve
-            and not self.memory_budget.can_allocate_prefill(cost)
+        # The expandable floor already passed its graph check. A skipped
+        # chunk holds its future budget but writes no pages this pass.
+        if new_len and (
+            (slot_reserve and not self.memory_budget.can_allocate_prefill(cost))
+            or (
+                self.scala_prefill_graph
+                and not expandable
+                and not self._can_replay_prefill(req, new_len, sharing=expanding)
+            )
         ):
             return None
         if new_len:
@@ -851,6 +900,12 @@ class PrefillAdder:
                 raise RuntimeError(
                     "chunked request exceeds the sharded assembly scratch"
                 )
+            # Expansion refunds logical cost but keeps the floor's physical pages.
+            if self._scala_admission and not self.memory_budget.reserve_pages(
+                prefix_len=req.prefix_len + min_new_len,
+                seq_len=req.prefix_len + new_len,
+            ):
+                return None
         else:
             scratch_delta = (0, 0)
         mm_patches = (
@@ -1294,6 +1349,19 @@ class PrefillAdder:
             ):
                 return _REJECTED[AddReqResult.OTHER]
 
+            if self.scala_prefill_graph and not self._can_replay_prefill(
+                req, admission.extend_len
+            ):
+                return _REJECTED[AddReqResult.OTHER]
+            if self._scala_admission and not self.memory_budget.reserve_pages(
+                prefix_len=admission.prefix_len,
+                seq_len=admission.prefix_len + admission.extend_len,
+            ):
+                return _REJECTED[
+                    AddReqResult.NO_TOKEN
+                    if self.memory_budget.reclaim_pending
+                    else AddReqResult.OTHER
+                ]
             self._commit_prefill_admission(req, admission)
 
         if match is not None:

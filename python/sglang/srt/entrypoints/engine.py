@@ -138,6 +138,7 @@ from sglang.srt.runtime_context import (
     get_device,
     get_disagg,
     get_exec,
+    get_memory,
     get_model,
     get_observability,
     get_parallel,
@@ -169,6 +170,7 @@ from sglang.srt.utils import (
     normalize_serialized_named_tensor_payloads,
     numa_utils,
     set_ulimit,
+    temp_set_env,
     warn_if_torch_cuda_untested,
 )
 from sglang.srt.utils.device import local_worker_rank_ranges
@@ -190,6 +192,7 @@ logger = logging.getLogger(__name__)
 asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 
 _is_cuda = is_cuda()
+_SCALA_CUDA_MAX_CONNECTIONS = "32"
 
 
 def _server_args_for_logging(server_args: ServerArgs) -> Dict[str, Any]:
@@ -1333,9 +1336,15 @@ class Engine(EngineScoreMixin, EngineBase):
                 if placement_group is not None
                 else {}
             )
-            scheduler_init_result, scheduler_procs = cls._launch_scheduler_processes(
-                server_args, port_args, run_scheduler_process_func, **launch_kwargs
-            )
+            with _scope_scala_cuda_connections(get_memory().enable_scala):
+                scheduler_init_result, scheduler_procs = (
+                    cls._launch_scheduler_processes(
+                        server_args,
+                        port_args,
+                        run_scheduler_process_func,
+                        **launch_kwargs,
+                    )
+                )
             scheduler_init_result.engine_info_bootstrap_server = (
                 engine_info_bootstrap_server
             )
@@ -2061,6 +2070,25 @@ class Engine(EngineScoreMixin, EngineBase):
     # score() and async_score() are provided by EngineScoreMixin
 
 
+def _scope_scala_cuda_connections(enable_scala: bool):
+    if not enable_scala:
+        return contextlib.nullcontext()
+
+    # Eight transfer streams can occupy all eight default queues waiting for
+    # CONSUMED, blocking the graph that would signal it.
+    current = os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS")
+    if current == _SCALA_CUDA_MAX_CONNECTIONS:
+        return contextlib.nullcontext()
+    if current is not None:
+        logger.warning(
+            "SCALA workers will use CUDA_DEVICE_MAX_CONNECTIONS=%s during "
+            "decode to avoid blocking graph progress. The caller's setting "
+            "will be restored after launch.",
+            _SCALA_CUDA_MAX_CONNECTIONS,
+        )
+    return temp_set_env(CUDA_DEVICE_MAX_CONNECTIONS=_SCALA_CUDA_MAX_CONNECTIONS)
+
+
 def _set_envs_and_config(server_args: ServerArgs):
     cfg = resolving_view(server_args)
     # Set global environments
@@ -2085,7 +2113,8 @@ def _set_envs_and_config(server_args: ServerArgs):
         # details in https://github.com/NVIDIA/nccl-tests/issues/333#issuecomment-3103636985
         if cfg.dcp_size > 1:
             os.environ["NCCL_GRAPH_MIXING_SUPPORT"] = "0"
-    os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "8")
+    if not cfg.enable_scala:
+        os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "8")
     configure_torch_cuda_env(
         borrow_graph_pool=envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
     )

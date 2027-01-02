@@ -85,6 +85,7 @@ class AutoKVSizingInputs(msgspec.Struct, frozen=True, kw_only=True):
     enable_unified_memory: bool
     architectures: tuple[str, ...]
     speculative_algorithm: Any
+    enable_scala: bool
     enable_kv_cache_sharding: bool
     kv_canary: str
     enable_memory_saver: bool
@@ -130,6 +131,7 @@ def _inputs_from(server_args: Any) -> AutoKVSizingInputs:
         speculative_algorithm=SpeculativeAlgorithm.from_string(
             cfg.speculative_algorithm
         ),
+        enable_scala=cfg.enable_scala,
         enable_kv_cache_sharding=cfg.enable_kv_cache_sharding,
         kv_canary=cfg.kv_canary,
         enable_memory_saver=cfg.enable_memory_saver,
@@ -187,6 +189,8 @@ def _allowlist_miss(inputs: AutoKVSizingInputs) -> Optional[str]:
 def _static_capability_miss(inputs: AutoKVSizingInputs) -> Optional[str]:
     if not inputs.is_cuda:
         return "post-capture sizing needs CUDA VMM"
+    if inputs.enable_scala:
+        return "SCALA sizes its KV pools before CUDA graph capture"
     if inputs.use_fabric_backend:
         return "FABRIC-backed KV pools are sized at startup"
     if inputs.enable_kv_cache_sharding:

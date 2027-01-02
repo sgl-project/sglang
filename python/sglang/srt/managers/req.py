@@ -236,6 +236,14 @@ class ReqKvInfo:
     # Prefix restored into this row by the external linker; skipped on offload.
     linker_loaded_prefix_len: int = 0
 
+    # Host mirror of the row's allocator pages (entry i owns row positions
+    # [i * page_size, (i + 1) * page_size)); only the SCALA ledger writes it.
+    scala_kv_pages: list[int] = dataclasses.field(default_factory=list)
+    scala_last_kv_slot: Optional[int] = None
+    scala_pages_version: int = 0
+    scala_membership_registered: bool = False
+    scala_serial: Optional[int] = None
+
     def window_dead_lo(self, page_size: int) -> int:
         # Lowest position this request may free itself in any window: above the
         # tree-owned prefix and above the eviction shield, page-aligned upward.
@@ -314,6 +322,11 @@ class ReqKvInfo:
         self.dsa_prefill_slots = None
         self.window_evicted_seqlens.clear()
         self.retained_windows.clear()
+        if self.scala_membership_registered:
+            self.scala_kv_pages = []
+            self.scala_last_kv_slot = None
+            self.scala_pages_version += 1
+            self.scala_membership_registered = False
 
     def set_row_len(self, end: int) -> None:
         """The row holds exactly [0, end), all of it committed."""

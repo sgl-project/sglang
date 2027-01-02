@@ -6,6 +6,7 @@ import json
 from typing import (
     Any,
     Dict,
+    List,
     Optional,
 )
 
@@ -101,6 +102,20 @@ class Memory(msgspec.Struct):
     radix_cache_backend: A[
         Optional[str],
         "Name of a radix-cache backend previously registered via register_radix_cache_backend. Omit this flag to use the built-in default cache selection chain.",
+    ] = None
+    enable_scala: A[
+        bool,
+        "Stream KV and recurrent state from pinned host memory through reusable "
+        "GPU buffers. SCALA workers use CUDA_DEVICE_MAX_CONNECTIONS=32.",
+    ] = False
+    scala_resident_layers: A[
+        Optional[List[int]],
+        Arg(
+            help="Keep KDA state (including checkpoints) or MLA KV pages in GPU memory "
+            "for the specified zero-based global layer IDs. Other layers stream from "
+            "host memory. For example, --enable-scala --scala-resident-layers 0 3.",
+            nargs="+",
+        ),
     ] = None
 
     # -------------------------------------------------------------------------

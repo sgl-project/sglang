@@ -165,6 +165,7 @@ class TestPrefillGraphReplayInputScattered(CustomTestCase):
         fake = MagicMock(name="ModelRunner")
         fake.device = "cuda"
         fake.decode_cuda_graph_runner = None
+        fake.scala_runtime = None
         fake.hisparse_coordinator = None
         fake.device_timer = None
         fake.prefill_cuda_graph_runner = graph_runner

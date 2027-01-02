@@ -415,6 +415,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     enable_unified_memory: bool = False
     supported_versions = {0: (0, 0), 1: (1, 2)}
     wire_bodies = nixl_v1.BODIES
+    # NIXL registers recurrent state as "VRAM" for GPU memory or "DRAM" for host memory.
+    state_mem_kind: str = "VRAM"
+    transport_class: type[NixlTransport] = NixlTransport
 
     def __init__(
         self,
@@ -1799,6 +1802,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     if self.enable_deferred_decode_kv_release:
                         self._maybe_ack_drained_abort(room)
                 self._reload_invalidated_peers(room_transfer_infos or {})
+            finally:
+                self._finish_transfer(kv_chunk)
+
+    def _finish_transfer(self, kv_chunk: TransferKVChunk) -> None:
+        """Runs once per dequeue of a chunk, also when the chunk was put back on the queue."""
 
     def init_engine(self):
         backend = envs.SGLANG_DISAGGREGATION_NIXL_BACKEND.get()
@@ -1849,7 +1857,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         self.kv_args.engine_rank,
                         device_list,
                     )
-        self.transport = NixlTransport.create(
+        self.transport = self.transport_class.create(
             backend=backend,
             backend_params=backend_params,
             num_threads=num_threads,
@@ -1875,6 +1883,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             keys=self._local_keys,
             kv_mem_kinds=self.kv_args.kv_data_mem_kinds,
             gpu_id=self.kv_args.gpu_id,
+            state_mem_kind=self.state_mem_kind,
         )
         self.transport.register_all(
             [
@@ -3476,6 +3485,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             info.dst_port for info in self.transfer_infos[room].values()
         )
         shard_idx = session_port_sum % len(self.transfer_queues)
+        self._enqueue_transfer_chunk(kv_chunk, shard_idx)
+
+    def _enqueue_transfer_chunk(
+        self, kv_chunk: TransferKVChunk, shard_idx: int
+    ) -> None:
         self.transfer_queues[shard_idx].put(kv_chunk)
 
     def _handle_abort_notification(self, msg: List[bytes]) -> bool:

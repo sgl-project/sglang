@@ -80,7 +80,10 @@ from sglang.srt.distributed.parallel_state import (
     destroy_distributed_environment,
     destroy_model_parallel,
 )
-from sglang.srt.entrypoints.engine import _set_envs_and_config
+from sglang.srt.entrypoints.engine import (
+    _scope_scala_cuda_connections,
+    _set_envs_and_config,
+)
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.hf_transformers import get_tokenizer
@@ -1070,6 +1073,11 @@ def main(server_args, bench_args):
     )
     server_args.resolve_once()
 
+    with _scope_scala_cuda_connections(resolving_view(server_args).enable_scala):
+        _run_benchmark(server_args, bench_args)
+
+
+def _run_benchmark(server_args, bench_args):
     _set_envs_and_config(server_args)
 
     if bench_args.correctness_test:
