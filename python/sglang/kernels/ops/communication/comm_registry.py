@@ -37,6 +37,15 @@ class CommRegistry:
         )
         self._providers[world_size] = provider
 
+    def try_register(
+        self, provider: Callable[[], Communicator], *, world_size: int
+    ) -> bool:
+        """Register ``provider`` unless a different one already holds
+        ``world_size``; whether ``provider`` holds it afterwards. Checks without
+        ``assert``, so it holds under ``python -O``."""
+        prev = self._providers.setdefault(world_size, provider)
+        return prev is provider
+
     def __contains__(self, world_size: int) -> bool:
         return world_size in self._providers
 

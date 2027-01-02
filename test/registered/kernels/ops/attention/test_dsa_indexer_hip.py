@@ -187,7 +187,7 @@ class TestNoPEPrologueHip(CustomTestCase):
         generic = patch.object(indexer, "rocm_nope_prologue", None)
         with forward_context(ForwardContext(attn_backend=backend)), spy as fused:
             with (
-                patch.object(indexer, "_get_topk_paged", capture_topk),
+                patch.object(indexer, "paged_topk", capture_topk),
                 contextlib.nullcontext() if rocm_prologue else generic,
             ):
                 indexer.forward_cuda(
@@ -912,7 +912,7 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
                 forward_context(ForwardContext(attn_backend=backend)),
                 get_parallel().override(attn_dcp_size=world, attn_dcp_rank=rank),
                 patch.object(dsa_indexer, "dsa_shards_index_k", return_value=world > 1),
-                patch.object(indexer, "_get_topk_paged", capture_topk),
+                patch.object(indexer, "paged_topk", capture_topk),
             ):
                 indexer.forward_cuda(
                     x,

@@ -25,7 +25,7 @@ register_cuda_ci(est_time=40, stage="nightly", runner_config="4-gpu-b200")
 
 def _run_deepgemm_paged_mqa_logits(data, batch_size, next_n, num_heads, max_model_len):
     """Mirrors the DEEPGEMM dispatch in
-    sglang.srt.layers.attention.dsa.dsa_indexer.Indexer._get_topk_paged:
+    sglang.srt.layers.attention.dsa.dsa_indexer.Indexer.paged_topk:
     next_n>=2 (target-verify) goes through the native wrapper, everything
     else goes through the split wrapper."""
     import deep_gemm
