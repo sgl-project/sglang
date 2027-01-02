@@ -701,8 +701,14 @@ class CudaPlatformBase(Platform):
         backend = envs.SGLANG_DIFFUSION_FLASHINFER_FP4_GEMM_BACKEND
         # flashinfer.mm_fp4 rejects backend="trtllm" on sm_120 ("does not support
         # backend 'trtllm' with capability 120"); "auto" resolves to its sm_12x
-        # NVFP4 kernel there.
-        default_backend = "auto" if cls.is_sm120() else "trtllm"
+        # NVFP4 kernel there. On SM100, CUTLASS and cuDNN share the same
+        # weight layout, so large DiT projections can switch without repacking.
+        if cls.is_sm120():
+            default_backend = "auto"
+        elif cls.is_sm100():
+            default_backend = "cutlass"
+        else:
+            default_backend = "trtllm"
         if backend is None:
             return default_backend
 

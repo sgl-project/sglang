@@ -204,6 +204,13 @@ class Platform:
 
     @classmethod
     @lru_cache(maxsize=1)
+    def is_sm100(cls):
+        if not cls.is_cuda_static():
+            return False
+        return torch.cuda.get_device_capability() == (10, 0)
+
+    @classmethod
+    @lru_cache(maxsize=1)
     def is_sm120(cls):
         if not cls.is_cuda_static():
             return False
