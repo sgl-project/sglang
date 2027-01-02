@@ -1338,6 +1338,8 @@ class TestReasonerGrammarObjectRollback(CustomTestCase):
         obj.rollback(5)
         self.assertTrue(obj._is_thinking())
         self.assertEqual(obj.tokens_in_think, 1)
+        self.assertEqual(obj.current_token, 10)
+        self.assertEqual(obj._accepted_token_history, [10])
         # Grammar should be rolled back by 3 (only generation tokens)
         inner_grammar.rollback.assert_called_once_with(3)
 
@@ -1558,6 +1560,106 @@ class TestReasonerGrammarObjectCurrentToken(CustomTestCase):
         obj.maybe_init_reasoning(True)
         obj.accept_token(10)  # thinking token (inner grammar untouched)
         self.assertEqual(obj.current_token, 10)
+
+    def test_rollback_restores_current_token_and_validates_bounds(self):
+        obj = ReasonerGrammarObject(grammar=None, think_end_ids=[7])
+        obj.maybe_init_reasoning(True)
+        obj.accept_token(10)
+        obj.accept_token(20)
+        obj.rollback(1)
+        self.assertEqual(obj.current_token, 10)
+        self.assertTrue(obj._decoding_started())
+        for bad_k in (-1, 2):
+            with self.subTest(k=bad_k):
+                with self.assertRaisesRegex(ValueError, "Cannot roll back"):
+                    obj.rollback(bad_k)
+                self.assertEqual(obj.current_token, 10)
+                self.assertEqual(obj._accepted_token_history, [10])
+        obj.rollback(1)
+        self.assertIsNone(obj.current_token)
+        self.assertFalse(obj._decoding_started())
+        obj.set_request_think_end_ids([151668])
+        self.assertEqual(obj.think_end_ids, (151668,))
+        obj.accept_token(42)
+        obj.maybe_init_reasoning(True)
+        self.assertIsNone(obj.current_token)
+        self.assertEqual(obj._accepted_token_history, [])
+
+    def test_copy_preserves_history_without_mutating_original(self):
+        obj = ReasonerGrammarObject(grammar=None, think_end_ids=[7])
+        obj.maybe_init_reasoning(True)
+        obj.accept_token(10)
+        obj.accept_token(20)
+        copied = obj.copy()
+        self.assertEqual(copied.current_token, 20)
+        copied.rollback(1)
+        self.assertEqual((copied.current_token, obj.current_token), (10, 20))
+        copied.rollback(1)
+        self.assertIsNone(copied.current_token)
+        obj.rollback(1)
+        self.assertEqual(obj.current_token, 10)
+
+    def test_rejected_optional_opener_preserves_state_and_current_token(self):
+        inner = _RecordingGrammar()
+        inner.rejected_token = 99
+        obj = ReasonerGrammarObject(grammar=inner, think_end_ids=[7], think_start_id=6)
+        obj.maybe_init_reasoning(True)
+        with self.assertRaisesRegex(ValueError, "Token not accepted"):
+            obj.accept_token(99)
+        self.assertIsNone(obj.current_token)
+        self.assertTrue(obj._awaits_opener)
+        self.assertEqual((obj._num_accepted, obj._accepted_token_history), (0, []))
+        self.assertFalse(obj._decoding_started())
+
+    def test_ergo_repeated_accept_rollback_keeps_bounded_history(self):
+        for reasoning in (True, False):
+            with self.subTest(reasoning=reasoning):
+                obj = ErgoReasonerGrammarObject(
+                    grammar=_RecordingGrammar(), think_end_ids=[7], think_open_id=8
+                )
+                obj.maybe_init_reasoning(reasoning)
+                obj.accept_token(2)
+                for _ in range(100):
+                    obj.accept_token(3)
+                    obj.rollback(1)
+                self.assertEqual(obj._accepted_token_history, [2])
+                self.assertEqual(obj.current_token, 2)
+                self.assertEqual(len(obj._grammar_steps), 1)
+
+    def test_ergo_reopen_records_history_and_validates_rollback_bounds(self):
+        obj = ErgoReasonerGrammarObject(
+            grammar=_RecordingGrammar(), think_end_ids=[7], think_open_id=8
+        )
+        obj.maybe_init_reasoning(True)
+        obj.accept_token(10)
+        obj.accept_token(7)
+        self.assertTrue(obj._is_generation())
+
+        obj.accept_token(8)
+        self.assertTrue(obj._is_thinking())
+        self.assertEqual(
+            (obj._accepted_token_history, obj.current_token, obj._num_accepted),
+            ([10, 7, 8], 8, 3),
+        )
+
+        obj.rollback(1)
+        self.assertTrue(obj._is_generation())
+        self.assertEqual(
+            (obj._accepted_token_history, obj.current_token, obj._num_accepted),
+            ([10, 7], 7, 2),
+        )
+
+        for bad_k in (-1, 3):
+            with self.subTest(k=bad_k):
+                with self.assertRaisesRegex(ValueError, "Cannot roll back"):
+                    obj.rollback(bad_k)
+                self.assertEqual(
+                    (obj._accepted_token_history, obj.current_token), ([10, 7], 7)
+                )
+
+        obj.rollback(2)
+        self.assertEqual((obj._accepted_token_history, obj.current_token), ([], None))
+        self.assertFalse(obj._decoding_started())
 
 
 class _MaskedRecordingGrammar(_RecordingGrammar):

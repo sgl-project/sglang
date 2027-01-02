@@ -14,15 +14,24 @@ from xgrammar import (
 from sglang.srt.constrained.xgrammar_backend import (
     MAX_ROLLBACK_TOKENS,
     XGrammarGrammar,
+    XGrammarThinkingGrammar,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _RecordingMatcher:
-    def __init__(self):
+    def __init__(self, accept=True):
+        self.accept = accept
         self.rollbacks = []
+
+    def is_terminated(self):
+        return False
+
+    def accept_token(self, token):
+        return self.accept
 
     def rollback(self, k):
         self.rollbacks.append(k)
@@ -56,7 +65,9 @@ def _real_mask(grammar):
     return mask
 
 
-class TestXGrammarGrammarRollback(unittest.TestCase):
+class TestXGrammarGrammarRollback(CustomTestCase):
+    """Verify rollback truncation, bounds handling, and current_token restoration."""
+
     def test_rollback_truncates_in_place(self):
         for k, expected in ((1, [10, 20, 30]), (2, [10, 20]), (4, []), (9, [])):
             with self.subTest(k=k):
@@ -117,6 +128,77 @@ class TestXGrammarGrammarRollback(unittest.TestCase):
         self.assertIs(grammar.accepted_tokens, tokens)
         self.assertEqual(grammar.accepted_tokens, [ord("a")])
         self.assertTrue(torch.equal(_real_mask(grammar), before))
+
+    def test_accept_reject_and_rollback_restore_current_token(self):
+        """Rejected accept_token leaves history/current_token intact; rollback restores tail."""
+        matcher = _RecordingMatcher()
+        grammar = XGrammarGrammar(matcher, 128, None, None)
+        grammar.accept_token(10)
+        grammar.accept_token(20)
+        self.assertEqual(grammar.current_token, 20)
+
+        matcher.accept = False
+        with self.assertRaisesRegex(ValueError, "Tokens not accepted"):
+            grammar.accept_token(30)
+        self.assertEqual(
+            (grammar.current_token, grammar.accepted_tokens), (20, [10, 20])
+        )
+
+        grammar.rollback(1)
+        self.assertEqual(grammar.current_token, 10)
+        grammar.rollback(1)
+        self.assertIsNone(grammar.current_token)
+
+        real = _real_xgrammar()
+        real.rollback(1)
+        self.assertEqual((real.accepted_tokens, real.current_token), ([], None))
+        with self.assertRaisesRegex(ValueError, "Tokens not accepted"):
+            real.accept_token(ord("z"))
+        self.assertEqual((real.accepted_tokens, real.current_token), ([], None))
+
+    def test_thinking_grammar_switch_and_rollback_restores_current_token(self):
+        """Phase switch and rejection during DFS rollback restore phase and current_token."""
+        matcher = _RecordingMatcher()
+        base = XGrammarGrammar(matcher, 128, None, None)
+        safe = bytearray(128)
+        safe[10] = 1
+        thinking = XGrammarThinkingGrammar(
+            base, torch.zeros((1, 4), dtype=torch.int32), bytes(safe)
+        )
+
+        thinking.accept_token(10)
+        self.assertEqual((thinking.phase, thinking.current_token), ("thinking", 10))
+        thinking.accept_token(20)
+        self.assertEqual(
+            (thinking.phase, thinking._fallback_start, thinking.current_token),
+            ("fallback", 1, 20),
+        )
+        thinking.accept_token(30)
+        self.assertEqual(thinking.current_token, 30)
+
+        thinking.rollback(1)
+        self.assertEqual((thinking.phase, thinking.current_token), ("fallback", 20))
+        thinking.rollback(1)
+        self.assertEqual(
+            (thinking.phase, thinking._fallback_start, thinking.current_token),
+            ("thinking", None, 10),
+        )
+
+        matcher.accept = False
+        with self.assertRaisesRegex(ValueError, "Tokens not accepted"):
+            thinking.accept_token(25)
+        self.assertEqual(
+            (thinking.phase, thinking._fallback_start, thinking.current_token),
+            ("thinking", None, 10),
+        )
+
+        thinking.rollback(1)
+        self.assertEqual((thinking.current_token, thinking.accepted_tokens), (None, []))
+        for bad_k in (-1, 1):
+            with self.subTest(k=bad_k):
+                with self.assertRaisesRegex(ValueError, "Cannot roll back"):
+                    thinking.rollback(bad_k)
+        self.assertIsNone(thinking.current_token)
 
 
 if __name__ == "__main__":

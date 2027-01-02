@@ -129,7 +129,6 @@ class XGrammarGrammar(BaseGrammarObject):
 
     def accept_token(self, token: int):
         if not self.is_terminated():
-            self.current_token = token
             accepted = self.matcher.accept_token(token)
             if not accepted:
                 # log for debugging
@@ -140,6 +139,7 @@ class XGrammarGrammar(BaseGrammarObject):
                 )
             else:
                 self.accepted_tokens.append(token)
+                self.current_token = token
 
     def rollback(self, k: int):
         if k < 0:
@@ -148,6 +148,7 @@ class XGrammarGrammar(BaseGrammarObject):
             return
         self.matcher.rollback(k)
         del self.accepted_tokens[-k:]
+        self.current_token = self.accepted_tokens[-1] if self.accepted_tokens else None
 
     def try_accept_tokens(self, tokens: List[int]) -> bool:
         if self.is_terminated():
@@ -346,6 +347,7 @@ class XGrammarThinkingGrammar(XGrammarGrammar):
                 self._fallback_start = None
                 self.phase = "thinking"
         del self.accepted_tokens[-k:]
+        self.current_token = self.accepted_tokens[-1] if self.accepted_tokens else None
 
     def copy(self):
         return XGrammarThinkingGrammar(

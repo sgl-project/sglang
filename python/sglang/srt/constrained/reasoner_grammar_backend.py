@@ -73,6 +73,9 @@ class ReasonerGrammarObject(BaseGrammarObject):
         self.grammar = grammar
         self.think_start_id = think_start_id
         self.think_end_ids = tuple(think_end_ids)
+        # Retain accepted tokens so rollback restores the exact pre-rollback
+        # `current_token` (including thinking tokens the inner grammar never sees).
+        self._accepted_token_history: List[int] = []
         # Decoded openers match every tokenization the grammar admits; without any,
         # the reasoning starts at the first token.
         self.think_starts = tuple(think_starts)
@@ -119,6 +122,8 @@ class ReasonerGrammarObject(BaseGrammarObject):
         self._tool_start_match_history.clear()
         self._tool_start_prefix_len = 0
         self._num_accepted = 0
+        self._accepted_token_history.clear()
+        self.current_token = None
         self._opener_optional = reasoning and self.think_start_id is not None
         self._awaits_opener = self._opener_optional
         if self._awaits_opener:
@@ -295,9 +300,27 @@ class ReasonerGrammarObject(BaseGrammarObject):
         if self._opener_optional and self._num_accepted == 0:
             self.maybe_init_reasoning(True)
 
+    def _record_accepted_token(self, token: int) -> None:
+        self._accepted_token_history.append(token)
+        self.current_token = token
+
+    def _validate_rollback(self, k: int) -> None:
+        total = len(self._accepted_token_history)
+        if not 0 <= k <= total:
+            raise ValueError(f"Cannot roll back {k} of {total} tokens")
+
+    def _rollback_accepted_history(self, k: int) -> None:
+        if k > 0:
+            del self._accepted_token_history[-k:]
+        self.current_token = (
+            self._accepted_token_history[-1] if self._accepted_token_history else None
+        )
+
     def accept_token(self, token: int):
         # Thinking tokens also start decoding, even when the inner grammar is idle.
-        self.current_token = token
+        will_skip_opener = self._awaits_opener and token != self.think_start_id
+        if self._grammar_active() or (self.grammar is not None and will_skip_opener):
+            self.grammar.accept_token(token)
         if self._awaits_opener:
             self._awaits_opener = False
             if token == self.think_start_id:
@@ -305,8 +328,7 @@ class ReasonerGrammarObject(BaseGrammarObject):
             else:
                 self.tokens_after_end = 0
         self._num_accepted += 1
-        if self._grammar_active():
-            self.grammar.accept_token(token)
+        self._record_accepted_token(token)
         if self.reasoning_in_grammar:
             if (
                 self.think_starts
@@ -324,6 +346,9 @@ class ReasonerGrammarObject(BaseGrammarObject):
         return False
 
     def rollback(self, k):
+        self._validate_rollback(k)
+        if k == 0:
+            return
         if self.grammar is not None:
             if self.reasoning_in_grammar:
                 steps_after = k
@@ -342,6 +367,7 @@ class ReasonerGrammarObject(BaseGrammarObject):
                 self._opening_text = self.decode(self._opening)
         for _ in range(k):
             self.rollback_state()
+        self._rollback_accepted_history(k)
 
     def _can_think_more(self):
         return (
@@ -488,6 +514,7 @@ class ReasonerGrammarObject(BaseGrammarObject):
         new_obj._tool_start_rejected = self._tool_start_rejected
         new_obj._finished = self._finished
         new_obj.current_token = self.current_token
+        new_obj._accepted_token_history = list(self._accepted_token_history)
         new_obj.reasoning_in_grammar = self.reasoning_in_grammar
         new_obj._opening = list(self._opening)
         new_obj._opening_text = self._opening_text
@@ -560,6 +587,8 @@ class ErgoReasonerGrammarObject(ReasonerGrammarObject):
 
     def rollback_state(self):
         if self._is_thinking() and self._reopen_stack and self._block_is_empty():
+            if self._num_accepted > 0:
+                self._num_accepted -= 1
             s = self._reopen_stack.pop()
             self.tokens_in_think, self.tokens_after_end, self._block_start = s
             self._matched_think_end_tokens = self._matched_tool_start_tokens = 0
@@ -570,11 +599,14 @@ class ErgoReasonerGrammarObject(ReasonerGrammarObject):
         if self.grammar is not None and not self.reasoning_in_grammar:
             can_re = self._is_generation() and token == self.think_open_id
             if can_re and self._grammar_allows_reopen(token):
-                self.current_token = token
+                self._num_accepted += 1
+                self._record_accepted_token(token)
                 self._grammar_steps.append(False)
                 self.transfer_state(token)
                 return
-            active = self._grammar_active()
+            active = self._grammar_active() or (
+                self._awaits_opener and token != self.think_start_id
+            )
             super().accept_token(token)
             self._grammar_steps.append(active)
             self._grammar_tokens += int(active)
@@ -583,15 +615,22 @@ class ErgoReasonerGrammarObject(ReasonerGrammarObject):
 
     def rollback(self, k):
         if self.grammar is not None and not self.reasoning_in_grammar:
+            self._validate_rollback(k)
+            if k == 0:
+                return
             n = min(k, len(self._grammar_steps))
-            steps = sum(self._grammar_steps.pop() for _ in range(n))
-            self._grammar_tokens -= steps
+            popped_steps = sum(self._grammar_steps[-n:]) if n else 0
+            steps = popped_steps
             if self._is_generation() and k > self.tokens_after_end:
                 steps += self._tool_start_prefix_len
             if steps > 0:
                 self.grammar.rollback(steps)
+            if n:
+                del self._grammar_steps[-n:]
+            self._grammar_tokens -= popped_steps
             for _ in range(k):
                 self.rollback_state()
+            self._rollback_accepted_history(k)
             return
         super().rollback(k)
 
