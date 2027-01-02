@@ -98,6 +98,7 @@ class _MockTemplateManager:
         self.jinja_template_content_format = "openai"
         self.completion_template_name = None
         self.jinja_template_may_reorder_tool_results = False
+        self.roles_needing_content_parts = frozenset()
 
 
 def _float_request(inputs):

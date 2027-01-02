@@ -86,6 +86,7 @@ def _handler(
         chat_template_name=None,
         jinja_template_content_format=detect_jinja_template_content_format(template),
         reasoning_config=reasoning_config,
+        roles_needing_content_parts=frozenset(),
         suggested_reasoning_parser=detect_reasoning_parser(
             template, manager.tokenizer, detected, force_reasoning
         ),

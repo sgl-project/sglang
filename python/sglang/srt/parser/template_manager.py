@@ -40,6 +40,7 @@ from sglang.srt.parser.conversation import (
 )
 from sglang.srt.parser.jinja_template_utils import (
     detect_jinja_template_content_format,
+    detect_roles_needing_content_parts,
     jinja_template_may_reorder_tool_results,
 )
 from sglang.srt.parser.python_chat_template import (
@@ -80,6 +81,7 @@ class TemplateManager:
         self._suggested_reasoning_parser: Optional[str] = None
         self._suggested_tool_call_parser: Optional[str] = None
         self._jinja_template_may_reorder_tool_results: bool = False
+        self._roles_needing_content_parts: frozenset[str] = frozenset()
         self._python_chat_template: Optional[PythonChatTemplate] = None
 
     @property
@@ -130,6 +132,11 @@ class TemplateManager:
     @property
     def jinja_template_may_reorder_tool_results(self) -> bool:
         return self._jinja_template_may_reorder_tool_results
+
+    @property
+    def roles_needing_content_parts(self) -> frozenset[str]:
+        """Roles whose string content the Jinja template only renders as a text part."""
+        return self._roles_needing_content_parts
 
     def _run_template_detection(self, template, tokenizer) -> None:
         """Run reasoning pattern and parser detection on a template."""
@@ -227,6 +234,14 @@ class TemplateManager:
             else:
                 template = tokenizer_manager.tokenizer.chat_template
                 self._run_template_detection(template, tokenizer_manager.tokenizer)
+                if (
+                    self._chat_template_name is None
+                    and template
+                    and self._jinja_template_content_format == "openai"
+                ):
+                    self._roles_needing_content_parts = (
+                        detect_roles_needing_content_parts(tokenizer_manager.tokenizer)
+                    )
             parts = []
             if self._reasoning_config:
                 parts.append(f"reasoning_config={self._reasoning_config}")

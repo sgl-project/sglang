@@ -124,6 +124,54 @@ def detect_jinja_template_content_format(chat_template: str) -> str:
         return "string"
 
 
+def detect_roles_needing_content_parts(tokenizer) -> frozenset[str]:
+    """Roles whose plain-string content the tokenizer's chat template loses.
+
+    Some 'openai' templates only loop over content parts (LLaVA-HF, Granite
+    Vision). Given a string, they loop over its characters and print nothing, or
+    fail. Others take only strings for some roles, so the template is asked
+    role by role, and a role counts only when parts do render.
+    """
+    probe = "57296048310762"
+
+    def renders(role: str, content) -> bool:
+        user = {"role": "user", "content": [{"type": "text", "text": "u"}]}
+        message = {"role": role, "content": content}
+        messages = {
+            "system": [message, user],
+            "user": [message],
+            "assistant": [user, message, user],
+        }[role]
+        try:
+            return probe in tokenizer.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=True
+            )
+        except Exception as e:
+            logger.debug(f"Chat template probe failed for role {role}: {e}")
+            return False
+
+    return frozenset(
+        role
+        for role in ("system", "user", "assistant")
+        if not renders(role, probe) and renders(role, [{"type": "text", "text": probe}])
+    )
+
+
+def wrap_string_content(
+    messages: list[dict], roles: frozenset[str], template_kwargs: dict
+) -> None:
+    """Send string content as one text part for ``roles``, in place.
+
+    ``roles`` were probed on the server's template (see
+    ``detect_roles_needing_content_parts``), so a request's own is left alone.
+    """
+    if "chat_template" in template_kwargs:
+        return
+    for message in messages:
+        if message["role"] in roles and isinstance(message.get("content"), str):
+            message["content"] = [{"type": "text", "text": message["content"]}]
+
+
 def jinja_template_may_reorder_tool_results(chat_template: str) -> bool:
     """Detect templates that associate tool results with tool_calls by tool_call_id.
 
