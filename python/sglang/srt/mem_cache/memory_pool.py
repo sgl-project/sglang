@@ -2884,15 +2884,23 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         )
 
     def get_kv_scale_buf_infos(self):
-        """(ptrs, lens, item_lens) for per-token KV scale buffers, k then v.
+        """(ptrs, lens, item_lens) for KV scale buffers, k then v.
 
-        Same convention as the MXFP8 flat layout: one row per token slot, so a
-        page's scales are ``page_size`` consecutive rows.
+        Per-token scales keep one row per token slot, as the MXFP8 flat layout
+        does, so a page's scales are ``page_size`` consecutive rows. Native
+        TRT-LLM NVFP4 scales keep one row per page. A pool with FP8 prefill has
+        both, but decode reads only the native ones: ship those alone, so it
+        pairs with a peer that has no per-token scales.
         """
-        tensors = self.k_scale_buffer + self.v_scale_buffer
+        if self.native_k_scale_buffer is not None:
+            tensors = self.native_k_scale_buffer + self.native_v_scale_buffer
+            rows_per_page = 1
+        else:
+            tensors = self.k_scale_buffer + self.v_scale_buffer
+            rows_per_page = self.page_size
         ptrs = [t.data_ptr() for t in tensors]
         lens = [t.nbytes for t in tensors]
-        item_lens = [t[0].nbytes * self.page_size for t in tensors]
+        item_lens = [t[0].nbytes * rows_per_page for t in tensors]
         return ptrs, lens, item_lens
 
     def _mha_scale_buffers(self):
