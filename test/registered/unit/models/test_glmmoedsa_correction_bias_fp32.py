@@ -5,9 +5,9 @@ that magnitude, so downcasting collapses the ~174 distinct biases to ~3 levels,
 which scrambles top-k expert routing (noaux_tc picks experts by sigmoid-score +
 bias, and the ~34 bias dominates the [0, 1] sigmoid term). The fix keeps the bias
 in fp32 for GlmMoeDsa at both the parameter-construction site (MoEGate) and the
-aiter routing boundary (layers/moe/topk.py). GLM-5.3-Flash (glm5_next_text) keeps
-it fp32 as well, and select_experts hands an fp32 bias to aiter unchanged. These
-tests are pure dtype / CPU logic -- no
+aiter routing boundary (layers/moe/topk.py). GLM-5.3-Flash (glm5_next_text) and
+DeepSeek-V4.1 (deepseek_v41) keep it fp32 as well, and select_experts hands an
+fp32 bias to aiter unchanged. These tests are pure dtype / CPU logic -- no
 server, no weight loading, no GPU required.
 """
 
@@ -90,6 +90,24 @@ class TestGlm5NextTextCorrectionBiasDtype(CustomTestCase):
             with self.subTest(quant=quant_name):
                 gate = _build_gate_for(GLM5_NEXT_TEXT, None, quant_name)
                 self.assertEqual(gate.e_score_correction_bias.dtype, torch.float32)
+
+
+DEEPSEEK_V41 = "deepseek_v41"  # DeepSeek-V4.1's config
+DEEPSEEK_V41_ARCH = "DeepseekV4ForCausalLM"  # as DeepseekV41Config normalizes it
+
+
+class TestDeepseekV41CorrectionBiasDtype(CustomTestCase):
+    """DeepSeek-V4.1 keeps the fp32 bias under every quantization that aiter downcasts."""
+
+    def test_deepseek_v41_keeps_fp32(self):
+        for quant_name in AITER_DOWNCAST_QUANTS:
+            with self.subTest(quant=quant_name):
+                gate = _build_gate_for(DEEPSEEK_V41, [DEEPSEEK_V41_ARCH], quant_name)
+                self.assertEqual(gate.e_score_correction_bias.dtype, torch.float32)
+
+    def test_other_aiter_fp8_models_still_downcast(self):
+        gate = _build_gate_for("deepseek_v3", [NON_GLM_ARCH], "fp8")
+        self.assertEqual(gate.e_score_correction_bias.dtype, torch.bfloat16)
 
 
 class _ReachedRouter(Exception):
