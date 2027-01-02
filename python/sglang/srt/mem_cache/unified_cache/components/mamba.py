@@ -1199,14 +1199,13 @@ class MambaComponent(TreeComponent):
             cache_len = req.kv.kv_committed_len if is_finished else req.extend_end
             if is_finished:
                 storage, sub_pool = self._state()
+                # ReplaySSM advances conv every step but temporal only on a flush;
+                # shortening the key cannot rewind conv to the temporal checkpoint.
                 replay_lag = storage.settle_replay(
                     sub_pool=sub_pool, slot=req.kv.mamba_pool_idx
                 )
-                if cache_len > token_ids_len or (
-                    req.bidir_prefix_len >= 0 and replay_lag > 0
-                ):
+                if cache_len > token_ids_len or replay_lag > 0:
                     return 0
-                cache_len -= replay_lag
 
         if is_finished:
             if self.cache.enable_mamba_extra_buffer:
