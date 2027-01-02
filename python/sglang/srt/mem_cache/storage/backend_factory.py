@@ -174,7 +174,7 @@ class StorageBackendFactory:
         storage_config: HiCacheStorageConfig,
         mem_pool_host: Any,
     ) -> HiCacheStorage:
-        if backend_name in ("file", "sim", "nixl", "tensorcast"):
+        if backend_name in ("file", "sim", "nixl", "nixl_segment", "tensorcast"):
             return backend_class(storage_config)
         if backend_name in (
             "fast_file",
@@ -218,6 +218,11 @@ for _name, _module, _cls in (
     ("fast_file", "storage.fast_file.fast_file_store", "HiCacheFastFile"),
     ("sim", "storage.sim_storage", "SimHiCacheStorage"),
     ("nixl", "storage.nixl.hicache_nixl", "HiCacheNixl"),
+    (
+        "nixl_segment",
+        "storage.nixl_segment.hicache_nixl_segment",
+        "HiCacheNixlSegment",
+    ),
     ("mooncake", "storage.mooncake_store.mooncake_store", "MooncakeStore"),
     ("kvcr", "storage.kvcr.kvcr_store", "KVCRStore"),
     ("npu_memcache", "storage.npu_memcache.npu_memcache_store", "NpuMemcacheStore"),
