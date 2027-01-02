@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from sglang.srt.beam_search.coordinator import BeamCoordinator
     from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
     from sglang.srt.managers.io_struct import AbortReq, FinishReasonDict
+    from sglang.srt.mem_cache.allocator.prefill import NoKVPrefillCapacity
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
     from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
         UocrSchedulerRuntime,
@@ -51,6 +52,7 @@ class RequestRetirer:
         sampling_params_pool: SamplingParamsPool,
         send_abort_output: Callable[[AbortReq, Req], None],
         stream_output: Callable[..., None],
+        prefill_capacity: Optional[NoKVPrefillCapacity] = None,
     ):
         self.tree_cache = tree_cache
         self.beam_coordinator = beam_coordinator
@@ -59,6 +61,7 @@ class RequestRetirer:
         self.sampling_params_pool = sampling_params_pool
         self.send_abort_output = send_abort_output
         self.stream_output = stream_output
+        self.prefill_capacity = prefill_capacity
         # Called once per ended request; gamma-Ada records its latency.
         self.release_observer: Optional[Callable[[Req], None]] = None
 
@@ -119,8 +122,7 @@ class RequestRetirer:
         # HiSparse clears its mapping of the row before the row is freed.
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
-        if holds_kv_resources(req):
-            release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
+        self._release_request_memory(req, checkpoint=checkpoint)
 
         # The terminal outcome belongs to the append even when it has no row.
         # Returning a row for a retry never passes this boundary.
@@ -213,11 +215,34 @@ class RequestRetirer:
         if req.eviction_request is not None and req.session is not None:
             req.session.abort_eviction(req)
         # TODO (csy): for preempted requests, we may want to insert into the tree
-        if holds_kv_resources(req):
-            release_kv_cache(req, self.tree_cache, checkpoint=False)
+        self._release_request_memory(req, checkpoint=False)
         # NOTE(lsyin): we should use the newly evictable memory instantly.
         num_tokens = evict_for_req_count * envs.SGLANG_RETRACT_DECODE_STEPS.get()
         evict_from_tree_cache(self.tree_cache, num_tokens)
+
+    def _release_request_memory(self, req: Req, *, checkpoint: bool) -> None:
+        if self.prefill_capacity is not None:
+            self._release_prefill_row(req)
+        elif holds_kv_resources(req):
+            release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
+
+    def _release_prefill_row(self, req: Req) -> None:
+        if self.prefill_capacity.release_request(req):
+            self.tree_cache.unlock(req.lock)
+            req.lock = None
+
+    def release_completed_prefill_capacity(self, reqs: Sequence[Req]) -> None:
+        # An abort can leave a launched request's row reserved until the result fence.
+        for req in reqs:
+            self._release_prefill_row(req)
+
+    def rollback_prefill_capacity(self, reqs: Sequence[Req]) -> None:
+        if self.prefill_capacity is not None:
+            for req in reqs:
+                self.sampling_params_pool.release(req)
+                self.prefill_capacity.release_request(req)
+                self.tree_cache.unlock(req.lock)
+                req.lock = None
 
     def abort_retracted(self, req: Req, *, reason: FINISH_ABORT) -> None:
         """Send the abort without finishing a row that an in-flight step still holds."""

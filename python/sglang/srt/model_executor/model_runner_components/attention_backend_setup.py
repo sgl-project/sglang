@@ -14,6 +14,7 @@ from sglang.srt.layers.attention.attention_registry import (
 )
 from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
 from sglang.srt.live_update.lifecycle import Stage, mark_stage
+from sglang.srt.mem_cache.allocator.prefill import NoKVPrefillCapacity
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import init_cublas
 
@@ -228,7 +229,9 @@ def _build_resolved_backend(
                 init_new_workspace=init_new_workspace,
             ),
         )
-    elif resolved.decode != resolved.prefill:
+    elif resolved.decode != resolved.prefill and not isinstance(
+        model_runner.token_to_kv_pool_allocator, NoKVPrefillCapacity
+    ):
         if get_platform().is_sail:
             from sglang.srt.hardware_backend.sail.attention.hybrid_attn_backend import (
                 SailHybridAttnBackend as HybridAttnBackend,
