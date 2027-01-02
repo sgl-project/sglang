@@ -119,6 +119,30 @@ class TestConfidentialComputeDetection(CustomTestCase):
         is_confidential_compute.cache_clear()
 
 
+class _NoStreamEvent:
+    """Mirrors torch.mps.event.Event.record(), which takes no stream argument."""
+
+    def __init__(self):
+        self.recorded = False
+
+    def record(self):
+        self.recorded = True
+
+
+class TestGenerationBatchResultCopyToCpu(CustomTestCase):
+    def test_copy_done_recorded_without_copy_stream(self):
+        # Non-overlap paths pass no copy_stream; MPS Event.record() rejects an
+        # explicit None stream, so the no-stream form must be used there.
+        from sglang.srt.managers.utils import GenerationBatchResult
+
+        event = _NoStreamEvent()
+        result = GenerationBatchResult(
+            next_token_ids=torch.tensor([1]), copy_done=event
+        )
+        result.copy_to_cpu(return_logprob=False, return_hidden_states=False)
+        self.assertTrue(event.recorded)
+
+
 SLEEP_CYCLES = 200_000_000  # ~100ms at 2GHz; outlives the handoff to the worker
 
 
@@ -268,6 +292,36 @@ class TestPinnedSmallD2HRing(CustomTestCase):
             host_over.tolist(), list(range(PinnedSmallD2HRing._MAX_NUMEL + 1))
         )
         self.assertEqual(host_nc.tolist(), list(range(0, 16, 2)))
+
+    def test_shape_change_rebuilds_view_without_reallocating(self):
+        from sglang.srt.managers.utils import PinnedSmallD2HRing
+
+        ring = PinnedSmallD2HRing()
+        stream = torch.cuda.current_stream()
+        slot = ring.next_slot()
+        key = ("next_token_ids", torch.int64)
+
+        flat = torch.arange(128, device="cuda", dtype=torch.int64)
+        host_flat = ring.copy(slot, "next_token_ids", flat, stream)
+        torch.cuda.synchronize()
+        self.assertEqual(tuple(host_flat.shape), (128,))
+        buf_after_first, shape_after_first, _ = ring._slots[key][slot]
+        self.assertEqual(tuple(shape_after_first), (128,))
+
+        # Shape change with fewer elements reuses the existing buffer while
+        # rebuilding the cached view.
+        src = torch.arange(64, device="cuda", dtype=torch.int64).view(2, 32)
+        host_2d = ring.copy(slot, "next_token_ids", src, stream)
+        torch.cuda.synchronize()
+        self.assertEqual(tuple(host_2d.shape), (2, 32))
+        buf_after_second, shape_after_second, cached_after_second = ring._slots[key][
+            slot
+        ]
+        self.assertEqual(tuple(shape_after_second), (2, 32))
+        self.assertIs(buf_after_second, buf_after_first)
+        self.assertIs(host_2d, cached_after_second)
+        self.assertEqual(host_2d.data_ptr(), buf_after_second.data_ptr())
+        self.assertEqual(host_2d.tolist(), src.cpu().tolist())
 
 
 if __name__ == "__main__":

@@ -110,7 +110,10 @@ def profile_method(
     def decorator(func):
         @wraps(func)
         def wrapper(*args, **kwargs):
-            with profile_range(debug_name, color=color, nvtx_enabled=nvtx_enabled):
+            record = torch.autograd._profiler_enabled()
+            if not record and not nvtx_enabled:
+                return func(*args, **kwargs)
+            with _profile_range_impl(debug_name, color, record, nvtx_enabled):
                 return func(*args, **kwargs)
 
         return wrapper
