@@ -1573,6 +1573,21 @@ class ModelRunner:
             n_prepared,
         )
 
+        # Decode and the captured graphs read these replicas, which an in-place
+        # loader write would not refresh. Every PP stage has to give the same
+        # answer, including one that replicated nothing itself; a draft has no
+        # peers to ask, since only the last stage builds it.
+        n_per_stage = [n_prepared]
+        if not self.is_draft_worker:
+            n_per_stage = get_parallel().pp_group.all_gather_object(n_prepared)
+        if any(n_per_stage):
+            self.model._derived_weight_cache_error = (
+                "Online weight updates are not supported with --dcp-replicate-q-proj: "
+                "the replicated Q and absorb weights are gathered once at startup. "
+                "Restart with --no-dcp-replicate-q-proj to update weights; the a2a "
+                "DCP backends turn it on by default."
+            )
+
     def prewarm_sampling(self) -> SamplingPrewarmResult:
         """Warm the sampling path after graph initialization."""
         self.sampling_prewarm_result = SamplingPrewarmResult()
@@ -3193,19 +3208,21 @@ class ModelRunner:
 
 
 def _is_block_fp8(layer: torch.nn.Module) -> bool:
-    from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+    from sglang.srt.layers.quantization.fp8_utils import is_block_fp8_linear
 
-    method = layer.quant_method
-    return (
-        isinstance(method, Fp8LinearMethod)
-        and not method.use_mxfp8
-        and not method.use_marlin
-        and method.weight_block_size == [128, 128]
-        and layer.weight.dtype == torch.float8_e4m3fn
-        # An aiter-preshuffled weight is no longer row-major, so it cannot be
-        # gathered along the output dim.
-        and not getattr(layer, "aiter_bpreshuffled", False)
-    )
+    if not is_block_fp8_linear(layer):
+        return False
+    if getattr(layer, "aiter_bpreshuffled", False):
+        # _gather_block_fp8_linear unshuffles the (16, 16) layout: it needs
+        # N % 16 == 0, K % 32 == 0 and an fp32 scale (the gfx1250 e8m0 scale is
+        # not re-prepared for the replica); other shapes keep the Q all-gather.
+        n, k = layer.weight.shape[-2:]
+        return (
+            layer.weight_scale_inv.dtype == torch.float32
+            and n % 16 == 0
+            and k % 32 == 0
+        )
+    return True
 
 
 def _gather_block_fp8_linear(layer: torch.nn.Module, group) -> torch.nn.Module:
@@ -3213,15 +3230,21 @@ def _gather_block_fp8_linear(layer: torch.nn.Module, group) -> torch.nn.Module:
     from sglang.srt.layers.quantization.fp8_utils import (
         inverse_transform_scale_ue8m0,
         transform_scale_ue8m0,
+        unshuffle_aiter_fp8_weight,
     )
 
     scale = layer.weight_scale_inv.data
     packed_ue8m0 = scale.dtype == torch.int32  # DeepGEMM layout
     if packed_ue8m0:
         scale = inverse_transform_scale_ue8m0(scale, mn=layer.weight.shape[0])
+    weight = layer.weight.data
+    if getattr(layer, "aiter_bpreshuffled", False):
+        # Gather the row-major weight; the post-load step below preshuffles the
+        # replica for its own shape.
+        weight = unshuffle_aiter_fp8_weight(weight)
     replica = torch.nn.Module()
     replica.weight = torch.nn.Parameter(
-        group.all_gather(layer.weight.data, dim=0), requires_grad=False
+        group.all_gather(weight, dim=0), requires_grad=False
     )
     scale = group.all_gather(scale, dim=0)
     if packed_ue8m0:

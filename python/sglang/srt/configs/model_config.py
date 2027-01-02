@@ -812,6 +812,27 @@ def get_dsa_index_kpool_compress(config: PretrainedConfig) -> bool:
 
 REQUANTIZATION_METHODS = ["quark_mxfp4"]
 
+# The linears a NextN draft layer may own. Online MXFP4 unquantizes all of them,
+# so each one has to be BF16 in the checkpoint before the draft can take it.
+_MLA_DRAFT_LINEARS = (
+    "eh_proj",
+    "self_attn.q_a_proj",
+    "self_attn.q_b_proj",
+    "self_attn.kv_a_proj_with_mqa",
+    "self_attn.kv_b_proj",
+    "self_attn.o_proj",
+)
+_DSA_DRAFT_LINEARS = (
+    "self_attn.indexer.wq_b",
+    "self_attn.indexer.wk",
+    "self_attn.indexer.weights_proj",
+)
+_SHARED_EXPERT_DRAFT_LINEARS = (
+    "mlp.shared_experts.gate_proj",
+    "mlp.shared_experts.up_proj",
+    "mlp.shared_experts.down_proj",
+)
+
 
 def get_num_indexer_layers(config) -> int:
     """Layer count for the global indexer-topk capturer's host buffer.
@@ -2377,6 +2398,65 @@ class ModelConfig:
             "Step 2: Deploy the exported model."
         )
 
+    def _is_online_mxfp4_moe_draft(
+        self, checkpoint_quant_method: str, quant_cfg: Optional[dict]
+    ) -> bool:
+        """An explicit mxfp4 draft over a quark checkpoint whose MTP layer is
+        wholly BF16 (GLM-5.2 MXFP4): Mxfp4Config then quantizes its FusedMoE
+        experts online and keeps every linear BF16. A checkpoint that quantized
+        any of them (GLM-5.3 MXFP4), or an arch without mxfp4, keeps quark."""
+        if not (
+            self.is_draft_model
+            and self.is_draft_quantization_explicit
+            and is_gfx95_supported()
+            and self.quantization == "mxfp4"
+            and checkpoint_quant_method == "quark"
+        ):
+            return False
+        # Deferred with the rest of the quark package's imports.
+        from sglang.srt.layers.quantization.quark.utils import should_ignore_layer
+
+        exclude = (quant_cfg or {}).get("exclude") or ()
+        config = self.hf_text_config
+        linears = _MLA_DRAFT_LINEARS
+        if is_deepseek_dsa(self.hf_config):
+            linears += _DSA_DRAFT_LINEARS
+        if getattr(config, "n_shared_experts", None):
+            linears += _SHARED_EXPERT_DRAFT_LINEARS
+
+        def is_bf16(depth: int, module: str) -> bool:
+            # The MTP depths are appended after the trunk, under either of the two
+            # spellings the NextN loader takes. Quark tries exclude before any
+            # layer, layer-type or global scheme, so its own match settles this.
+            return any(
+                should_ignore_layer(
+                    f"{root}.layers.{config.num_hidden_layers + depth}.{module}",
+                    ignore=exclude,
+                )
+                for root in ("model", "model.language_model")
+            )
+
+        quantized = []
+        for depth in range(getattr(config, "num_nextn_predict_layers", None) or 1):
+            quantized += [name for name in linears if not is_bf16(depth, name)]
+            # A pattern may cover the experts one by one and not the bank.
+            if not (
+                is_bf16(depth, "mlp.experts")
+                or is_bf16(depth, "mlp.experts.0.gate_proj")
+            ):
+                quantized.append("mlp.experts")
+        if quantized:
+            logger.info_once(
+                "Draft mxfp4 over quark: the checkpoint quantizes "
+                f"{quantized} of the draft layer; keeping its quark schemes."
+            )
+        else:
+            logger.info_once(
+                "Draft mxfp4 over quark: the draft layer is BF16 in the "
+                "checkpoint, so its MoE experts are quantized to MXFP4 online."
+            )
+        return not quantized
+
     # adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/config.py
     def _verify_quantization(self) -> None:
         # Deferred: the registry imports every quantization method's kernels.
@@ -2542,9 +2622,14 @@ class ModelConfig:
                     )
                 elif self.is_draft_model and not (
                     self.is_draft_quantization_explicit
-                    and self.quantization in REQUANTIZATION_METHODS
                     and is_hip()
-                    and is_qwen3_5_mtp_draft(self.hf_config)
+                    and (
+                        (
+                            self.quantization in REQUANTIZATION_METHODS
+                            and is_qwen3_5_mtp_draft(self.hf_config)
+                        )
+                        or self._is_online_mxfp4_moe_draft(quant_method, quant_cfg)
+                    )
                 ):
                     # Allow auto-detection of quantization from checkpoint for draft model
                     # only if the CLI quantization is not compatible. An explicit
@@ -2556,6 +2641,8 @@ class ModelConfig:
                         f"Using draft model's detected quantization: {quant_method}"
                     )
                     self.quantization = quant_method
+                elif self._is_online_mxfp4_moe_draft(quant_method, quant_cfg):
+                    pass  # Keep mxfp4; the check above logged why.
                 elif self.quantization in REQUANTIZATION_METHODS:
                     logger.info_once(
                         f"Requantizing from quant_method='{quant_method}' to the requested online quantization='{self.quantization}'. Beware that requantization may incur a loss in accuracy, the requantized model should be re-validated/re-evaluated. More details at https://docs.sglang.io/advanced_features/quantization.html#online-quantization."
