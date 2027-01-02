@@ -5,7 +5,9 @@ from sglang.cli.utils import (
     get_is_diffusion_model,
     get_model_path,
     get_pipeline_class_name,
+    is_diffusers_model_on_disk,
     is_registered_native_pipeline,
+    start_diffusion_workers,
 )
 
 
@@ -26,6 +28,8 @@ def generate(args, extra_argv):
         return
 
     model_path = get_model_path(extra_argv)
+    if is_diffusers_model_on_disk(model_path):
+        start_diffusion_workers(extra_argv)
     # An explicit --pipeline-class-name naming a registered native diffusion
     # pipeline (e.g. FLUX.3's Flux3ImagePipeline) is treated as a diffusion signal even
     # when model_path itself is not auto-detectable (bare .safetensors, no
@@ -34,6 +38,7 @@ def generate(args, extra_argv):
         model_path
     ) or is_registered_native_pipeline(get_pipeline_class_name(extra_argv))
     if is_diffusion_model:
+        start_diffusion_workers(extra_argv)
         from sglang.multimodal_gen.runtime.entrypoints.cli.generate import (
             add_multimodal_gen_generate_args,
             generate_cmd,

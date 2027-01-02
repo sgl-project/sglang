@@ -1483,6 +1483,7 @@ class NativeOutputValidityTest(unittest.TestCase):
                 patch(
                     "sglang.multimodal_gen.runtime.entrypoints.cli.serve.execute_serve_cmd"
                 ) as exec_mock,
+                patch.object(cli_serve, "start_diffusion_workers"),
             ):
                 cli_serve._run_diffusion(
                     ServeRequest(

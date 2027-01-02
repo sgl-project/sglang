@@ -214,7 +214,7 @@ class TestServeDirectLaunch(CustomTestCase):
                 patch("sglang.cli.serve_backends.entry_points", return_value=[])
             )
             stack.enter_context(patch("sglang.srt.plugins.load_plugins"))
-            stack.enter_context(patch("sglang.cli.serve.kill_process_tree"))
+            stack.enter_context(patch("sglang.srt.utils.kill_process_tree"))
             serve(None, list(argv))
         return ran
 

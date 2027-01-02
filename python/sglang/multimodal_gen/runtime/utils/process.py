@@ -89,6 +89,17 @@ def hold_nvml() -> None:
         pass  # not an NVIDIA host
 
 
+def init_gpu_drivers() -> None:
+    """Hold NVML and initialize CUDA, which creates no context.
+
+    Both calls release the GIL, so a thread can run them while the process
+    imports. A later initialization waits for this one and returns at once.
+    """
+    hold_nvml()
+    with contextlib.suppress(OSError):  # not an NVIDIA host
+        ctypes.CDLL("libcuda.so.1").cuInit(0)
+
+
 @contextlib.contextmanager
 def cache_package_distributions() -> Iterator[None]:
     """Share the expensive distribution scan during worker imports only."""

@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -202,6 +203,12 @@ class TestSpawnedWorkerReceivesPluginOverride(unittest.TestCase):
     """
 
     def test_lifecycle_precedes_worker_import_and_argument_materialization(self):
+        self._check_lifecycle(early=False)
+
+    def test_a_worker_started_before_its_spec_keeps_the_lifecycle(self):
+        self._check_lifecycle(early=True)
+
+    def _check_lifecycle(self, early):
         # The parent has a real ServerArgs object; the process boundary must
         # keep its class opaque until bootstrap chooses to materialize it.
         # Imported before the fake dist reaches sys.path: this resolves the
@@ -226,12 +233,19 @@ class TestSpawnedWorkerReceivesPluginOverride(unittest.TestCase):
                 pipe_writer=writer,
             )
 
+            spec_reader, spec_writer = mp.Pipe(duplex=False)
             process = mp.get_context("spawn").Process(
-                target=worker_bootstrap.bootstrap_scheduler_process,
-                args=(spec,),
+                target=(
+                    worker_bootstrap.bootstrap_early_scheduler_process
+                    if early
+                    else worker_bootstrap.bootstrap_scheduler_process
+                ),
+                args=(spec_reader, writer, True) if early else (spec,),
             )
             process.start()
             writer.close()
+            if early:
+                spec_writer.send(("early", replace(spec, pipe_writer=None)))
             self.addCleanup(process.join, 10)
             self.addCleanup(process.kill)
 

@@ -19,10 +19,15 @@ Keep module scope limited to the standard library and import-neutral types.
 
 from __future__ import annotations
 
+import importlib
 import logging
+import multiprocessing
+import os
 import sys
+import threading
+from concurrent.futures import Future
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -49,6 +54,7 @@ _PRE_ACTIVATION_MODULES = (
     "sglang.multimodal_gen.envs",
     "sglang.multimodal_gen.runtime.platforms",
     "sglang.multimodal_gen.runtime.utils",
+    "sglang.multimodal_gen.runtime.managers.early_workers",
     "sglang.multimodal_gen.runtime.managers.worker_bootstrap",
 )
 _MAX_REPORTED_MODULES = 5
@@ -120,14 +126,56 @@ class SchedulerProcessSpec:
     local_rank: int
     rank: int
     server_args: ServerArgsPayload
-    pipe_writer: Connection
+    # None for a worker that started before its spec and has the pipe already
+    pipe_writer: Connection | None
     # The launcher resolved the model under registry.defer_pipeline_import(),
     # so this process resolves it the same way and reports a failed import.
     defer_pipeline_import: bool = False
+    # variables that the launcher set after it started this process
+    environ: dict[str, str] = field(default_factory=dict)
 
 
 def bootstrap_scheduler_process(spec: SchedulerProcessSpec) -> None:
     """Initialize a child in dependency order, then invoke its worker."""
+    known: Future[SchedulerProcessSpec] = Future()
+    known.set_result(spec)
+    # Every rank re-executes the same script, so one rank reporting is enough.
+    _bootstrap_scheduler_process(known, report_early_imports=spec.rank == 0)
+
+
+def bootstrap_early_scheduler_process(
+    spec_reader: Connection, pipe_writer: Connection, report_early_imports: bool
+) -> None:
+    """Run the worker whose spec arrives while this process imports the runtime.
+
+    Until then the launcher can fail or turn out not to need this worker. It
+    reports that itself, so this process ends without a message of its own.
+    """
+    from sglang.multimodal_gen.runtime.utils.process import init_gpu_drivers
+
+    coming: Future[SchedulerProcessSpec] = Future()
+
+    def receive() -> None:
+        try:
+            name, spec = spec_reader.recv()
+        except BaseException:
+            os._exit(1)
+        multiprocessing.current_process().name = name
+        os.environ.update(spec.environ)
+        coming.set_result(replace(spec, pipe_writer=pipe_writer))
+
+    threading.Thread(target=receive, name="worker spec", daemon=True).start()
+    threading.Thread(target=init_gpu_drivers, name="gpu-drivers", daemon=True).start()
+    try:
+        _bootstrap_scheduler_process(coming, report_early_imports)
+    except BaseException:
+        coming.result()
+        raise
+
+
+def _bootstrap_scheduler_process(
+    coming: Future[SchedulerProcessSpec], report_early_imports: bool
+) -> None:
     # Arm PDEATHSIG before any vendor code runs: everything below can block,
     # and a child that hangs there would outlive a dead launcher.
     from sglang.multimodal_gen.runtime.utils.process import (
@@ -142,8 +190,7 @@ def bootstrap_scheduler_process(spec: SchedulerProcessSpec) -> None:
     use_thread_lock_for_tqdm()
     hold_nvml()
 
-    # Every rank re-executes the same script, so one rank reporting is enough.
-    if spec.rank == 0:
+    if report_early_imports:
         _warn_if_runtime_imported_early()
 
     with cache_package_distributions(), defer_full_gc_for_imports():
@@ -162,9 +209,18 @@ def bootstrap_scheduler_process(spec: SchedulerProcessSpec) -> None:
         load_plugins()
         apply_plugin_hooks()
 
-        server_args = spec.server_args.materialize()
-
         from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        # An NPU worker needs its server args before this import, see below.
+        if not coming.done() and not current_platform.is_npu():
+            importlib.import_module("sglang.multimodal_gen.runtime.managers.gpu_worker")
+
+        spec = coming.result()
+        if allocator := spec.environ.get("PYTORCH_CUDA_ALLOC_CONF"):
+            import torch
+
+            torch._C._accelerator_setAllocatorSettings(allocator)
+        server_args = spec.server_args.materialize()
 
         # Importing gpu_worker can initialize the NPU via Triton autotuning.
         # CANN 9.2 must see MindIE-SD's custom operators before that happens.

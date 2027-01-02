@@ -9,6 +9,7 @@ import time
 import traceback
 from collections.abc import Callable
 from contextlib import ExitStack, suppress
+from dataclasses import replace
 from functools import partial
 from multiprocessing.connection import Connection, wait
 from typing import TYPE_CHECKING
@@ -25,6 +26,7 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
     get_realtime_model_adapter_cls,
 )
 from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import SchedulerClient
+from sglang.multimodal_gen.runtime.managers.early_workers import take_early_workers
 from sglang.multimodal_gen.runtime.managers.worker_bootstrap import (
     PIPELINE_IMPORT_FAILED_EXIT_CODE,
     SDMA_FAILURE_EXIT_CODE,
@@ -220,22 +222,31 @@ def _start_scheduler_processes(
     import_deferred = is_pipeline_import_deferred()
     with ExitStack() as pipes:
         try:
+            # A worker that start_early_workers has started only gets its spec here.
+            early_workers = take_early_workers([gpu for gpu, _ in ranks], numa_node)
+            processes.extend(worker.process for worker in early_workers.values())
             # all ranks must start before any waits for NCCL initialization
             for local_rank, rank in ranks:
-                reader, writer = context.Pipe(duplex=False)
-                pipes.enter_context(reader)
-                pipes.enter_context(writer)
+                name = f"{name_prefix}{rank}"
                 spec = SchedulerProcessSpec(
                     local_rank,
                     rank,
                     server_args,
-                    writer,
+                    None,
                     import_deferred,
                 )
+                if worker := early_workers.get(local_rank):
+                    pipes.enter_context(worker.reader)
+                    worker.send_spec(name, spec)
+                    pending[worker.reader] = worker.process
+                    continue
+                reader, writer = context.Pipe(duplex=False)
+                pipes.enter_context(reader)
+                pipes.enter_context(writer)
                 process = context.Process(
                     target=bootstrap_scheduler_process,
-                    args=(spec,),
-                    name=f"{name_prefix}{rank}",
+                    args=(replace(spec, pipe_writer=writer),),
+                    name=name,
                     daemon=True,
                 )
                 with spawn_on_gpu_numa_node(numa_node, local_rank):
