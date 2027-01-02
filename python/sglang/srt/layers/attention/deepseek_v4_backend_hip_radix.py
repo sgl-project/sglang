@@ -622,21 +622,21 @@ class DSV4AttnMetadata:
 
         (
             self.c4_out_loc,
-            _,
             self.c4_topk_lengths_raw,
             self.c4_topk_lengths_clamp1,
             self.c128_out_loc,
-            _,
             self.c128_topk_lengths_raw,
             self.c128_topk_lengths_clamp1,
             self.c128_page_indices,
+            _,
+            _,
         ) = _init_compression_metadata_triton(
             self.seq_lens_casual,
-            self.positions_casual,
             self.raw_out_loc,
             self.page_table,
             self.page_size,
             compute_page_indices=True,
+            write_c128_seq_lens_raw=True,
         )
 
         self.c128_page_indices = _pad_last_dim(self.c128_page_indices)

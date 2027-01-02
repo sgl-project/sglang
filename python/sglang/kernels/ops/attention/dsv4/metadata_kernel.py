@@ -68,15 +68,14 @@ def fill_all_compressed_indices(
 @triton.jit(do_not_specialize=["bs", "num_write_tokens", "c128_cur_max_seq_len"])
 def _init_compressed_attn_metadata_kernel(
     seq_lens_ptr,
-    positions_ptr,
     raw_out_loc_ptr,
     page_table_ptr,
     c4_out_loc_ptr,
-    c4_positions_ptr,
     c4_seq_lens_raw_ptr,
     c4_seq_lens_clamp1_ptr,
+    c4_sparse_topk_lengths_ptr,
+    c4_sparse_page_indices_ptr,
     c128_out_loc_ptr,
-    c128_positions_ptr,
     c128_seq_lens_raw_ptr,
     c128_seq_lens_clamp1_ptr,
     c128_page_indices_ptr,
@@ -87,36 +86,49 @@ def _init_compressed_attn_metadata_kernel(
     c128_page_size: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     COMPUTE_PAGE_INDICES: tl.constexpr,
+    WRITE_C128_RAW: tl.constexpr,
+    C4_SPARSE_TOPK: tl.constexpr,
+    C4_SPARSE_PADDED: tl.constexpr,
+    C4_BLOCK_SIZE: tl.constexpr,
 ):
     batch_id = tl.program_id(0)
     if batch_id >= bs:
         return
 
     seq_len = tl.load(seq_lens_ptr + batch_id)
-    position = tl.load(positions_ptr + batch_id)
     is_write_token = batch_id < num_write_tokens
     raw_out_loc = tl.load(raw_out_loc_ptr + batch_id, mask=is_write_token, other=0)
 
     c4_should_compress = (seq_len % 4) == 0
     c4_out_loc = tl.where(c4_should_compress, raw_out_loc // 4, 0)
-    c4_positions = position & (~3)
     c4_seq_lens_raw = seq_len // 4
     c4_seq_lens_clamp1 = tl.maximum(c4_seq_lens_raw, 1)
 
     tl.store(c4_out_loc_ptr + batch_id, c4_out_loc, mask=is_write_token)
-    tl.store(c4_positions_ptr + batch_id, c4_positions)
     tl.store(c4_seq_lens_raw_ptr + batch_id, c4_seq_lens_raw)
     tl.store(c4_seq_lens_clamp1_ptr + batch_id, c4_seq_lens_clamp1)
+    if C4_SPARSE_TOPK > 0:
+        tl.store(
+            c4_sparse_topk_lengths_ptr + batch_id,
+            tl.minimum(c4_seq_lens_clamp1, C4_SPARSE_TOPK),
+        )
+        c4_base = batch_id * C4_SPARSE_PADDED
+        for block_start in tl.range(0, C4_SPARSE_PADDED, C4_BLOCK_SIZE):
+            c4_offs = block_start + tl.arange(0, C4_BLOCK_SIZE)
+            tl.store(
+                c4_sparse_page_indices_ptr + c4_base + c4_offs,
+                -1,
+                mask=c4_offs < C4_SPARSE_PADDED,
+            )
 
     c128_should_compress = (seq_len % 128) == 0
     c128_out_loc = tl.where(c128_should_compress, raw_out_loc // 128, 0)
-    c128_positions = position & (~127)
     c128_seq_lens_raw = seq_len // 128
     c128_seq_lens_clamp1 = tl.maximum(c128_seq_lens_raw, 1)
 
     tl.store(c128_out_loc_ptr + batch_id, c128_out_loc, mask=is_write_token)
-    tl.store(c128_positions_ptr + batch_id, c128_positions)
-    tl.store(c128_seq_lens_raw_ptr + batch_id, c128_seq_lens_raw)
+    if WRITE_C128_RAW:
+        tl.store(c128_seq_lens_raw_ptr + batch_id, c128_seq_lens_raw)
     tl.store(c128_seq_lens_clamp1_ptr + batch_id, c128_seq_lens_clamp1)
 
     if COMPUTE_PAGE_INDICES:
@@ -149,20 +161,21 @@ def _init_compressed_attn_metadata_kernel(
 
 def _init_compressed_attn_metadata_triton(
     seq_lens: torch.Tensor,
-    positions: torch.Tensor,
     raw_out_loc: torch.Tensor,
     page_table: Optional[torch.Tensor] = None,
     page_size: int = 0,
     compute_page_indices: bool = True,
+    write_c128_seq_lens_raw: bool = False,
+    c4_sparse_topk: int = 0,
 ) -> Tuple[
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
+    Optional[torch.Tensor],
     torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
     Optional[torch.Tensor],
 ]:
     bs = seq_lens.shape[0]
@@ -176,13 +189,28 @@ def _init_compressed_attn_metadata_triton(
     device = seq_lens.device
 
     c4_out_loc = torch.empty(num_write_tokens, dtype=torch.int64, device=device)
-    c4_positions = torch.empty(bs, dtype=torch.int32, device=device)
     c4_seq_lens_raw = torch.empty(bs, dtype=torch.int32, device=device)
     c4_seq_lens_clamp1 = torch.empty(bs, dtype=torch.int32, device=device)
 
+    if c4_sparse_topk > 0:
+        c4_sparse_padded = triton.cdiv(c4_sparse_topk, 64) * 64
+        c4_sparse_topk_lengths = torch.empty(bs, dtype=torch.int32, device=device)
+        c4_sparse_page_indices = torch.empty(
+            bs, c4_sparse_padded, dtype=torch.int32, device=device
+        )
+        c4_block_size = min(triton.next_power_of_2(c4_sparse_padded), 512)
+    else:
+        c4_sparse_padded = 0
+        c4_sparse_topk_lengths = None
+        c4_sparse_page_indices = None
+        c4_block_size = 64
+
     c128_out_loc = torch.empty(num_write_tokens, dtype=torch.int64, device=device)
-    c128_positions = torch.empty(bs, dtype=torch.int32, device=device)
-    c128_seq_lens_raw = torch.empty(bs, dtype=torch.int32, device=device)
+    c128_seq_lens_raw = (
+        torch.empty(bs, dtype=torch.int32, device=device)
+        if write_c128_seq_lens_raw
+        else None
+    )
     c128_seq_lens_clamp1 = torch.empty(bs, dtype=torch.int32, device=device)
 
     if compute_page_indices:
@@ -211,22 +239,21 @@ def _init_compressed_attn_metadata_triton(
     grid = (bs,)
     _init_compressed_attn_metadata_kernel[grid](
         seq_lens,
-        positions,
         raw_out_loc,
         page_table,
         c4_out_loc,
-        c4_positions,
         c4_seq_lens_raw,
         c4_seq_lens_clamp1,
+        c4_sparse_topk_lengths
+        if c4_sparse_topk_lengths is not None
+        else c4_seq_lens_raw,
+        c4_sparse_page_indices
+        if c4_sparse_page_indices is not None
+        else c4_seq_lens_raw,
         c128_out_loc,
-        c128_positions,
-        c128_seq_lens_raw,
+        c128_seq_lens_raw if c128_seq_lens_raw is not None else c4_seq_lens_raw,
         c128_seq_lens_clamp1,
-        (
-            c128_page_indices
-            if c128_page_indices is not None
-            else torch.empty(0, dtype=torch.int32, device=device)
-        ),
+        c128_page_indices if c128_page_indices is not None else c4_seq_lens_raw,
         bs,
         num_write_tokens,
         max_pages,
@@ -234,46 +261,52 @@ def _init_compressed_attn_metadata_triton(
         c128_page_size,
         BLOCK_SIZE,
         compute_page_indices,
+        write_c128_seq_lens_raw,
+        c4_sparse_topk,
+        c4_sparse_padded,
+        c4_block_size,
     )
 
     return (
         c4_out_loc,
-        c4_positions,
         c4_seq_lens_raw,
         c4_seq_lens_clamp1,
         c128_out_loc,
-        c128_positions,
         c128_seq_lens_raw,
         c128_seq_lens_clamp1,
         c128_page_indices,
+        c4_sparse_topk_lengths,
+        c4_sparse_page_indices,
     )
 
 
 def init_compression_metadata(
     seq_lens: torch.Tensor,
-    positions: torch.Tensor,
     raw_out_loc: torch.Tensor,
     page_table: Optional[torch.Tensor] = None,
     page_size: int = 0,
     compute_page_indices: bool = True,
+    write_c128_seq_lens_raw: bool = False,
+    c4_sparse_topk: int = 0,
 ) -> Tuple[
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
+    Optional[torch.Tensor],
     torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
     Optional[torch.Tensor],
 ]:
     return _init_compressed_attn_metadata_triton(
         seq_lens,
-        positions,
         raw_out_loc,
         page_table,
         page_size,
         compute_page_indices,
+        write_c128_seq_lens_raw,
+        c4_sparse_topk,
     )
 
 
