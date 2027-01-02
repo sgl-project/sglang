@@ -31,7 +31,10 @@ maybe_stub_modules(
 from sglang.srt.hardware_backend.npu.dsv4 import (  # noqa: E402
     dsv4_memory_pool as pool_mod,
 )
-from sglang.srt.hardware_backend.npu.dsv4 import dsv4_rope  # noqa: E402
+from sglang.srt.hardware_backend.npu.dsv4 import (  # noqa: E402
+    dsv4_rope,
+    model_ops,
+)
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (  # noqa: E402
     NPUDSV4KVLayout,
 )
@@ -748,6 +751,43 @@ class TestPackedWrites(CustomTestCase):
 
 
 class TestRadixNormRopeWrite(CustomTestCase):
+    def test_dspark_ring_sink(self):
+        """Masked DSpark writes use the first padding row and leave row tails intact."""
+        ring = _make_single(NPUDSV4KVLayout.V4_FP8, layer_num=3, qk_nope_head_dim=448)
+        pool = _make_pool(swa_kv_pool=ring, swa_req_ring_size=128, request_window=None)
+        for buf in ring.kv_buffer:
+            buf.view(torch.uint8).fill_(7)
+
+        def write(x, weight, scale, gamma, cos, sin, slots, *, caches, eps):
+            for cache in caches:
+                cache[slots, :590] = 0
+
+        freqs = torch.ones(2, 32, dtype=torch.complex64)
+        rotary = dsv4_rope.Dsv4NpuRoPE.for_freqs(freqs)
+        rotary.ensure_tables(torch.bfloat16)
+        self.addCleanup(rotary._instances.pop, id(freqs))
+        attns = [
+            SimpleNamespace(layer_id=i, freqs_cis=freqs, eps=1e-6, wkv=None)
+            for i in range(3)
+        ]
+        draft = SimpleNamespace(
+            stages=[SimpleNamespace(self_attn=a) for a in attns],
+            _dspark_commit=(write, torch.empty(0, dtype=torch.uint8), None, None),
+            _project_main_hidden=lambda x, **kw: x,
+            _commit_kv_input=lambda x, linears, **kw: x,
+        )
+        hidden = torch.ones(2, 128, dtype=torch.bfloat16)
+        args = (draft, hidden, torch.tensor([3, -1]), torch.arange(2), pool)
+        self.assertTrue(model_ops.dspark_commit_kv(*args))
+        for buf in ring.kv_buffer:
+            rows = buf.view(torch.uint8).view(-1, 608)
+            expected = torch.full_like(rows, 7)
+            expected[[3, ring.size], :590] = 0
+            torch.testing.assert_close(rows, expected)
+
+        ring.kv_cache_total_dim = 640
+        self.assertFalse(model_ops.dspark_commit_kv(*args))
+
     def test_fused_norm_rope_then_store(self):
         for storage, sink in (("paged", None), ("draft_ring", 8), ("workspace", 11)):
             with self.subTest(storage=storage):
