@@ -108,10 +108,88 @@ def _routed_matmul(
     return out
 
 
-def routed_expert_matmul(x, dst2src, top_k, weight, scales, metadata):
+def _cute_routed_matmul(
+    device,
+    rows,
+    weight,
+    scales,
+    metadata,
+    quantize,
+    *,
+    max_expert_rows=None,
+):
+    """SM100 CuTeDSL persistent grouped MXFP8 GEMM over routed rows with
+    CUTLASS 128x4 swizzled activation and weight scales."""
+    from sglang.kernels.ops.gemm.inkling2_cute_grouped_mxfp8 import (
+        routed_swap_mxfp8_matmul,
+    )
+
+    experts, output_size, width = weight.shape
+    counts, offsets, schedule = metadata
+    out = torch.empty((rows, output_size), dtype=torch.bfloat16, device=device)
+    if not rows:
+        return out
+    sm_count = _sm_count(device)
+    scale_rows = (rows + 127 * experts + 127) // 128 * 128
+    x_scales = torch.empty(scale_rows * (width // 32), dtype=torch.uint8, device=device)
+    values = torch.empty((rows, width), dtype=torch.float8_e4m3fn, device=device)
+    quantize(routed_quant_module(width), values, x_scales, sm_count)
+    routed_swap_mxfp8_matmul(
+        values,
+        x_scales,
+        weight,
+        scales,
+        counts,
+        offsets,
+        schedule,
+        out,
+        max_expert_rows=max_expert_rows,
+    )
+    return out
+
+
+def routed_expert_matmul(
+    x,
+    dst2src,
+    top_k,
+    weight,
+    scales,
+    metadata,
+    *,
+    swizzled_scales: bool = False,
+    max_expert_rows: int | None = None,
+):
     """Grouped MXFP8 GEMM over the routed token rows of x (row r reads token
-    dst2src[r] // top_k), quantizing the token rows once."""
-    values, x_scales = mxfp8_quantize(x.contiguous())
+    dst2src[r] // top_k). With swizzled_scales=True, scales must be in the
+    CUTLASS 128x4 layout from swizzle_blockscale and execution uses the SM100
+    CuTeDSL persistent grouped GEMM."""
+    x_c = x.contiguous()
+    if swizzled_scales:
+        if x_c.dtype != torch.bfloat16:
+            raise ValueError("Routed CuTeDSL MXFP8 quantize expects bfloat16 input")
+        offsets = metadata[1]
+
+        def quantize(module, values, x_scales, sm_count):
+            module.mxfp8_quantize_routed(
+                x_c,
+                dst2src,
+                values.view(torch.uint8),
+                x_scales,
+                offsets,
+                top_k,
+                sm_count,
+            )
+
+        return _cute_routed_matmul(
+            x_c.device,
+            dst2src.numel(),
+            weight,
+            scales,
+            metadata,
+            quantize,
+            max_expert_rows=max_expert_rows,
+        )
+    values, x_scales = mxfp8_quantize(x_c)
     return _routed_matmul(
         values,
         x_scales,
@@ -149,10 +227,46 @@ def _swiglu_quantize(gate_up, gammas, gate_cap, up_cap, offsets):
 
 
 def routed_swiglu_expert_matmul(
-    gate_up, gammas, gate_cap, up_cap, weight, scales, metadata, tokens
+    gate_up,
+    gammas,
+    gate_cap,
+    up_cap,
+    weight,
+    scales,
+    metadata,
+    tokens,
+    *,
+    swizzled_scales: bool = False,
+    max_expert_rows: int | None = None,
 ):
     """Grouped MXFP8 GEMM over the capped swiglu of the gate_up rows, with the
-    swiglu fused into the activation quantization."""
+    swiglu fused into the activation quantization. With swizzled_scales=True,
+    scales must be in the CUTLASS 128x4 layout from swizzle_blockscale and
+    execution uses the SM100 CuTeDSL persistent grouped GEMM."""
+    if swizzled_scales:
+        offsets = metadata[1]
+
+        def quantize(module, values, x_scales, sm_count):
+            module.mxfp8_swiglu_quantize_swizzled(
+                gate_up,
+                gammas,
+                values.view(torch.uint8),
+                x_scales,
+                offsets,
+                gate_cap,
+                up_cap,
+                sm_count,
+            )
+
+        return _cute_routed_matmul(
+            gate_up.device,
+            gate_up.shape[0],
+            weight,
+            scales,
+            metadata,
+            quantize,
+            max_expert_rows=max_expert_rows,
+        )
     values, x_scales = _swiglu_quantize(gate_up, gammas, gate_cap, up_cap, metadata[1])
     return _routed_matmul(
         values, x_scales, gate_up.shape[0], tokens, weight, scales, metadata, None, 1
