@@ -1217,6 +1217,7 @@ def _ring_server_args(
         dp_size=dp,
         tp_size=tp,
         pp_size=pp,
+        component_paths={},
         enable_cfg_parallel=False,
         attention_backend=attention_backend,
         component_attention_backends=None,

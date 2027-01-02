@@ -78,7 +78,7 @@ For a single RTX 5090 or RTX PRO 6000 Blackwell, see [single-GPU options for GPT
 
 [MAGI-2](https://huggingface.co/sand-ai/MAGI-2) runs a 482B mixture-of-experts diffusion transformer (`Magi2BasePipeline`: 40 blocks, hidden size 6144, 64Q/8KV GQA with attention sinks, 4-stream mHC, 16-head × 256-expert top-8 MoE on blocks 2–37) that synthesizes video and synchronized 44.1 kHz stereo audio in one 16-step Euler trajectory without classifier-free guidance (`guidance_scale=1`). You can condition on text alone, lock the opening latent with a first frame, or pass ordered reference images, videos, and audio tracks (`ref_1`, `ref_2`, ...).
 
-Choose MAGI-2 for direct 720p/25 fps or 540p/12.5 fps generation with multimodal references. The [114B Preview and Refiner pipeline](/cookbook/diffusion/SandAI/MAGI-2-preview) uses separate checkpoints and a two-stage 1080p refiner; a MAGI-2 Base request runs a single stage and does not invoke the refiner automatically.
+MAGI-2 generates 720p and 540p directly. For [experimental 1080p output](#optional-1080p-refinement), keep the MAGI-2 Base checkpoint and load just the refiner from [MAGI-2-preview](/cookbook/diffusion/SandAI/MAGI-2-preview).
 
 <Note>
 **Environment parity notes from the native `MAGI-2/` reference code.**
@@ -776,6 +776,16 @@ Use the nested `target` object and omit top-level `fps` and `num_frames`:
 - **720p at 25 fps (default):** 1280 × 720 for 16:9. Frame count aligns to `4n + 2` including a repeated last frame (`50, 126, 250, 378, 502, 750` frames for `2, 5, 10, 15, 20, 30` seconds).
 - **540p at 12.5 fps:** Set `target.resolution` to `"540p"` and `target.fps` to `12.5` (896 × 512 for 16:9; `4n + 1` frames, e.g. `125` frames for 10 seconds). Both resolutions support all six native aspect ratios (`16:9`, `9:16`, `4:3`, `3:4`, `1:1`, `21:9`).
 
+### Optional 1080p refinement
+
+Base generates audio and video at 896 × 512 and 12.5 fps. The five-step Preview refiner upsamples only the video latents for 1920 × 1080 output at 25 fps (16:9 only). Keep the [Base checkpoint](#prepare-the-checkpoint) and download just the refiner weights.
+
+```bash Download the Preview refiner
+hf download sand-ai/MAGI-2-preview --include 'refiner/*' --local-dir /data/MAGI-2-preview
+```
+
+Pass `--component-paths.transformer_2 /data/MAGI-2-preview/refiner` at launch with TP=1 and Ring=1. For `sglang generate`, replace the size and frame options with `--target '{"resolution":"1080p","duration_seconds":2}'`. A resident BF16 refiner adds about 12.6 GiB per GPU.
+
 ### Override Cache-DiT presets per request
 
 With Cache-DiT enabled and no threshold or schedule overrides, a 16-step request uses **W8-S5** (`magi2_s5`). It skips video computation on steps 8, 10, 11, 13 and 14, counting from zero. On NVIDIA and AMD, audio can still run at every step when the video KV cache fits. Ascend skips the separate audio update by default.
@@ -878,6 +888,33 @@ On eight MI355Xs, Fast reduced peak allocation from 225.80 to 88.98 GiB per GPU 
 - **Memory** is the highest `torch.cuda.max_memory_allocated()` across ranks. It excludes unused allocator reservations and external buffers. Caching video KV can increase memory use even with smaller weights.
 - **Quality** compares against the same input on the same hardware in BF16 before encoding. PSNR uses global RGB error over all frames. LPIPS uses AlexNet v0.1 on 25 evenly spaced full-resolution frames. PCM cosine compares aligned stereo waveforms. These metrics measure similarity to one output. Listen to the audio and check identity and motion separately.
 </Accordion>
+
+### Optional 1080p refinement on NVIDIA
+
+On 4 × B300, each cell shows seconds for **720p direct / 1080p two-stage** on the same 10-second request (25 fps, seed 42). Both paths keep the refiner resident. Timings include audio and video decoding and exclude loading and MP4 encoding. Each configuration ran once after warmup.
+
+<table>
+  <thead><tr><th>Base profile</th><th>Text</th><th>First frame</th><th>Three images</th></tr></thead>
+  <tbody>
+    <tr><td>BF16, no cache</td><td>230.52 / 74.23</td><td>230.41 / 74.49</td><td>252.19 / 81.43</td></tr>
+    <tr><td>FP8 + FA + S5</td><td>152.48 / 57.70</td><td>152.56 / 57.98</td><td>167.48 / 62.66</td></tr>
+    <tr><td>FP8 + Sol-Attn2 D3 + S5</td><td>71.00 / 57.74</td><td>73.92 / 58.14</td><td>86.33 / 57.88</td></tr>
+  </tbody>
+</table>
+
+The [1080p path](#optional-1080p-refinement) used FlexAttention in the refiner. For text and first-frame inputs, the smaller Base pass fell below the 65,536-token Sol-Attn2 threshold and used dense FA. Three images kept Sol-Attn2 active.
+
+**Single GPU** (GPTQ INT4, 126 frames at 25 fps, D2, S7). The 1080p runs used Sol-Attn2 with `min_seq_len=16384` on Base.
+
+<table>
+  <thead><tr><th>GPU</th><th>Sol v1 720p</th><th>Sol-Attn2 720p</th><th>Sol-Attn2 + Refiner 1080p</th><th>Peak VRAM at 1080p</th></tr></thead>
+  <tbody>
+    <tr><td>RTX 5090</td><td>760 s</td><td>616 s</td><td>573 s</td><td>31.15 GiB</td></tr>
+    <tr><td>RTX PRO 6000 Blackwell</td><td>528 s</td><td>557 s</td><td>692 s</td><td>70.22 GiB</td></tr>
+  </tbody>
+</table>
+
+The RTX PRO 6000 runs kept 338.94 GiB of weights resident in host RAM.
 
 <a id="multi-node-scaling-2-x-8-mi355x" />
 

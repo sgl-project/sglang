@@ -280,6 +280,27 @@ class _WriteBackBatchingSuite:
         self.assertEqual(len(cache._fenced_write_acks), 0)
         cache.sanity_check()
 
+    def test_release_and_reset_wait_for_the_stream_fenced_copies(self):
+        """Host slots are destroyed or cleared only after the stream-fenced copies into them finish."""
+        setup_allocator_context()
+        for method in ("release_host_resources", "reset"):
+            with self.subTest(method):
+                cache, allocator, host_pool = self._fill_host_with_one_batch()
+                for seq in batch_seqs(1):
+                    insert_seq(cache, allocator, seq)
+                cc = _FencedController(cache.cache_controller, {id(host_pool): "kv"})
+                cc.load_fence_stream = cc.write_fence_stream
+                cc.forward_on_fence_stream = True
+                cc.copies_done = False
+                cc._stop_storage_threads = cc.reset = lambda: None
+                cache.cache_controller = cc
+                cache.evict(EvictParams(num_tokens=BATCH_TOKENS))
+
+                log = cc.log = []
+                host_pool.destroy = host_pool.clear = lambda: log.append("drop host")
+                getattr(cache, method)()
+                self.assertEqual(log, [("sync", 0), "drop host"])
+
     def test_allocation_reclaim_on_a_token_chain_batches_its_copies(self):
         """Regression: on a token-only chain, an allocation reclaim's write-back
         victims share one copy submission and one wait."""
