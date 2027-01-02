@@ -52,6 +52,7 @@ from sglang.srt.configs.nemotron_shortcut import (
     resolve_sdsa_indexer_dtype,
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
+from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import (
     dp_gather_replicate,
     dp_scatter,
@@ -707,9 +708,24 @@ class NemotronShortcutMoE(nn.Module):
                 routed_input, self.gate.weight, out_dtype=torch.float32
             )
         else:
-            router_logits = torch.mm(
-                routed_input, self.gate.weight.t(), out_dtype=torch.float32
-            )
+            router_logits = None
+            if (
+                0 < routed_input.shape[0] <= 8
+                and routed_input.is_cuda
+                and routed_input.dtype == torch.bfloat16
+                and routed_input.is_contiguous()
+                and self.gate.weight.dtype == torch.bfloat16
+                and envs.SGLANG_MISTRAL5_TRITON_GATE.get()
+            ):
+                from sglang.kernels.ops.gemm.fp8w_block32_gemv import (
+                    bf16_gemv_fp32,
+                )
+
+                router_logits = bf16_gemv_fp32(routed_input, self.gate.weight)
+            if router_logits is None:
+                router_logits = torch.mm(
+                    routed_input, self.gate.weight.t(), out_dtype=torch.float32
+                )
         topk_output = self.topk(routed_input, router_logits)
         if (
             self.tiny_fc1

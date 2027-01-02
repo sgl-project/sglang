@@ -168,7 +168,8 @@ class MistralLarge5WeightMapper:
     def map(self, name: str, tensor: torch.Tensor) -> list[tuple[str, torch.Tensor]]:
         if name.endswith(_QSCALE):
             module = name.removesuffix(_QSCALE)
-            if self._map_name(module + ".weight") is None:
+            mapped_weight = self._map_name(module + ".weight")
+            if mapped_weight is None or not self._is_mxfp8(mapped_weight):
                 return []
             return self._pair_mxfp8(module, "scale", tensor)
         mapped = self._map_name(name)
@@ -396,6 +397,11 @@ class MistralLarge5ForConditionalGeneration(nn.Module):
 
     def post_load_weights(self) -> None:
         self.model.language_model.prepare_inference_gates()
+        from sglang.srt.layers.quantization.mistral5_fp8w import (
+            prepare_fp8w_lm_head,
+        )
+
+        prepare_fp8w_lm_head(self.lm_head)
 
 
 def _load_mistral_large_5_weights(
