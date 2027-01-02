@@ -2111,14 +2111,20 @@ class EngramEmbedding(nn.Module):
         # A graph that captures this exchange cannot replay next to an idle,
         # eager DP rank (prefill_graph_tolerates_sum_len).
         note_dp_exchange_in_prefill_graph()
-        ids = indices.new_empty((sum(sizes), *indices.shape[1:]))
-        get_parallel().tp_group.all_gatherv(
-            indices.contiguous(), sizes=sizes, output=ids
-        )
-        if self.lookup == EngramLookup.REDUCE_SCATTER:
-            out = self._dp_reduce_scatter_lookup(ids, sizes)
+        if self.lookup == EngramLookup.ALL_TO_ALL and self.tp_size >= 4:
+            # At TP>=4, exchanging only each rank's owned columns via all-to-all
+            # cuts hash-ID comm bytes by 1/tp and beats all_gatherv + slice; at
+            # TP2 the transpose pack offsets the 2x ID savings.
+            out = self._dp_all_to_all_lookup(indices, sizes)
         else:
-            out = self._dp_all_to_all_lookup(ids, sizes)
+            ids = indices.new_empty((sum(sizes), *indices.shape[1:]))
+            get_parallel().tp_group.all_gatherv(
+                indices.contiguous(), sizes=sizes, output=ids
+            )
+            if self.lookup == EngramLookup.REDUCE_SCATTER:
+                out = self._dp_reduce_scatter_lookup(ids, sizes)
+            else:
+                out = self._dp_all_to_all_lookup(ids, sizes, ids_gathered=True)
         return out.view(*indices.shape, self.dim)
 
     def _dp_reduce_scatter_lookup(
@@ -2136,29 +2142,55 @@ class EngramEmbedding(nn.Module):
         return local
 
     def _dp_all_to_all_lookup(
-        self, ids: torch.Tensor, sizes: list[int]
+        self,
+        indices: torch.Tensor,
+        sizes: list[int],
+        *,
+        ids_gathered: bool = False,
     ) -> torch.Tensor:
         parallel = get_parallel()
         return self._all_to_all_lookup(
-            ids, sizes, parallel.tp_group, parallel.attn_dp_rank
+            indices,
+            sizes,
+            parallel.tp_group,
+            parallel.attn_dp_rank,
+            ids_gathered=ids_gathered,
         )
 
     def _all_to_all_lookup(
         self,
-        ids: torch.Tensor,
+        indices: torch.Tensor,
         sizes: list[int],
         group: GroupCoordinator,
         rank: int,
+        *,
+        ids_gathered: bool = True,
     ) -> torch.Tensor:
         """Look up this rank's own hash columns for every token, then send each rank
         its part, 1/tp of the bytes a reduce-scatter moves. Hash ids are [token,
-        n-gram size, head], so the columns are in that order. ``sizes`` and
-        ``rank`` describe token ownership in group order; that order must also
-        match the TP column shards established by the checkpoint loader."""
+        n-gram size, head], so the columns are in that order. When `ids_gathered` is
+        False (TP>=4), exchange only each rank's k hash columns via all-to-all
+        instead of gathering all columns first."""
         k, n = self._cols_per_rank, sizes[rank]
-        start = group.rank_in_group * k
-        own = ids.flatten(1)[:, start : start + k].contiguous()
-        values = self._owned_rows(own).view(own.shape[0], -1)
+        total = sum(sizes)
+        if ids_gathered:
+            start = group.rank_in_group * k
+            own = indices.flatten(1)[:, start : start + k].contiguous()
+        else:
+            send_ids = indices.reshape(n, self.tp_size, k).transpose(0, 1).contiguous()
+            own = indices.new_empty((total, k))
+            if len(set(sizes)) > 1:
+                torch.distributed.all_to_all_single(
+                    own,
+                    send_ids.view(self.tp_size * n, k),
+                    output_split_sizes=sizes,
+                    input_split_sizes=[n] * self.tp_size,
+                    group=group.device_group,
+                )
+            else:
+                # Equal counts (MAX_LEN batches, CUDA graphs) take the fixed-size collective.
+                group.all_to_all_single(own.view(-1), send_ids.view(-1))
+        values = self._owned_rows(own).view(total, -1)
         recv = values.new_empty((self.tp_size * n, values.shape[1]))
         if len(set(sizes)) > 1:
             torch.distributed.all_to_all_single(
