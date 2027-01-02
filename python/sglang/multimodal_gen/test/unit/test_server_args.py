@@ -1,3 +1,4 @@
+import inspect
 import json
 import os
 import subprocess
@@ -201,6 +202,36 @@ class TestPlatformLifecycleHooks(unittest.TestCase):
 
 
 class TestExplicitCliArgs(unittest.TestCase):
+    def test_async_tp_is_opt_in_and_keyword_only(self):
+        """A positional flag after tp_size would silently consume callers' pp_size."""
+        flag = inspect.signature(ServerArgs).parameters["enable_async_tp"]
+        self.assertIs(flag.kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertIs(flag.default, False)
+
+        parser = FlexibleArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        self.assertIs(parser.parse_args([]).enable_async_tp, False)
+        enabled = parser.parse_args(["--tp-size", "2", "--enable-async-tp"])
+        self.assertIs(enabled.enable_async_tp, True)
+        enabled.tp_size = 4
+        with self.assertRaisesRegex(
+            ValueError, "--enable-async-tp requires --tp-size 2"
+        ):
+            ServerArgs._validate_parallelism(enabled)
+
+        model = "nvidia/Cosmos3-Nano"
+        with self.assertRaisesRegex(ValueError, "DiT layerwise offload"):
+            _from_dict_without_model_resolution(
+                {
+                    "model_path": model,
+                    "num_gpus": 2,
+                    "tp_size": 2,
+                    "enable_async_tp": True,
+                    "performance_mode": "memory",
+                },
+                Cosmos3Config(model_path=model),
+            )
+
     def test_prepare_uses_its_argv_not_process_flags(self):
         argv = [
             "--model-path",

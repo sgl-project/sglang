@@ -337,6 +337,12 @@ class Fp8ScaledMMOp(BaseFusedOp):
 _FP8_SCALED_MM = register_fused_op(Fp8ScaledMMOp(), __name__, "_FP8_SCALED_MM")
 
 register_op(
+    "gemm.fp8_scaled_mm_out",
+    KernelBackend.AOT,
+    spec.CUDA_SM89_PLUS,
+    target="sgl_kernel:fp8_scaled_mm_out",
+)
+register_op(
     "gemm.dual_gemm_swiglu",
     KernelBackend.CUTE_DSL,
     spec.CUDA_SM10X,
@@ -396,6 +402,25 @@ def fp8_scaled_mm(
 ) -> torch.Tensor:
     """FP8 matmul with per-row A and per-column B scales."""
     return _FP8_SCALED_MM(mat_a, mat_b, scales_a, scales_b, out_dtype, bias)
+
+
+def fp8_scaled_mm_out(
+    mat_a: torch.Tensor,
+    mat_b: torch.Tensor,
+    scales_a: torch.Tensor,
+    scales_b: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    *,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Write the CUDA AOT FP8 matmul result directly into ``out`` and return it.
+
+    The [M, N] buffer determines the output dtype (FP16 or BF16). It must be
+    contiguous, 16-byte aligned, and must not overlap any input.
+    """
+    return get_kernel("gemm.fp8_scaled_mm_out", KernelBackend.AOT)(
+        mat_a, mat_b, scales_a, scales_b, bias, out=out
+    )
 
 
 def dual_gemm_swiglu_fp8(
@@ -502,6 +527,7 @@ __all__ = [
     "dual_gemm_swiglu_quack",
     "fp8_scaled_mm",
     "fp8_scaled_mm_cpu",
+    "fp8_scaled_mm_out",
     "kimi_k3_tiny_gemm",
     "low_latency_mxfp8_linear",
     "low_latency_mxfp8_supported",

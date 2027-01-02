@@ -25,6 +25,13 @@ def fp8_scaled_mm(mat_a, mat_b, scales_a, scales_b, out_dtype, bias=None):
     )
 
 
+def fp8_scaled_mm_out(mat_a, mat_b, scales_a, scales_b, bias=None, *, out):
+    torch.ops.sgl_kernel.fp8_scaled_mm_out.default(
+        mat_a, mat_b, scales_a, scales_b, bias, out
+    )
+    return out
+
+
 def sgl_per_token_group_quant_8bit(
     input: torch.Tensor,
     output_q: torch.Tensor,
