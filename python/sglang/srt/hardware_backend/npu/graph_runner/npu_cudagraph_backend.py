@@ -82,6 +82,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         self._device_id = self._device_module.current_device()
         self._tp_group = get_parallel().tp_group
         self._capture_stream = None
+        self._has_warmed_up = False
         self._memory_saver_adapter: Optional[Any] = TorchMemorySaverAdapter.create(
             enable=enable_memory_saver
             and get_bool_env_var("SGLANG_MEMORY_SAVER_CUDA_GRAPH")
@@ -385,18 +386,23 @@ class NPUCudaGraphBackend(BaseGraphBackend):
     @contextmanager
     def prepare_capture_forward(self, model, enable_compile, **kwargs):
         """Yield the capture forward callable; restore temporary state on exit."""
-        if enable_compile:
-            # fullgraph=False: holding it would mean reworking the msgspec
-            # state objects on the shared model execution path, which Dynamo
-            # cannot construct, for +0.07%..+1.25%.
-            yield torch.compile(
-                torch.no_grad()(model.forward),
-                fullgraph=False,
-                dynamic=False,
-                backend=get_compiler_backend("npugraph_ex"),
-            )
-        else:
-            yield model.forward
+        prev = self._capturing_compiled_forward
+        self._capturing_compiled_forward = bool(enable_compile)
+        try:
+            if enable_compile:
+                # fullgraph=False: holding it would mean reworking the msgspec
+                # state objects on the shared model execution path, which Dynamo
+                # cannot construct, for +0.07%..+1.25%.
+                yield torch.compile(
+                    torch.no_grad()(model.forward),
+                    fullgraph=False,
+                    dynamic=False,
+                    backend=get_compiler_backend("npugraph_ex"),
+                )
+            else:
+                yield model.forward
+        finally:
+            self._capturing_compiled_forward = prev
 
     def finish_capture_profile(self, options, profile_context):
         # NPU exports traces through its profiler handler.
@@ -514,14 +520,15 @@ class NPUCudaGraphBackend(BaseGraphBackend):
     ) -> None:
         import torch_npu  # noqa: F401  (verifies NPU availability)
 
-        # Two warmups so kernels are loaded and one-time setup is paid before capture.
+        # Warm up so kernels are loaded and one-time setup is paid before capture.
         # post_warmup_hook lets the attention backend reset state that warmup mutated.
-        for _ in range(2):
+        for _ in range(self._num_warmups_before_capture()):
             self._device_module.synchronize()
             self._tp_group.barrier()
             forward_fn()
             if post_warmup_hook is not None:
                 post_warmup_hook()
+        self._has_warmed_up = True
 
         graph = torch.npu.NPUGraph()
 
@@ -720,6 +727,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         self._graphs.clear()
         self._replayed_graph_keys.clear()
         self._outputs.clear()
+        self._has_warmed_up = False
         self._pool = None
         self._replay_order = None
         self._decode_runner = None

@@ -316,6 +316,88 @@ class TestNPUCudaGraphBackend(CustomTestCase):
         self.assertEqual(update_input, [{"actual_seq_lengths_kv": [5, 3]}])
         graph.replay.assert_called_once_with()
 
+    def _capture_backend(self):
+        runner = SimpleNamespace(
+            device_module=_device_module_stub(),
+            enable_torch_compile=False,
+            model_runner=SimpleNamespace(is_draft_worker=False),
+        )
+        return _make_backend(runner)
+
+    def test_subsequent_capture_shapes_run_single_warmup(self):
+        backend, _ = self._capture_backend()
+        forward_fn = mock.Mock(return_value="out")
+        post_warmup_hook = mock.Mock()
+        first_key = ShapeKey(size=4)
+        second_key = ShapeKey(size=2)
+
+        with (
+            mock.patch.dict("sys.modules", torch_npu=mock.Mock()),
+            mock.patch.object(torch, "npu", create=True),
+        ):
+            backend.capture_one(
+                first_key, forward_fn, post_warmup_hook=post_warmup_hook
+            )
+            # First shape: 2 warmups + 1 capture.
+            self.assertEqual(forward_fn.call_count, 3)
+            self.assertEqual(post_warmup_hook.call_count, 2)
+            self.assertTrue(backend._has_warmed_up)
+            self.assertTrue(backend.can_run(None, first_key))
+            self.assertEqual(backend._outputs[first_key], "out")
+
+            forward_fn.reset_mock()
+            post_warmup_hook.reset_mock()
+            backend.capture_one(
+                second_key, forward_fn, post_warmup_hook=post_warmup_hook
+            )
+            # Subsequent shape: 1 warmup + 1 capture.
+            self.assertEqual(forward_fn.call_count, 2)
+            self.assertEqual(post_warmup_hook.call_count, 1)
+            self.assertTrue(backend.can_run(None, second_key))
+            self.assertEqual(backend._outputs[second_key], "out")
+
+    def test_compiled_capture_keeps_two_warmups_and_restores_flag(self):
+        backend, _ = self._capture_backend()
+        forward_fn = mock.Mock(return_value="out")
+        model = SimpleNamespace(forward=forward_fn)
+
+        with (
+            mock.patch.dict("sys.modules", torch_npu=mock.Mock()),
+            mock.patch.object(torch, "npu", create=True),
+            mock.patch.object(mod, "get_compiler_backend", return_value="eager"),
+            mock.patch.object(torch, "compile", return_value=forward_fn),
+        ):
+            # Warm up once with an uncompiled shape first.
+            backend.capture_one(ShapeKey(size=8), forward_fn)
+            self.assertTrue(backend._has_warmed_up)
+
+            forward_fn.reset_mock()
+            with backend.prepare_capture_forward(model, enable_compile=True):
+                backend.capture_one(ShapeKey(size=4), forward_fn)
+            # Compiled capture must still run 2 warmups + 1 capture.
+            self.assertEqual(forward_fn.call_count, 3)
+            self.assertFalse(backend._capturing_compiled_forward)
+
+            forward_fn.reset_mock()
+            backend.capture_one(ShapeKey(size=2), forward_fn)
+            # After exiting compiled scope, subsequent eager capture uses 1 warmup + 1 capture.
+            self.assertEqual(forward_fn.call_count, 2)
+
+    def test_cleanup_resets_warmup_state(self):
+        backend, _ = self._capture_backend()
+        forward_fn = mock.Mock(return_value="out")
+
+        with (
+            mock.patch.dict("sys.modules", torch_npu=mock.Mock()),
+            mock.patch.object(torch, "npu", create=True),
+        ):
+            backend.capture_one(ShapeKey(size=4), forward_fn)
+            self.assertTrue(backend._has_warmed_up)
+
+            backend.cleanup()
+            self.assertFalse(backend._has_warmed_up)
+            self.assertEqual(backend._num_warmups_before_capture(), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
