@@ -228,6 +228,14 @@ class DeepSeekR1ThinkingBudgetLogitProcessor(ThinkingBudgetLogitProcessor):
     NEW_LINE_TOKEN_ID: int = 201
 
 
+class DeepSeekV4ThinkingBudgetLogitProcessor(ThinkingBudgetLogitProcessor):
+    """A logit processor that controls the length of thinking for DeepSeek-V4 / V4.1 models."""
+
+    THINKING_START_TOKEN_ID: int = 128821
+    THINKING_END_TOKEN_ID: int = 128822
+    NEW_LINE_TOKEN_ID: int = 201
+
+
 class InklingThinkingBudgetLogitProcessor(ThinkingBudgetLogitProcessor):
     """A logit processor that controls the length of thinking for Inkling models."""
 

@@ -137,6 +137,7 @@ SGLang ships processors in `python/sglang/srt/sampling/custom_logit_processor.py
 | `Qwen3ThinkingBudgetLogitProcessor` | Qwen3 |
 | `Glm4MoeThinkingBudgetLogitProcessor` | GLM-4.5 / GLM-4.6 |
 | `DeepSeekR1ThinkingBudgetLogitProcessor` | DeepSeek-R1 |
+| `DeepSeekV4ThinkingBudgetLogitProcessor` | DeepSeek-V4 / V4.1 |
 | `InklingThinkingBudgetLogitProcessor` | Inkling |
 
 These only work for models whose tokenizer produces those exact ids. For any other model, subclass `ThinkingBudgetLogitProcessor` with the model's own ids:

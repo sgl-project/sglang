@@ -2,6 +2,9 @@ import unittest
 
 from sglang.srt.parser import deepseek_recipe_renderer as renderer
 from sglang.srt.parser.deepseek_recipe_output import DeepSeekRecipeOutputParser
+from sglang.srt.sampling.custom_logit_processor import (
+    DeepSeekV4ThinkingBudgetLogitProcessor,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, is_in_ci
 
@@ -85,6 +88,20 @@ class TestDeepSeekRecipe(CustomTestCase):
             {"messages": [{"role": "user", "content": "hi"}], "thinking": True}
         )
         self.assertEqual(thinking[-2:], self._ids("<｜Assistant｜>", "<think>"))
+
+    def test_thinking_budget_processor_matches_served_vocabulary(self):
+        proc = DeepSeekV4ThinkingBudgetLogitProcessor
+        self.assertEqual(
+            [
+                proc.THINKING_START_TOKEN_ID,
+                proc.THINKING_END_TOKEN_ID,
+                proc.NEW_LINE_TOKEN_ID,
+            ],
+            [
+                *self._ids("<think>", "</think>"),
+                *self.tokenizer.encode("\n", add_special_tokens=False).ids,
+            ],
+        )
 
     def test_tasks_replace_or_follow_the_generation_header(self):
         for thinking in (False, True):
