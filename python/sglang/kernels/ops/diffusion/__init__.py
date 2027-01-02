@@ -236,6 +236,7 @@ _EXPORTS: dict[str, str] = {
     "can_use_fused_rope_rotate_half_fp32": "rope.rope_rotate_half_fp32",
     "fused_rope_rotate_half_fp32": "rope.rope_rotate_half_fp32",
     "prepare_rmsnorm_rope_rotate_half_fp32": "rope.rope_rotate_half_fp32",
+    "can_use_rope_rotate_half_bitexact_npu": "rope.rope_rotate_half_bitexact",
     "fused_rope_rotate_half_bitexact": "rope.rope_rotate_half_bitexact",
     "can_use_flux3_video_qknorm_rope": "rope.flux3_video_qknorm_rope_triton",
     "flux3_video_qknorm_rope": "rope.flux3_video_qknorm_rope_triton",
@@ -656,7 +657,10 @@ _register(
     "fused_rope_rotate_half_fp32", KernelBackend.TRITON, op="rope_rotate_half_fp32"
 )
 _register(
-    "fused_rope_rotate_half_bitexact", KernelBackend.TRITON, op="rope_rotate_half"
+    "fused_rope_rotate_half_bitexact",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY | frozenset({CapabilityRequirement.NPU}),
+    op="rope_rotate_half",
 )
 _register("flux3_video_qknorm_rope", KernelBackend.TRITON)
 _register("praxis_qk_rope_rmsnorm", KernelBackend.TRITON)

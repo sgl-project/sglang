@@ -25,6 +25,7 @@ from sglang.kernels.ops.activation.activation import (
 from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
     can_use_fused_rmsnorm_scale_shift,
+    can_use_rope_rotate_half_bitexact_npu,
     flashinfer_rmsnorm_diagnostic_hint,
     fused_rmsnorm_scale_shift_bitexact,
     fused_rope_rotate_half_bitexact,
@@ -483,7 +484,9 @@ def _ernie_rope(
     rounding boundary exactly; the first call still verifies ``torch.equal``
     against the eager chain and disables the fast path on any mismatch.
     """
-    if x.is_cuda and x.dtype is torch.bfloat16:
+    if (
+        x.is_cuda and x.dtype is torch.bfloat16
+    ) or can_use_rope_rotate_half_bitexact_npu(x, cos_, sin_):
         return _ERNIE_ROPE.run(
             lambda: fused_rope_rotate_half_bitexact(x, cos_, sin_),
             lambda: _apply_rotary_bshd_eager(x, cos_, sin_),

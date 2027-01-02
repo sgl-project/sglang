@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from sglang.kernels.ops.diffusion import (
     FUSED_GATE_RMSNORM,
     BitExactFusionGate,
+    can_use_rope_rotate_half_bitexact_npu,
     fused_rmsnorm_scale,
     fused_rmsnorm_tanh_residual,
     fused_rope_rotate_half_bitexact,
@@ -106,6 +107,9 @@ def _ideogram_rope(
         and q.dtype is torch.bfloat16
         and q.is_contiguous()
         and k.is_contiguous()
+    ) or (
+        can_use_rope_rotate_half_bitexact_npu(q, cos, sin)
+        and can_use_rope_rotate_half_bitexact_npu(k, cos, sin)
     ):
         return _IDEOGRAM_ROPE.run(
             lambda: (

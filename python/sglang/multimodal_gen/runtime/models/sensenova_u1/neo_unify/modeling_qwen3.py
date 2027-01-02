@@ -474,7 +474,7 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
         `tuple(torch.Tensor)` comprising of the query and key tensors rotated using the Rotary Position Embedding.
     """
     if (
-        q.is_cuda
+        (q.is_cuda or q.device.type == "npu")
         and q.dtype is torch.bfloat16
         and k.dtype is torch.bfloat16
         and cos.dtype is torch.bfloat16
@@ -492,7 +492,8 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
         and q.shape[-1] in (32, 64)
         and cos.shape == sin.shape == (q.shape[0], q.shape[2], q.shape[3])
     ):
-        from sglang.kernels.ops.diffusion.rope.rope_rotate_half_bitexact import (
+        from sglang.kernels.ops.diffusion import (
+            can_use_rope_rotate_half_bitexact_npu,
             fused_rope_rotate_half_bitexact,
         )
 
@@ -501,13 +502,15 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
         # heads; materialize those slices in the kernel's BSHD layout.
         cos_rows = cos.reshape(-1, cos.shape[-1]).contiguous()
         sin_rows = sin.reshape(-1, sin.shape[-1]).contiguous()
-        q_embed = fused_rope_rotate_half_bitexact(
-            q.transpose(1, 2).contiguous(), cos_rows, sin_rows
-        )
-        k_embed = fused_rope_rotate_half_bitexact(
-            k.transpose(1, 2).contiguous(), cos_rows, sin_rows
-        )
-        return q_embed.transpose(1, 2), k_embed.transpose(1, 2)
+        q_bshd = q.transpose(1, 2).contiguous()
+        k_bshd = k.transpose(1, 2).contiguous()
+        if q.is_cuda or (
+            can_use_rope_rotate_half_bitexact_npu(q_bshd, cos_rows, sin_rows)
+            and can_use_rope_rotate_half_bitexact_npu(k_bshd, cos_rows, sin_rows)
+        ):
+            q_embed = fused_rope_rotate_half_bitexact(q_bshd, cos_rows, sin_rows)
+            k_embed = fused_rope_rotate_half_bitexact(k_bshd, cos_rows, sin_rows)
+            return q_embed.transpose(1, 2), k_embed.transpose(1, 2)
 
     cos = cos.unsqueeze(unsqueeze_dim)
     sin = sin.unsqueeze(unsqueeze_dim)
