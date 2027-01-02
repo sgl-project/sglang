@@ -592,18 +592,41 @@ class ParallelTiledVAE(ABC, nn.Module, LayerwiseOffloadableModuleMixin):
     def _merge_spatial_tiles(
         self, tiles, blend_height, blend_width, stride_height, stride_width
     ) -> torch.Tensor:
-        """Helper function to merge spatial tiles with blending"""
-        result_rows = []
+        # Keep only views until the blend temporaries have been released.
+        rows = []
         for i, row in enumerate(tiles):
-            result_row = []
+            cropped = []
             for j, tile in enumerate(row):
                 if i > 0:
                     tile = self.blend_v(tiles[i - 1][j], tile, blend_height)
                 if j > 0:
                     tile = self.blend_h(row[j - 1], tile, blend_width)
-                result_row.append(tile[:, :, :, :stride_height, :stride_width])
-            result_rows.append(torch.cat(result_row, dim=-1))
-        return torch.cat(result_rows, dim=-2)
+                cropped.append(tile[..., :stride_height, :stride_width])
+            rows.append(cropped)
+
+        # The out= variant of cat does not support autograd.
+        if torch.is_grad_enabled() and any(
+            t.requires_grad for row in rows for t in row
+        ):
+            return torch.cat([torch.cat(row, dim=-1) for row in rows], dim=-2)
+
+        first = tiles[0][0]
+        heights = [row[0].size(-2) for row in rows]
+        width = sum(tile.size(-1) for tile in rows[0])
+        output = torch.empty(
+            (*first.shape[:-2], sum(heights), width),
+            dtype=first.dtype,
+            device=first.device,
+            memory_format=(
+                torch.channels_last_3d
+                if first.is_contiguous(memory_format=torch.channels_last_3d)
+                else torch.contiguous_format
+            ),
+        )
+
+        for row, dest in zip(rows, output.split(heights, dim=-2)):
+            torch.cat(row, dim=-1, out=dest)
+        return output
 
     def spatial_tiled_decode(self, z: torch.Tensor) -> torch.Tensor:
         r"""

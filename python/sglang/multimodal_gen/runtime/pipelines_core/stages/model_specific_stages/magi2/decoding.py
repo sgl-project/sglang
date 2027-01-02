@@ -12,6 +12,9 @@ from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
+from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
+    use_vae_decode_quality,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
     OutputBatch,
     Req,
@@ -67,7 +70,12 @@ class Magi2DecodingStage(PipelineStage):
         ]
 
     def _decode_video(
-        self, batch: Req, *, use_turbo: bool, server_args: ServerArgs
+        self,
+        batch: Req,
+        *,
+        use_turbo: bool,
+        server_args: ServerArgs,
+        quality: str = "exact",
     ) -> torch.Tensor:
         _, channels, frames, height, width = batch.raw_latent_shape
         grid = (
@@ -82,10 +90,11 @@ class Magi2DecodingStage(PipelineStage):
         decoder = self.turbo_vae if use_turbo else self.video_vae
         with self.use_declared_component(
             component_name=_video_decoder_name(use_turbo), module=decoder
-        ):
+        ) as active_decoder:
+            decoder = active_decoder if active_decoder is not None else decoder
             weight = next(decoder.parameters())
             decode = self._decode_fn(decoder, server_args)
-            with torch.no_grad():
+            with use_vae_decode_quality(decoder, quality), torch.no_grad():
                 return decode(grid.to(device=weight.device, dtype=weight.dtype))
 
     def _decode_fn(self, decoder, server_args: ServerArgs):
@@ -105,26 +114,37 @@ class Magi2DecodingStage(PipelineStage):
             compile_kwargs=build_torch_compile_kwargs(mode=mode),
         )
 
-    def _decode_audio(self, latents: torch.Tensor | None) -> torch.Tensor | None:
+    def _decode_audio(
+        self, latents: torch.Tensor | None, *, quality: str = "exact"
+    ) -> torch.Tensor | None:
         if latents is None or latents.numel() == 0:
             return None
-        with (
-            self.use_declared_component(
-                component_name="audio_vae", module=self.audio_vae
-            ),
-            torch.no_grad(),
-        ):
-            return self.audio_vae.decode(latents.t().unsqueeze(0))
+        with self.use_declared_component(
+            component_name="audio_vae", module=self.audio_vae
+        ) as active_audio_vae:
+            audio_vae = (
+                active_audio_vae if active_audio_vae is not None else self.audio_vae
+            )
+            with use_vae_decode_quality(audio_vae, quality), torch.no_grad():
+                return audio_vae.decode(latents.t().unsqueeze(0))
 
     def forward(self, batch: Req, server_args: ServerArgs) -> OutputBatch:
         config = server_args.pipeline_config
         refined = batch.extra["magi2_enable_refiner"]
+        quality = (
+            batch.sampling_params.quality
+            if batch.sampling_params is not None
+            else "exact"
+        )
 
         batch.latents = batch.latents.contiguous()
         torch.cuda.empty_cache()
 
         pixels = self._decode_video(
-            batch, use_turbo=config.use_turbo_vae, server_args=server_args
+            batch,
+            use_turbo=config.use_turbo_vae,
+            server_args=server_args,
+            quality=quality,
         )
         # The refiner gets zero audio tokens, so the latent stays where handoff put it.
         audio_latents = (
@@ -132,7 +152,7 @@ class Magi2DecodingStage(PipelineStage):
             if refined
             else batch.audio_latents
         )
-        audio = self._decode_audio(audio_latents)
+        audio = self._decode_audio(audio_latents, quality=quality)
 
         frames = _to_thwc_uint8(pixels)
 

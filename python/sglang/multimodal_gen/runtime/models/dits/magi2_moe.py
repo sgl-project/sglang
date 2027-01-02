@@ -32,6 +32,7 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context,
     request_allows,
 )
+from sglang.multimodal_gen.runtime.models.dits import magi2_npu
 from sglang.multimodal_gen.runtime.utils.device_errors import FatalDistributedForward
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -63,17 +64,17 @@ _HOST_TAG = int.from_bytes(
     signed=True,
 )
 
-# Per-(device, stream) reusable scratch dicts for ROCm/HIP MoE grouped GEMMs and
-# SDMA send staging. Strictly bounded to 1 live copy per stream (single-head
+# Per-(device, stream) reusable scratch dicts for CUDA/HIP MoE grouped GEMMs and
+# ROCm SDMA send staging. Strictly bounded to 1 live copy per stream (single-head
 # intermediate + single x-sized staging buffer), never shared across streams or
-# during stream capture, eliminating 54-260 GB/step of HIP allocator churn.
-_HIP_MOE_WORKSPACES: dict[tuple[int, int], dict[str, torch.Tensor]] = {}
+# during stream capture / BCG, eliminating tens of GB/step of allocator churn.
+_MOE_WORKSPACES: dict[tuple[int, int], dict[str, torch.Tensor]] = {}
 _HIP_SDMA_SEND_SCRATCH: dict[tuple[int, int], torch.Tensor] = {}
 _HIP_SDMA_SEND_IN_USE: set[tuple[int, int]] = set()
 _HIP_SDMA_MOE_ACTIVE: set[tuple[int, int]] = set()
 
 
-def _hip_stream_key(device: torch.device) -> tuple[int, int]:
+def _stream_key(device: torch.device) -> tuple[int, int]:
     idx = device.index if device.index is not None else torch.cuda.current_device()
     return idx, int(torch.cuda.current_stream(idx).cuda_stream)
 
@@ -86,10 +87,19 @@ def _is_graph_mode() -> bool:
     return is_in_breakable_cuda_graph() or torch.cuda.is_current_stream_capturing()
 
 
-def _get_hip_moe_workspace(device: torch.device) -> dict[str, torch.Tensor]:
+def _active_graph_owner() -> object | None:
+    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+        get_breakable_capture_recorder,
+    )
+
+    recorder = get_breakable_capture_recorder()
+    return recorder.cuda_graph if recorder is not None else None
+
+
+def _get_moe_workspace(device: torch.device) -> dict[str, torch.Tensor]:
     if _is_graph_mode():
         return {}
-    return _HIP_MOE_WORKSPACES.setdefault(_hip_stream_key(device), {})
+    return _MOE_WORKSPACES.setdefault(_stream_key(device), {})
 
 
 @contextmanager
@@ -104,7 +114,7 @@ def _lease_hip_sdma_send_scratch(device: torch.device, numel: int, dtype: torch.
     if _is_graph_mode():
         yield torch.empty((numel,), dtype=dtype, device=device)
         return
-    key = _hip_stream_key(device)
+    key = _stream_key(device)
     if key in _HIP_SDMA_SEND_IN_USE:
         yield torch.empty((numel,), dtype=dtype, device=device)
         return
@@ -121,12 +131,12 @@ def _lease_hip_sdma_send_scratch(device: torch.device, numel: int, dtype: torch.
 
 def _retire_hip_sdma_send_scratch(device: torch.device) -> None:
     """Drop the cached send-scratch entry so an unconfirmed SDMA buffer is never reused."""
-    _HIP_SDMA_SEND_SCRATCH.pop(_hip_stream_key(device), None)
+    _HIP_SDMA_SEND_SCRATCH.pop(_stream_key(device), None)
 
 
-def clear_hip_moe_workspace() -> None:
-    """Release reusable ROCm/HIP MoE workspaces and SDMA send staging buffers."""
-    _HIP_MOE_WORKSPACES.clear()
+def clear_moe_workspace() -> None:
+    """Release reusable CUDA/HIP MoE workspaces and SDMA send staging buffers."""
+    _MOE_WORKSPACES.clear()
     _HIP_SDMA_SEND_SCRATCH.clear()
     _HIP_SDMA_SEND_IN_USE.clear()
     _HIP_SDMA_MOE_ACTIVE.clear()
@@ -143,7 +153,7 @@ def _peer_devices(peers: list[torch.Tensor]) -> list[int]:
     devices = [int(peer[0].item()) for peer in peers]
     # A repeated id within one host means two ranks share a GPU, which no
     # exchange can represent either.
-    if len(hosts) != 1 or len(set(devices)) != len(devices):
+    if -1 in devices or len(hosts) != 1 or len(set(devices)) != len(devices):
         return []
     return devices
 
@@ -160,18 +170,49 @@ def _exchange_group_is_nvlink(group: dist.ProcessGroup) -> bool:
 
     if not current_platform.is_cuda():
         return False
-    from sglang.multimodal_gen.runtime.platforms.cuda import (
-        device_id_to_physical_device_id,
-    )
+    from sglang.multimodal_gen.runtime.platforms.cuda import with_nvml_context
+    from sglang.multimodal_gen.third_party import pynvml
 
-    own = torch.tensor(
-        [device_id_to_physical_device_id(torch.cuda.current_device()), _HOST_TAG],
-        dtype=torch.int64,
-        device="cuda",
-    )
+    @with_nvml_context
+    def physical_id():
+        # CUDA ordinals can differ across ranks with distinct visibility masks.
+        uuid = str(torch.cuda.get_device_properties(torch.cuda.current_device()).uuid)
+        handle = pynvml.nvmlDeviceGetHandleByUUID("GPU-" + uuid.removeprefix("GPU-"))
+        return pynvml.nvmlDeviceGetIndex(handle)
+
+    try:
+        device_id = physical_id()
+    except (pynvml.NVMLError, RuntimeError, ValueError) as exc:
+        logger.warning("MAGI-2 could not identify the local GPU: %s", exc)
+        device_id = -1
+
+    own = torch.tensor([device_id, _HOST_TAG], dtype=torch.int64, device="cuda")
     peers = [torch.zeros_like(own) for _ in range(dist.get_world_size(group=group))]
     dist.all_gather(peers, own, group=group)
-    return _peers_are_nvlink(peers, current_platform.is_full_nvlink)
+    try:
+        linked = _peers_are_nvlink(peers, current_platform.is_full_nvlink)
+    except pynvml.NVMLError as exc:
+        logger.warning("MAGI-2 NVLink probe failed: %s", exc)
+        linked = False
+    # Preview also uses this result to choose its collective schedule.
+    vote = own[0].fill_(int(linked))
+    dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=group)
+    return bool(vote.item())
+
+
+@functools.lru_cache(maxsize=None)
+def _direct_ep_supported(group: dist.ProcessGroup, device: torch.device) -> bool:
+    from sglang.kernels.ops.diffusion.common.platform import cuda_device_capability
+
+    if torch.version.hip is not None or dist.get_backend(group) != dist.Backend.NCCL:
+        return False
+    # Probe topology and SM capability on every peer before voting so mixed or
+    # asymmetric NVML groups agree on the same collective schedule.
+    linked = _exchange_group_is_nvlink(group)
+    supported = cuda_device_capability(device) in ((9, 0), (10, 0), (10, 3))
+    ready = torch.tensor(int(linked and supported), device=device, dtype=torch.int32)
+    dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=group)
+    return bool(ready.item())
 
 
 def _peers_are_nvlink(peers: list[torch.Tensor], is_full_nvlink) -> bool:
@@ -509,23 +550,38 @@ class Magi2MultiHeadRouter(nn.Module):
         num_tokens = tokens.shape[0]
         heads, experts = self.num_heads, self.num_experts
 
-        with torch.amp.autocast(tokens.device.type, enabled=False):
-            per_head = tokens.float().transpose(0, 1)
-            gate = self.gate.view(heads, experts, self.head_dim).transpose(1, 2)
-            logits = torch.bmm(per_head, gate.float())
+        routed = None
+        if (
+            magi2_npu.is_npu_tensor(tokens)
+            and (self.head_dim, experts, self.top_k) == (512, 256, 8)
+            and self.score_func == "sigmoid"
+            and request_allows("high")
+        ):
+            routed = magi2_npu.try_mhmoe_route(self, tokens)
+        if routed is not None:
+            topk_ids, topk_weights = routed
+        else:
+            with torch.amp.autocast(tokens.device.type, enabled=False):
+                per_head = tokens.float().transpose(0, 1)
+                gate = self.gate.view(heads, experts, self.head_dim).transpose(1, 2)
+                logits = torch.bmm(per_head, gate.float())
 
-        scores = (
-            F.softmax(logits, dim=-1)
-            if self.score_func == "softmax"
-            else logits.sigmoid()
-        )
+            scores = (
+                F.softmax(logits, dim=-1)
+                if self.score_func == "softmax"
+                else logits.sigmoid()
+            )
 
-        biased = scores + self.expert_bias.view(heads, 1, experts)
-        topk_ids = torch.topk(biased, k=self.top_k, dim=-1, sorted=self.sorted_topk)[1]
-        topk_weights = scores.gather(-1, topk_ids)
-        if self.route_norm and self.top_k > 1:
-            topk_weights = F.normalize(topk_weights, p=1, dim=-1, eps=ROUTE_NORM_EPS)
-        topk_weights = topk_weights * self.route_scale
+            biased = scores + self.expert_bias.view(heads, 1, experts)
+            topk_ids = torch.topk(
+                biased, k=self.top_k, dim=-1, sorted=self.sorted_topk
+            )[1]
+            topk_weights = scores.gather(-1, topk_ids)
+            if self.route_norm and self.top_k > 1:
+                topk_weights = F.normalize(
+                    topk_weights, p=1, dim=-1, eps=ROUTE_NORM_EPS
+                )
+            topk_weights = topk_weights * self.route_scale
 
         head_offset = (
             torch.arange(heads, device=tokens.device, dtype=topk_ids.dtype) * experts
@@ -949,16 +1005,13 @@ class Magi2MultiHeadExperts(nn.Module):
         w2: torch.Tensor,
         num_experts: int,
     ) -> torch.Tensor:
-        if tokens.device.type == "npu":
+        if magi2_npu.is_npu_tensor(tokens):
             from sglang.kernels.ops.diffusion import npu_grouped_experts
             from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
                 swiglu7_interleaved,
             )
-            from sglang.multimodal_gen.runtime.models.dits.magi2_npu import (
-                try_mhmoe,
-            )
 
-            result = try_mhmoe(tokens, topk_ids, topk_weights, w13, w2)
+            result = magi2_npu.try_mhmoe(tokens, topk_ids, topk_weights, w13, w2)
             if result is not None:
                 return result
             logger.info_once("[magi2] BF16 grouped NPU experts active")
@@ -1081,11 +1134,12 @@ class Magi2MultiHeadExperts(nn.Module):
         # Explicit online MX conversion has already released the BF16 tables.
         if self._npu_srt_moe is not None:
             return self._npu_srt_moe(tokens, topk_ids, topk_weights)
+        on_npu = magi2_npu.is_npu_tensor(tokens)
         if self.fp32_combine and not (
-            (tokens.is_cuda or tokens.device.type == "npu") and request_allows("high")
+            (tokens.is_cuda or on_npu) and request_allows("high")
         ):
             return self._unfused(tokens, topk_ids, topk_weights)
-        heads_per_call = 1 if tokens.device.type == "npu" else self.heads_per_call
+        heads_per_call = 1 if on_npu else self.heads_per_call
         if self.num_heads <= heads_per_call:
             return self._run_heads(
                 tokens,
@@ -1201,6 +1255,7 @@ class Magi2MultiHeadExperts(nn.Module):
                 kernel_args = dict(
                     sm90=True, tanh=get_forward_context().current_timestep >= 3
                 )
+            workspace = _get_moe_workspace(tokens.device)
             for head in range(heads):
                 rows = slice(head * experts, (head + 1) * experts)
                 magi2_moe_sm103_fp8_ranked(
@@ -1211,6 +1266,7 @@ class Magi2MultiHeadExperts(nn.Module):
                     topk_weights[head],
                     *(t[rows] for t in fp8),
                     out=out[head::heads],
+                    workspace=workspace,
                     **kernel_args,
                 )
             return out
@@ -1218,12 +1274,12 @@ class Magi2MultiHeadExperts(nn.Module):
         is_sm10 = is_cuda_sm(10, tokens.device)
         is_rocm = is_hip()
         # Each local head finishes its combine on this stream before the next
-        # head scatters. On ROCm/HIP, reuse a per-stream workspace across layers
-        # (halving peak intermediate HBM vs combined-head launch, zero CPU sync).
+        # head scatters. Reuse a per-(device, stream) workspace across layers
+        # in eager/Cache-DiT modes (returns {} inside CUDA/HIP graph capture).
         workspace = (
-            _get_hip_moe_workspace(tokens.device)
-            if is_rocm
-            else ({} if (is_cuda_sm(9, tokens.device) or is_sm10) else None)
+            _get_moe_workspace(tokens.device)
+            if (is_rocm or is_cuda_sm(9, tokens.device) or is_sm10)
+            else None
         )
         # Blackwell needs counts for the small-expert cuBLAS fallback only in
         # strict lossless mode; quality="high" and CUDA graph capture stay
@@ -1381,10 +1437,8 @@ class Magi2MultiHeadExperts(nn.Module):
         use_w4a16_tail: bool = False,
     ):
         """Run all heads on flattened token-major rows."""
-        from sglang.kernels.ops.diffusion.common.platform import is_hip
-
         backend = self._ranked_backend()
-        workspace = _get_hip_moe_workspace(tokens.device) if is_hip() else None
+        workspace = _get_moe_workspace(tokens.device) if tokens.is_cuda else None
         if tail_ranges is not None:
             tail_ranges = tuple(
                 (lo * self.num_heads, hi * self.num_heads) for lo, hi in tail_ranges
@@ -1631,8 +1685,8 @@ class Magi2MultiHeadMoE(nn.Module):
                 f"hidden_size {hidden_size} must be divisible by num_heads {num_heads}"
             )
 
-        self.direct_ep8 = None
-        self.npu_shared_overlap = envs.SGLANG_MAGI2_SHARED_EXPERT_OVERLAP
+        self.direct_ep = None
+        self.npu_shared_overlap = False
         self.ep_group = ep_group
         self.ep_size = 1 if ep_group is None else dist.get_world_size(ep_group)
         self.ep_rank = 0 if ep_group is None else dist.get_rank(ep_group)
@@ -1698,7 +1752,9 @@ class Magi2MultiHeadMoE(nn.Module):
         self.router._gate_bf16x3_per_head.clear()
         if self.experts._fp8_cache is not None:
             self.experts._fp8_cache.clear()
-        clear_hip_moe_workspace()
+        if self.direct_ep is not None:
+            self.direct_ep.release_graph_allocations()
+        clear_moe_workspace()
 
     def use_grouped_base(self, x: torch.Tensor) -> bool:
         """Keep exact requests on the reference per-expert path."""
@@ -1789,7 +1845,8 @@ class Magi2MultiHeadMoE(nn.Module):
         """
         from sglang.multimodal_gen.runtime.platforms import current_platform
 
-        if hidden_states.device.type == "npu":
+        on_npu = magi2_npu.is_npu_tensor(hidden_states)
+        if on_npu:
             # Each rank receives up to EP times this many rows.
             npu_chunk = max(1, _NPU_MAX_OWNED_ROWS // self.ep_size)
             chunk_size = npu_chunk if chunk_size is None else min(chunk_size, npu_chunk)
@@ -1841,40 +1898,72 @@ class Magi2MultiHeadMoE(nn.Module):
             self.ep_size > 1
             and hidden_states.is_cuda
             and not torch.compiler.is_compiling()
-            and not _is_graph_mode()
         ):
+            graph_mode = _is_graph_mode()
             if current_platform.is_rocm():
-                result = self._forward_sdma(
-                    hidden_states,
-                    parts,
-                    gather_beside,
-                    scatter_beside,
-                    w8a16_tail_start=eff_tail,
-                    _chunk_tails=chunk_tails,
-                    _chunk_ranges=chunk_ranges,
-                    return_fp8_routed=return_fp8_routed,
-                )
-                if result is not None:
-                    return result
-            elif (
-                chunk_size is None
-                and gather_beside is not None
-                and scatter_beside is not None
-                and current_platform.is_cuda()
-            ):
-                if self.direct_ep8 is not None and self._can_direct_ep8(hidden_states):
-                    owned, shared = self.direct_ep8.exchange(
+                if not graph_mode:
+                    result = self._forward_sdma(
+                        hidden_states,
+                        parts,
+                        gather_beside,
+                        scatter_beside,
+                        w8a16_tail_start=eff_tail,
+                        _chunk_tails=chunk_tails,
+                        _chunk_ranges=chunk_ranges,
+                        return_fp8_routed=return_fp8_routed,
+                    )
+                    if result is not None:
+                        return result
+            elif current_platform.is_cuda():
+                capturing = torch.cuda.is_current_stream_capturing()
+                if (
+                    chunk_size is None
+                    and self.direct_ep is not None
+                    and self._can_direct_ep(hidden_states)
+                    and (
+                        self.direct_ep.is_ready_for_capture(
+                            len(hidden_states), hidden_states.device
+                        )
+                        if capturing
+                        else self.direct_ep.ensure_reserved(
+                            len(hidden_states), hidden_states.device
+                        )
+                    )
+                ):
+                    graph_owner = _active_graph_owner() if capturing else None
+                    gather_fn = (
+                        gather_beside if gather_beside is not None else (lambda: None)
+                    )
+                    scatter_fn = (
+                        scatter_beside if scatter_beside is not None else (lambda: None)
+                    )
+                    owned, shared = self.direct_ep.exchange(
                         hidden_states.contiguous(),
                         returning=False,
-                        beside=gather_beside,
+                        beside=gather_fn,
+                        graph_owner=graph_owner,
                     )
-                    out = self._run_local_experts(owned)
-                    routed, specific = self.direct_ep8.exchange(
-                        out.contiguous(), returning=True, beside=scatter_beside
+                    out = self._run_local_experts(
+                        owned,
+                        w8a16_tail_start=eff_tail,
+                        _resolved_tail_start=chunk_tails[0],
+                        _resolved_tail_ranges=chunk_ranges[0],
+                    )
+                    routed, specific = self.direct_ep.exchange(
+                        out.contiguous(),
+                        returning=True,
+                        beside=scatter_fn,
+                        graph_owner=graph_owner,
                     )
                     del out
                     return routed, shared, specific
-                if self._can_overlap_nccl(hidden_states.device):
+                if (
+                    not graph_mode
+                    and chunk_size is None
+                    and gather_beside is not None
+                    and scatter_beside is not None
+                    and self._can_overlap_nccl(hidden_states.device)
+                ):
                     return self._forward_nccl(
                         hidden_states,
                         gather_beside,
@@ -1884,7 +1973,7 @@ class Magi2MultiHeadMoE(nn.Module):
                     )
 
         if (
-            hidden_states.device.type == "npu"
+            on_npu
             and self.npu_shared_overlap
             and gather_beside is not None
             and scatter_beside is not None
@@ -1962,18 +2051,22 @@ class Magi2MultiHeadMoE(nn.Module):
         specific = scatter_beside() if scatter_beside is not None else None
         return routed, shared, specific
 
-    def _can_direct_ep8(self, x: torch.Tensor) -> bool:
-        from sglang.kernels.ops.diffusion.common.platform import is_cuda_cap
-
-        return (
-            (self.ep_size, self.local_num_heads, self.head_dim) == (8, 2, 512)
-            and 0 < len(x) <= (2**31 - 8192) // 8192
-            and x.dtype == torch.bfloat16
-            and not torch.is_grad_enabled()
-            and is_cuda_cap(9, 0, x.device)
-            and dist.get_backend(self.ep_group) == dist.Backend.NCCL
-            and _exchange_group_is_nvlink(self.ep_group)
-        )
+    def _can_direct_ep(self, x: torch.Tensor) -> bool:
+        exch = self.direct_ep
+        if (
+            exch is None
+            or torch.version.hip is not None
+            or self.ep_size not in (2, 4, 8)
+            or (self.ep_size, self.local_num_heads, self.head_dim)
+            != (exch.ep_size, exch.local_heads, exch.head_dim)
+            or not 0 < len(x) <= exch.max_rows
+            or x.dtype != torch.bfloat16
+            or torch.is_grad_enabled()
+        ):
+            return False
+        if torch.cuda.is_current_stream_capturing():
+            return True
+        return _direct_ep_supported(self.ep_group, x.device)
 
     def _can_overlap_nccl(self, device: torch.device) -> bool:
         from sglang.kernels.ops.diffusion.common.platform import (
@@ -2105,7 +2198,7 @@ class Magi2MultiHeadMoE(nn.Module):
 
         if len(x) == 0 or not sdma_a2a_ready(self.ep_group, opt_in=True):
             return None
-        stream_key = _hip_stream_key(x.device)
+        stream_key = _stream_key(x.device)
         if stream_key in _HIP_SDMA_MOE_ACTIVE:
             return None
 
@@ -2216,7 +2309,7 @@ class Magi2MultiHeadMoE(nn.Module):
             if slot_c is None:
                 return None
             kernel = _ranked_kernel(backend)
-            ws = _get_hip_moe_workspace(x.device)
+            ws = _get_moe_workspace(x.device)
             experts = self.experts.num_experts_per_head
             bypass_mode = self._nonvideo_bypass_mode()
             eff_tail = (
@@ -2600,7 +2693,7 @@ class Magi2MultiHeadMoE(nn.Module):
             )
             and self.experts.fp32_combine
         ):
-            ws = _get_hip_moe_workspace(owned.device)
+            ws = _get_moe_workspace(owned.device)
             routed_base = self.router.route_base_ranked(
                 owned, fast_fp8_tier=True, workspace=ws
             )

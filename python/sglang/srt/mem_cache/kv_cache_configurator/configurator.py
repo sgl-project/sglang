@@ -74,6 +74,7 @@ from sglang.srt.mem_cache.allocator.swa import (
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4TokenToKVPool,
+    dsv4_main_kv_is_bf16,
     select_dsv4_kv_layout,
 )
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
@@ -252,6 +253,32 @@ def mm_runtime_reservation_gb(
             reserved_mb / 1024,
         )
     return reserved_mb / 1024
+
+
+def symm_mem_runtime_reservation_gb(*, enable_symm_mem: bool) -> float:
+    """Symmetric-memory pool allocated after the KV pool is sized.
+
+    ``prealloc_symmetric_memory_pool`` runs in ``finalize_cuda_graph_capture``,
+    after the KV budget is already committed. Leave that prealloc out of the
+    KV budget so it does not have to fit in ``--mem-fraction-static`` leftover
+    slack. See issue #44106.
+
+    The caller skips this when post-capture KV sizing is on, because free
+    memory is measured after the pool already exists, and when ``tp_size`` is
+    1, because ``use_symmetric_memory`` then returns a ``nullcontext`` and the
+    block is freed immediately.
+    """
+    if not enable_symm_mem:
+        return 0.0
+    prealloc_gb = envs.SGLANG_SYMM_MEM_PREALLOC_GB_SIZE.get()
+    if prealloc_gb <= 0:
+        return 0.0
+    logger.info(
+        "Reserving %.2f GB of the KV budget for the post-sizing symmetric-"
+        "memory prealloc (SGLANG_SYMM_MEM_PREALLOC_GB_SIZE).",
+        float(prealloc_gb),
+    )
+    return float(prealloc_gb)
 
 
 # base ratio of mamba pool size to max_running_requests. Under
@@ -464,6 +491,14 @@ class KVCacheConfigurator:
             get_bool_env_var("SGLANG_NPU_USE_FLASH_MLA", "False")
             and self.spec_algorithm.is_dspark()
             and not self.is_draft_worker
+        )
+
+    @property
+    def dsv4_main_kv_bf16(self) -> bool:
+        # The one resolution of the DeepSeek-V4 main-KV row format: the pool
+        # planner prices it and the pool builder allocates it.
+        return dsv4_main_kv_is_bf16(
+            kv_cache_dtype=self.kv_cache_dtype, hf_config=self.model_config.hf_config
         )
 
     @property
@@ -2422,7 +2457,9 @@ class KVCacheConfigurator:
             pool_cls = DeepSeekV4TokenToKVPool
             kv_layout, compressed_kv_layout = select_dsv4_kv_layout()
             kv_layout_kwargs = dict(
-                kv_layout=kv_layout, compressed_kv_layout=compressed_kv_layout
+                kv_layout=kv_layout,
+                compressed_kv_layout=compressed_kv_layout,
+                main_kv_bf16=self.dsv4_main_kv_bf16,
             )
             if self.model_config.mla_layer_ids:
                 from sglang.srt.mem_cache.ernie55_memory_pool import (
@@ -2502,7 +2539,17 @@ class KVCacheConfigurator:
         return enable_page_major
 
     def _resolve_kv_pool_class(self, *, kind: KVPoolKind, default: type) -> type:
-        pool_cls = current_platform.get_kv_pool_cls(kind=kind)
+        # Native MLU MHA stores HND pages. A Triton draft on a native DSA
+        # target reads token-major rows in its own pool.
+        if (
+            kind == "mha"
+            and self.is_draft_worker
+            and get_platform().is_mlu
+            and get_spec().speculative_draft_attention_backend == "triton"
+        ):
+            pool_cls = None
+        else:
+            pool_cls = current_platform.get_kv_pool_cls(kind=kind)
         if pool_cls is None:
             if registered_kv_cache_storage_dtype(self.kv_cache_dtype_str) is None:
                 return default
@@ -3177,6 +3224,23 @@ class KVCacheConfigurator:
         sparse_cfg = get_unlimited_ocr_v2_sparse_config(self.model_config.hf_config)
         num_layers = int(self.model_config.num_hidden_layers)
         sparse_layer_ids = list(range(num_layers))
+        if sizing_helpers._is_npu:
+            # DASH maps one sparse block to one KV page, which is exactly the
+            # NPU paged pool's layout, and its write path goes through
+            # torch_npu._npu_reshape_and_cache.
+            from sglang.srt.hardware_backend.npu.memory_pool_npu import (
+                NPUMHATokenToKOnlyPool,
+                NPUMHATokenToKVPool,
+            )
+
+            main_pool_cls, index_k_pool_cls = (
+                NPUMHATokenToKVPool,
+                NPUMHATokenToKOnlyPool,
+            )
+        else:
+            from sglang.srt.mem_cache.memory_pool import MHATokenToKOnlyPool
+
+            main_pool_cls, index_k_pool_cls = MHATokenToKVPool, MHATokenToKOnlyPool
         return UnlimitedOCRV2KVPool(
             size=max_total_num_tokens,
             page_size=self.pool_page_size,
@@ -3194,6 +3258,8 @@ class KVCacheConfigurator:
             enable_memory_saver=get_exec().features.enable_memory_saver,
             start_layer=self.layer_info.start_layer,
             end_layer=self.layer_info.end_layer,
+            main_pool_cls=main_pool_cls,
+            index_k_pool_cls=index_k_pool_cls,
         )
 
     def _build_hybrid_linear_kv_pool(
@@ -3602,6 +3668,7 @@ class KVCacheConfigurator:
         if token_to_kv_pool_allocator is None:
             if sizing_helpers._is_npu and (
                 get_exec().kernel.attention_backend == "ascend"
+                or is_unlimited_ocr_v2(self.model_config.hf_config)
                 or is_compressed_kv_model
                 or self.hybrid_gdn_config is not None
             ):
@@ -3901,7 +3968,18 @@ class KVCacheConfigurator:
             is_multimodal=self.model_config.is_multimodal,
             mm_feature_transport=get_mm().mm_feature_transport,
         )
-        rest_memory = available_gpu_memory - slack_gb - mm_reservation_gb
+        # Post-capture sizing runs init_all_cuda_graphs() (which preallocates
+        # the pool) before measuring free memory, so the pool is already in
+        # that measurement. TP=1 makes use_symmetric_memory() a nullcontext,
+        # and the caching allocator frees the block before the run starts.
+        symm_reservation_gb = 0.0
+        if not self.post_capture_kv_active and get_parallel().tp_size > 1:
+            symm_reservation_gb = symm_mem_runtime_reservation_gb(
+                enable_symm_mem=get_exec().comm.enable_symm_mem,
+            )
+        rest_memory = (
+            available_gpu_memory - slack_gb - mm_reservation_gb - symm_reservation_gb
+        )
         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
             rest_memory = self._handle_max_mamba_cache(rest_memory)
             # The KV pool is backed after capture; keep the slack in its bound.
@@ -3912,11 +3990,14 @@ class KVCacheConfigurator:
 
         # Loaded weights (target + draft) can exceed the static budget
         if rest_memory <= 0:
-            # The multimodal reservation and fixed draft overhead come out of
-            # the budget at any fraction, so the fraction has to leave room for
-            # them as well as for the weights.
+            # The multimodal and symmetric-memory reservations and fixed draft
+            # overhead come out of the budget at any fraction, so the fraction
+            # has to leave room for them as well as for the weights.
             reserved_gb = (
-                mm_reservation_gb + draft_fixed_overhead_gb + hy4_flash_indexpool_gb
+                mm_reservation_gb
+                + symm_reservation_gb
+                + draft_fixed_overhead_gb
+                + hy4_flash_indexpool_gb
             )
             minimum_mem_fraction_static = (
                 1 - (available_gpu_memory - reserved_gb) / pre_model_load_memory
@@ -3931,8 +4012,8 @@ class KVCacheConfigurator:
                 f"{suggested_mem_fraction_static:.3f} "
                 f"(minimum viable = 1 - (available - reserved)/pre = "
                 f"{minimum_mem_fraction_static:.4f}, with {reserved_gb:.2f} GB "
-                f"reserved for multimodal allocations, the draft KV ring, and "
-                f"DFLY buffers). "
+                f"reserved for multimodal allocations, symmetric memory, the "
+                f"draft KV ring, and DFLY buffers). "
                 f"If using speculative decoding, draft weights are now counted."
             )
 

@@ -1961,7 +1961,14 @@ def _bf16_scratch(workspace, name, rows, cols, device):
     if workspace is None:
         return torch.empty((rows, cols), dtype=torch.bfloat16, device=device)
     buf = workspace.get(name)
-    if buf is None or buf.size(0) < rows or buf.size(1) != cols or buf.device != device:
+    if (
+        buf is None
+        or buf.dtype != torch.bfloat16
+        or buf.ndim != 2
+        or buf.size(0) < rows
+        or buf.size(1) != cols
+        or buf.device != device
+    ):
         buf = torch.empty((rows, cols), dtype=torch.bfloat16, device=device)
         workspace[name] = buf
     return buf[:rows]
@@ -1971,8 +1978,28 @@ def _i32_scratch(workspace, name, size, device):
     if workspace is None:
         return torch.empty((size,), dtype=torch.int32, device=device)
     buf = workspace.get(name)
-    if buf is None or buf.numel() < size or buf.device != device:
+    if (
+        buf is None
+        or buf.dtype != torch.int32
+        or buf.numel() < size
+        or buf.device != device
+    ):
         buf = torch.empty((size,), dtype=torch.int32, device=device)
+        workspace[name] = buf
+    return buf[:size]
+
+
+def _f32_scratch(workspace, name, size, device):
+    if workspace is None:
+        return torch.empty((size,), dtype=torch.float32, device=device)
+    buf = workspace.get(name)
+    if (
+        buf is None
+        or buf.dtype != torch.float32
+        or buf.numel() < size
+        or buf.device != device
+    ):
+        buf = torch.empty((size,), dtype=torch.float32, device=device)
         workspace[name] = buf
     return buf[:size]
 
@@ -2331,13 +2358,13 @@ def _ranked_permute(
         # FP8 inputs occupy the upper half of the BF16 down-projection buffer.
         # After rows [0, end) are consumed by up GEMM on this stream, down can
         # write 2*end bytes per feature before the next unread input (m_max+end).
-        y = torch.empty((m_max, d), dtype=torch.bfloat16, device=dev)
+        y = _bf16_scratch(workspace, "permuted", m_max, d, dev)
         a = y.view(torch.float8_e4m3fn).view(2, m_max, d)[1]
     else:
         a = _bf16_scratch(workspace, "permuted", m_max, d, dev)
     pos = _i32_scratch(workspace, "pos", n * top_k, dev)
     blk_e = _i32_scratch(workspace, "blk_e", m_max // bm, dev)
-    row_scale = torch.empty(m_max, dtype=torch.float32, device=dev) if dynamic else None
+    row_scale = _f32_scratch(workspace, "row_scale", m_max, dev) if dynamic else None
     R = 8 if dynamic else 16
     tok_src = tokens if tokens.stride(1) == 1 else tokens.contiguous()
     _scatter_bf16_kernel[(triton.cdiv(n, R),)](
@@ -2464,6 +2491,7 @@ def magi2_moe_sm103_fp8_ranked(
     out,
     sm90=False,
     tanh=False,
+    workspace=None,
 ):
     """One Base head with ranked local ids and FP8 per-row expert weights.
 
@@ -2498,7 +2526,7 @@ def magi2_moe_sm103_fp8_ranked(
     )
     bm = 256 if use_2cta else 128
     a, blk_e, npp, pos, y, sa = _ranked_permute(
-        tokens, topk_ids, ranks, counts, bm, w8a8=True, dynamic=sm90
+        tokens, topk_ids, ranks, counts, bm, workspace, w8a8=True, dynamic=sm90
     )
     chunk = 1 << (19 if sm90 else 20)  # Bound the intermediate to 1 or 2 GiB.
     h = a.new_empty((min(chunk, len(a)), 2048))
