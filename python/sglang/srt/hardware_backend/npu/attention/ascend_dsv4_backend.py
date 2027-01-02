@@ -4759,6 +4759,7 @@ class DeepseekV4AscendAttnBackend(
                 )
             )
         attn_seq_lens = ctx.live_seq_lens
+        mirrorless = getattr(ctx, "mirrorless", False)
         if ctx.graph_mode.is_target_verify():
             valid_verify_rows = ctx.live_seq_lens > 0
             final_seq_lens = ctx.final_seq_lens_cpu.to(
@@ -4767,23 +4768,26 @@ class DeepseekV4AscendAttnBackend(
             attn_seq_lens = torch.where(
                 valid_verify_rows, final_seq_lens, ctx.live_seq_lens
             )
-        if not self._dsv41_device_seq_lens:
-            if ctx.graph_mode.is_target_verify():
-                fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(
-                    int(ctx.final_seq_lens_cpu.numel())
+        if self._dsv41_device_seq_lens or mirrorless:
+            # Mirrorless / device-length replay keeps lengths on device; skip
+            # copying into the host buffer to avoid an implicit D2H sync.
+            fm.seq_lens_cpu_int = None
+        elif ctx.graph_mode.is_target_verify():
+            fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(
+                int(ctx.final_seq_lens_cpu.numel())
+            )
+            fm.seq_lens_cpu_int.copy_(
+                torch.where(
+                    ctx.live_seq_lens_cpu > 0,
+                    ctx.final_seq_lens_cpu,
+                    ctx.live_seq_lens_cpu,
                 )
-                fm.seq_lens_cpu_int.copy_(
-                    torch.where(
-                        ctx.live_seq_lens_cpu > 0,
-                        ctx.final_seq_lens_cpu,
-                        ctx.live_seq_lens_cpu,
-                    )
-                )
-            else:
-                # CPU mirror of the kv buffer written below, so the host metadata op
-                # reads it instead of syncing D2H.
-                fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(ctx.bs)
-                fm.seq_lens_cpu_int.copy_(ctx.final_seq_lens_cpu[: ctx.bs].clamp(min=1))
+            )
+        else:
+            # CPU mirror of the kv buffer written below, so the host metadata op
+            # reads it instead of syncing D2H.
+            fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(ctx.bs)
+            fm.seq_lens_cpu_int.copy_(ctx.final_seq_lens_cpu[: ctx.bs].clamp(min=1))
         # Refresh the live-row mask the captured graphs read; this is the only
         # live mask the replay's in-graph length recompute sees.
         mask_buf = getattr(fm, "dsv41_live_mask_buf", None)
