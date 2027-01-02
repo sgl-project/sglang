@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+# SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+
 from __future__ import annotations
 
 import logging
@@ -166,7 +170,10 @@ class W8A8Int8LinearMethod(LinearMethodBase):
             if _is_cpu_amx_available:
                 _amx_process_weight_after_loading(layer, ["weight"])
             elif _is_cpu_arm64:
-                layer.weight = Parameter(layer.weight.data, requires_grad=False)
+                layer.onednn_int8_handler = torch.classes.sgl_kernel.OneDnnInt8Weight(
+                    layer.weight, layer.weight_scale
+                )
+                return
             else:
                 assert False, "W8A8Int8LinearMethod on CPU only works on AMX or Arm64"
         else:
@@ -209,7 +216,27 @@ class W8A8Int8LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ):
-        if use_intel_amx_backend(layer) or _is_cpu_arm64:
+        if _is_cpu and _is_cpu_arm64:
+            if x.dtype != torch.bfloat16:
+                raise RuntimeError(f"Arm oneDNN INT8 expects BF16 input, got {x.dtype}")
+            original_shape = x.shape
+            x_2d = x.reshape(-1, x.shape[-1])
+
+            x_int8, x_scale = torch.ops.sgl_kernel.per_token_quant_int8_cpu(x_2d)
+            output_2d = layer.onednn_int8_handler.run(x_int8, x_scale)
+            if bias is not None:
+                if bias.shape != (output_2d.shape[-1],) or bias.dtype not in (
+                    torch.bfloat16,
+                    torch.float32,
+                ):
+                    raise RuntimeError(
+                        f"Arm oneDNN INT8 expects BF16 or FP32 bias of shape "
+                        f"[{output_2d.shape[-1]}], got {bias.dtype} {tuple(bias.shape)}"
+                    )
+                output_2d = (output_2d.float() + bias).to(torch.bfloat16)
+
+            return output_2d.reshape(*original_shape[:-1], output_2d.shape[-1])
+        if use_intel_amx_backend(layer):
             return torch.ops.sgl_kernel.int8_scaled_mm_with_quant(
                 x,
                 layer.weight,
