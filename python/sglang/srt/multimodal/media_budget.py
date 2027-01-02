@@ -36,6 +36,10 @@ class ByteBudget:
                 raise MediaBudgetExceeded("Media exceeds the request byte budget")
             self.remaining -= size
 
+    def release(self, size: int):
+        with self.lock:
+            self.remaining += size
+
 
 _active: ContextVar[ByteBudget | None] = ContextVar("media_byte_budget", default=None)
 
@@ -54,6 +58,13 @@ def charge_media_bytes(size: int):
     budget = _active.get()
     if budget is not None:
         budget.charge(size)
+
+
+def release_media_bytes(size: int):
+    """Give back the part of an earlier charge that was only an estimate."""
+    budget = _active.get()
+    if budget is not None:
+        budget.release(size)
 
 
 # A snapshot has already paid for this exact immutable buffer. Other sources
@@ -75,10 +86,13 @@ def charge_media_buffer(data: bytes):
         charge_media_bytes(len(data))
 
 
-def charge_base64(encoded: str | bytes | bytearray):
+def charge_base64(encoded: str | bytes | bytearray) -> int:
+    """Charge an upper bound of the decoded size, and return it."""
     pad = "=" if isinstance(encoded, str) else b"="
     padding = 2 if encoded.endswith(pad * 2) else int(encoded.endswith(pad))
-    charge_media_bytes(max(0, ((len(encoded) + 3) // 4) * 3 - padding))
+    size = max(0, ((len(encoded) + 3) // 4) * 3 - padding)
+    charge_media_bytes(size)
+    return size
 
 
 _cpu_only_tasks = ContextVar("cpu_only_media_tasks", default=False)

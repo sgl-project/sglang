@@ -206,8 +206,8 @@ pub fn fetch_with_policy(
 }
 
 /// Reserve the maximum decoded size before allocating. The reservation is
-/// reconciled with the exact size afterwards because trailing padding can
-/// reduce the result by up to two bytes.
+/// reconciled with the exact size afterwards because trailing padding, inner
+/// whitespace and missing padding only make the result smaller.
 fn decode_base64_budgeted(encoded: &str, budget: &ByteBudget) -> Result<Vec<u8>, String> {
     let encoded = encoded.trim();
     let padding = encoded
@@ -224,22 +224,140 @@ fn decode_base64_budgeted(encoded: &str, budget: &ByteBudget) -> Result<Vec<u8>,
         .and_then(|n| n.checked_sub(padding))
         .ok_or_else(|| over_budget("base64 payload"))?;
     let remaining = budget.remaining();
-    budget.claim(estimate).map_err(|()| {
-        format!(
-            "{} (decoded size {estimate} bytes, {remaining} bytes remaining)",
-            over_budget("base64 payload")
-        )
-    })?;
-    match base64::engine::general_purpose::STANDARD.decode(encoded.as_bytes()) {
+    let reserved = if budget.claim(estimate).is_ok() {
+        estimate
+    } else {
+        // The estimate counts inner whitespace and missing padding as data, so a
+        // payload that only fits without them is reserved at its decoded size.
+        let data_len = count_non_whitespace(encoded.as_bytes()) as u64;
+        let padding = (encoded.bytes().rev())
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .take_while(|&byte| byte == b'=')
+            .take(2)
+            .count() as u64;
+        let exact = (data_len * 3 / 4).saturating_sub(padding);
+        budget.claim(exact).map_err(|()| {
+            format!(
+                "{} (decoded size {exact} bytes, {remaining} bytes remaining)",
+                over_budget("base64 payload")
+            )
+        })?;
+        exact
+    };
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded.as_bytes())
+        .or_else(|error| decode_forgiving_base64(encoded, error));
+    match decoded {
         Ok(decoded) => {
-            budget.release(estimate - decoded.len() as u64);
+            budget.release(reserved.saturating_sub(decoded.len() as u64));
             Ok(decoded)
         }
         Err(error) => {
-            budget.release(estimate);
+            budget.release(reserved);
             Err(format!("media fetch: base64 decode: {error}"))
         }
     }
+}
+
+/// `STANDARD` with optional padding: none, partial ("QQ=") or canonical.
+const STANDARD_OPTIONAL_PAD: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    base64::engine::general_purpose::PAD
+        .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
+);
+
+/// Chunked so the inner loop vectorizes; a plain `any` tests one byte at a time.
+fn has_ascii_whitespace(bytes: &[u8]) -> bool {
+    bytes.chunks(64).any(|chunk| {
+        chunk
+            .iter()
+            .fold(false, |found, byte| found | byte.is_ascii_whitespace())
+    })
+}
+
+/// Chunked with a byte-wide count so the inner loop vectorizes.
+fn count_non_whitespace(bytes: &[u8]) -> usize {
+    let whitespace: usize = (bytes.chunks(64))
+        .map(|chunk| {
+            let count =
+                (chunk.iter()).fold(0u8, |n, byte| n + u8::from(byte.is_ascii_whitespace()));
+            usize::from(count)
+        })
+        .sum();
+    bytes.len() - whitespace
+}
+
+/// Retry a failed strict decode as Python's `_decode_forgiving_base64` does:
+/// ASCII whitespace is ignored and any padding, even partial ("QQ="), decodes.
+fn decode_forgiving_base64(
+    encoded: &str,
+    strict_error: base64::DecodeError,
+) -> Result<Vec<u8>, String> {
+    let bytes = encoded.as_bytes();
+    if !has_ascii_whitespace(bytes) {
+        // Only padding is left to forgive, which no length of 0 or 1 mod 4 needs.
+        if bytes.len() % 4 < 2 {
+            return Err(strict_error.to_string());
+        }
+        return (STANDARD_OPTIONAL_PAD.decode(bytes)).map_err(|_| strict_error.to_string());
+    }
+    // The strict error points at the first whitespace, so report the retry's own.
+    decode_skipping_whitespace(bytes)
+        .map_err(|error| format!("{error} (after removing whitespace)"))
+}
+
+/// Input bytes copied per step, so the buffer stays this small however large the
+/// payload is.
+const DECODE_STEP: usize = 16 << 10;
+
+/// Decode `bytes` with ASCII whitespace skipped, a step at a time through a small
+/// buffer instead of a whitespace-free copy of the whole input. Errors give
+/// offsets and lengths in the input without its whitespace.
+fn decode_skipping_whitespace(bytes: &[u8]) -> Result<Vec<u8>, base64::DecodeError> {
+    use base64::DecodeError;
+    let data_len = count_non_whitespace(bytes);
+    if data_len % 4 == 1 {
+        // No padding makes this valid, so skip the decode.
+        return Err(DecodeError::InvalidLength(data_len));
+    }
+    let mut decoded = Vec::with_capacity(data_len.div_ceil(4) * 3);
+    let mut step = Vec::with_capacity(DECODE_STEP + 3);
+    // Symbols decoded so far; `step` carries the 0 to 3 that did not fill a group.
+    let mut done = 0;
+    for window in bytes.chunks(DECODE_STEP) {
+        step.extend_from_slice(window);
+        step.retain(|byte| !byte.is_ascii_whitespace());
+        let last = done + step.len() == data_len;
+        // Padding may only end the payload, so earlier steps take whole groups
+        // and must have none.
+        let (engine, take) = if last {
+            (&STANDARD_OPTIONAL_PAD, step.len())
+        } else {
+            (
+                &base64::engine::general_purpose::STANDARD_NO_PAD,
+                step.len() / 4 * 4,
+            )
+        };
+        engine
+            .decode_vec(&step[..take], &mut decoded)
+            .map_err(|error| match error {
+                DecodeError::InvalidByte(at, byte) => DecodeError::InvalidByte(done + at, byte),
+                DecodeError::InvalidLastSymbol(at, byte) => {
+                    DecodeError::InvalidLastSymbol(done + at, byte)
+                }
+                DecodeError::InvalidLength(n) => DecodeError::InvalidLength(done + n),
+                // Padding that ends an earlier step: name its first "=", as a
+                // decode of the whole input does.
+                DecodeError::InvalidPadding if !last => {
+                    let at = step[..take].iter().position(|&byte| byte == b'=');
+                    DecodeError::InvalidByte(done + at.unwrap_or(0), b'=')
+                }
+                DecodeError::InvalidPadding => DecodeError::InvalidPadding,
+            })?;
+        step.drain(..take);
+        done += take;
+    }
+    Ok(decoded)
 }
 
 fn over_budget(what: &str) -> String {
@@ -409,6 +527,215 @@ mod tests {
     #[test]
     fn bad_base64_fails() {
         assert!(fetch_bytes("!!not-base64!!").is_err());
+    }
+
+    /// Line-wrapped, whitespace-padded or unpadded payloads decode, like the
+    /// Python `_decode_bare_base64`, and the budget is left charged exactly.
+    #[test]
+    fn wrapped_or_unpadded_base64_decodes() {
+        let raw: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&raw);
+        assert!(encoded.ends_with('='));
+        let wrap = |sep: &str| -> String {
+            let lines: Vec<&str> = encoded
+                .as_bytes()
+                .chunks(76)
+                .map(|line| std::str::from_utf8(line).unwrap())
+                .collect();
+            lines.join(sep) + sep
+        };
+        let variants = [
+            ("lf", wrap("\n")),
+            ("crlf", wrap("\r\n")),
+            (
+                "inner tab and space",
+                format!("{}\t {}", &encoded[..40], &encoded[40..]),
+            ),
+            ("unpadded", encoded.trim_end_matches('=').to_string()),
+            ("partial padding", encoded[..encoded.len() - 1].to_string()),
+        ];
+        for (name, variant) in &variants {
+            for src in [format!("data:image/png;base64,{variant}"), variant.clone()] {
+                let budget = ByteBudget::new(4096);
+                let decoded = fetch_bytes_budgeted(&src, &budget)
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                assert_eq!(decoded, raw, "{name}");
+                assert_eq!(budget.remaining(), 4096 - raw.len() as u64, "{name}");
+            }
+        }
+    }
+
+    /// Only ASCII whitespace and padding are forgiven; any other character,
+    /// inserted or in place of data, still fails and releases the reservation.
+    #[test]
+    fn other_non_base64_characters_stay_invalid() {
+        let encoded = base64::engine::general_purpose::STANDARD.encode([7u8; 300]);
+        let wrapped: String = (encoded.as_bytes().chunks(76))
+            .map(|line| std::str::from_utf8(line).unwrap().to_owned() + "\n")
+            .collect();
+        // Past the first line break, so the whitespace retry reaches the character.
+        let mid = 87;
+        for base in [&encoded, &wrapped] {
+            for junk in ["*", "-", "_", "%2B", "\u{b}", "\u{a0}"] {
+                for rest in [mid, mid + junk.len()] {
+                    let payload = format!("{}{junk}{}", &base[..mid], &base[rest..]);
+                    let budget = ByteBudget::new(4096);
+                    let err = fetch_bytes_budgeted(&payload, &budget).err().unwrap();
+                    assert!(
+                        err.starts_with("media fetch: base64 decode: "),
+                        "{junk:?}: {err}"
+                    );
+                    // Not the line break that the strict decode stops at first.
+                    assert!(!err.contains("Invalid symbol 10,"), "{junk:?}: {err}");
+                    assert_eq!(budget.remaining(), 4096, "{junk:?}");
+                }
+            }
+        }
+        // A stripped length of 1 mod 4 is invalid whatever padding is added.
+        assert!(fetch_bytes(&format!("{encoded}\nA")).is_err());
+    }
+
+    /// Two padded payloads joined by whitespace leave "=" mid-string once the
+    /// whitespace is removed, and must still be rejected as invalid base64.
+    #[test]
+    fn whitespace_joined_payloads_stay_invalid() {
+        let encoded = base64::engine::general_purpose::STANDARD.encode([7u8; 299]);
+        assert!(encoded.ends_with('='));
+        for payload in ["QQ== QQ==".to_string(), format!("{encoded}\n{encoded}")] {
+            for src in [format!("data:image/png;base64,{payload}"), payload.clone()] {
+                let budget = ByteBudget::new(4096);
+                let err = fetch_bytes_budgeted(&src, &budget).err().unwrap();
+                assert!(err.starts_with("media fetch: base64 decode: "), "{err}");
+                assert_eq!(budget.remaining(), 4096);
+            }
+        }
+    }
+
+    /// A payload is charged what it decodes to, whatever its whitespace or
+    /// padding, so it fits a budget of exactly that size. A wrapped payload's
+    /// first estimate is reconciled, which leaves room for the next payload
+    /// (Python: `test_inline_base64_is_charged_its_decoded_size`).
+    #[test]
+    fn inline_base64_is_charged_its_decoded_size() {
+        for size in [1000, 1001, 1002] {
+            let raw: Vec<u8> = (0..=255u8).cycle().take(size).collect();
+            let plain = base64::engine::general_purpose::STANDARD.encode(&raw);
+            let lf: String = (plain.as_bytes().chunks(76))
+                .map(|line| std::str::from_utf8(line).unwrap().to_owned() + "\n")
+                .collect();
+            let encodings = [
+                ("plain", plain.clone()),
+                ("unpadded", plain.trim_end_matches('=').to_string()),
+                ("lf", lf.clone()),
+                ("crlf", lf.replace('\n', "\r\n")),
+                (
+                    "split padding",
+                    format!(
+                        "{}\n{}",
+                        &plain[..plain.len() - 1],
+                        &plain[plain.len() - 1..]
+                    ),
+                ),
+            ];
+            let size = size as u64;
+            for (name, encoded) in &encodings {
+                let src = format!("data:image/png;base64,{encoded}");
+                let budget = ByteBudget::new(size);
+                assert_eq!(fetch_bytes_budgeted(&src, &budget).unwrap(), raw, "{name}");
+                assert_eq!(budget.remaining(), 0, "{name} {size}");
+                let budget = ByteBudget::new(size - 1);
+                let err = fetch_bytes_budgeted(&src, &budget).err().unwrap();
+                assert!(err.contains("request media byte budget"), "{name}: {err}");
+                assert_eq!(budget.remaining(), size - 1, "{name} {size}");
+            }
+            let budget = ByteBudget::new(2 * size);
+            for _ in 0..2 {
+                assert_eq!(fetch_bytes_budgeted(&lf, &budget).unwrap(), raw);
+            }
+            assert_eq!(budget.remaining(), 0, "two wrapped, {size}");
+        }
+    }
+
+    /// A payload longer than one `DECODE_STEP` decodes, or fails with the error
+    /// that decoding all of it at once without its whitespace gives, wherever
+    /// padding or a bad character falls relative to the step boundaries.
+    #[test]
+    fn payloads_longer_than_a_step_match_a_whole_decode() {
+        let raw: Vec<u8> = (0..3 * DECODE_STEP as u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&raw);
+        let wrap = |width: usize| -> String {
+            (encoded.as_bytes().chunks(width))
+                .map(|line| std::str::from_utf8(line).unwrap().to_owned() + "\r\n")
+                .collect()
+        };
+        let mut payloads: Vec<String> = [76, DECODE_STEP - 1, DECODE_STEP + 1]
+            .into_iter()
+            .map(wrap)
+            .collect();
+        // A space after the first symbol leaves the first step 3 symbols past a
+        // whole group, so these edits fall on both sides of where it stops.
+        for at in DECODE_STEP - 8..DECODE_STEP + 4 {
+            for edit in ["", "=", "==", "*", "QQ=="] {
+                let edited = format!("{}{edit}{}", &encoded[..at], &encoded[at..]);
+                payloads.push(format!("{} {}", &edited[..1], &edited[1..]));
+            }
+        }
+        for payload in &payloads {
+            let stripped: Vec<u8> = (payload.bytes())
+                .filter(|byte| !byte.is_ascii_whitespace())
+                .collect();
+            let got = fetch_bytes(payload);
+            // A length of 1 mod 4 skips the decode, as it did before steps.
+            let whole = match stripped.len() % 4 {
+                1 => Err(base64::DecodeError::InvalidLength(stripped.len())),
+                _ => STANDARD_OPTIONAL_PAD.decode(&stripped),
+            };
+            match whole {
+                Ok(whole) => assert_eq!(got.unwrap(), whole),
+                Err(error) => assert_eq!(
+                    got.err().unwrap(),
+                    format!("media fetch: base64 decode: {error} (after removing whitespace)")
+                ),
+            }
+        }
+    }
+
+    /// A payload cut off inside a group of 4 characters usually leaves unused
+    /// bits set in its last character. The decoder rejects it, and Python's
+    /// `_has_set_leftover_bits` does the same, so neither loads the part that arrived.
+    #[test]
+    fn cut_off_payloads_stay_invalid() {
+        let mut raw: Vec<u8> = (0..=255u8).cycle().take(999).collect();
+        raw.extend([0xff; 3]);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&raw);
+        assert!(encoded.ends_with("////"));
+        let mut cuts = vec![
+            encoded[..encoded.len() - 2].to_string(),
+            encoded[..encoded.len() - 1].to_string(),
+            "QU=".to_string(),
+        ];
+        let wrapped: Vec<String> = (cuts.iter())
+            .map(|cut| {
+                (cut.as_bytes().chunks(76))
+                    .map(|line| std::str::from_utf8(line).unwrap().to_owned() + "\n")
+                    .collect()
+            })
+            .collect();
+        cuts.extend(wrapped);
+        for cut in &cuts {
+            for src in [format!("data:audio/wav;base64,{cut}"), cut.clone()] {
+                let budget = ByteBudget::new(4096);
+                let err = fetch_bytes_budgeted(&src, &budget).err().unwrap();
+                assert!(err.starts_with("media fetch: base64 decode: "), "{err}");
+                assert_eq!(budget.remaining(), 4096);
+            }
+        }
+        // Complete unpadded payloads of both lengths have no bits set and decode.
+        for (payload, raw) in [("QQ", &b"A"[..]), ("QUI", b"AB"), ("QQ\n", b"A")] {
+            assert_eq!(fetch_bytes(payload).unwrap(), raw, "{payload:?}");
+        }
     }
 
     #[test]
