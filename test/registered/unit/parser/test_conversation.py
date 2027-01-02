@@ -29,6 +29,7 @@ from sglang.srt.parser.conversation import (
     get_model_type,
     register_conv_template,
 )
+from sglang.srt.parser.template_manager import TemplateManager
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -698,6 +699,35 @@ class TestGenerateChatConv(CustomTestCase):
     def _chatml(self, messages):
         request = self._make_request(messages)
         return generate_chat_conv(request, "chatml")
+
+    def test_json_template_with_two_separators(self):
+        """JSON templates must preserve the assistant delimiter between turns."""
+        template = {
+            "name": "_test_json_two_separators",
+            "system": "System",
+            "user": "User",
+            "assistant": "Assistant",
+            "sep_style": "ADD_COLON_TWO",
+            "sep": " ",
+            "sep2": "</s>",
+            "stop_str": ["</s>"],
+        }
+        manager = TemplateManager()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "template.json")
+            with open(path, "w") as f:
+                json.dump(template, f)
+            manager._load_json_chat_template(path)
+        self.addCleanup(chat_templates.pop, template["name"])
+        request = self._make_request(
+            [_user("Hello"), {"role": "assistant", "content": "Hi"}, _user("Next")]
+        )
+        conv = generate_chat_conv(request, manager.chat_template_name)
+        self.assertEqual(conv.sep2, "</s>")
+        self.assertEqual(
+            conv.get_prompt(),
+            "System\n User: Hello Assistant: Hi</s>User: Next Assistant:",
+        )
 
     def test_simple_user_message(self):
         """Test basic user string message."""
