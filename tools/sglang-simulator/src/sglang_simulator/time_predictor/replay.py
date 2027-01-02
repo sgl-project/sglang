@@ -20,6 +20,7 @@ import math
 import os
 from typing import Optional
 
+import numpy as np
 from sglang_simulator.simulation.types import SchedulerConfig
 from sglang_simulator.spec.accelerator import AcceleratorInfo
 from sglang_simulator.spec.model import ModelInfo
@@ -66,6 +67,8 @@ class ReplayTimePredictor(InferTimePredictor):
         self._miss_strategy = miss_strategy
         self._miss_fallback = float(miss_fallback_seconds)
         self._miss_knn_k = int(miss_knn_k)
+        if miss_strategy == "knn" and self._miss_knn_k < 1:
+            raise ValueError("miss_knn_k must be positive")
         self._latency_scale = float(latency_scale)
         self._decode_latency_scale = (
             float(decode_latency_scale)
@@ -158,11 +161,11 @@ class ReplayTimePredictor(InferTimePredictor):
             means = [sum(f[d] for f in feats) / n for d in range(3)]
             var = [sum((f[d] - means[d]) ** 2 for f in feats) / n for d in range(3)]
             stds = [math.sqrt(v) if v > 1e-12 else 1.0 for v in var]
-            self._knn_indices[mode_name] = (feats, lats, means, stds)
+            # Table features are constant across misses. Normalize once per mode.
+            normalized = (np.asarray(feats, dtype=np.float64) - means) / stds
+            self._knn_indices[mode_name] = (normalized, lats, means, stds)
 
-        self._knn_feats = (
-            self._knn_indices["all"][0] if "all" in self._knn_indices else []
-        )
+        self._knn_feats = [feat for feat, _ in buckets["all"]]
 
     def _knn_predict(self, query_feat, is_decode: bool):
         """k nearest neighbors over z-scored 3-D shape feature within matching mode."""
@@ -170,20 +173,14 @@ class ReplayTimePredictor(InferTimePredictor):
         index = self._knn_indices.get(mode_key) or self._knn_indices.get("all")
         if index is None:
             return self._miss_fallback
-        feats, lats, means, stds = index
-        qz = tuple((query_feat[d] - means[d]) / stds[d] for d in range(3))
-        dists = []
-        for i, f in enumerate(feats):
-            fz = (
-                (f[0] - means[0]) / stds[0],
-                (f[1] - means[1]) / stds[1],
-                (f[2] - means[2]) / stds[2],
-            )
-            d2 = (fz[0] - qz[0]) ** 2 + (fz[1] - qz[1]) ** 2 + (fz[2] - qz[2]) ** 2
-            dists.append((d2, i))
-        dists.sort(key=lambda t: t[0])
-        k = min(self._miss_knn_k, len(dists))
-        return sum(lats[i] for _, i in dists[:k]) / k
+        normalized, lats, means, stds = index
+        qz = (np.asarray(query_feat, dtype=np.float64) - means) / stds
+        dists = np.float_power(normalized - qz, 2).sum(axis=1)
+        if self._miss_knn_k == 1:
+            return lats[np.argmin(dists)]
+        # Keep the original table order at ties, including the k-th neighbor.
+        neighbors = np.argsort(dists, kind="stable")[: self._miss_knn_k]
+        return sum(lats[i] for i in neighbors) / len(neighbors)
 
     def _apply_calibration(self, raw_s: float, is_decode: bool) -> float:
         if is_decode:
