@@ -73,6 +73,7 @@ NATIVE_TMP_PATHS = {
 NATIVE_RUST_MODULES = (
     "sglang.srt.rust_extensions._server",
     "sglang.srt.rust_extensions._multimodal",
+    "sglang.srt.rust_extensions._scheduler",
     "sglang.srt.mem_cache.rust_tree_core.mem_cache",
     "sglang.srt.mem_cache.rust_tree_core.mem_cache_inspection",
 )

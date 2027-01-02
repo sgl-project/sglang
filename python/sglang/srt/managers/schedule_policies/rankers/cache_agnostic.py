@@ -13,7 +13,17 @@ from sglang.srt.utils import get_bool_env_var
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
 
+# Only use a prebuilt extension. Priority scheduling must not start a Cargo build.
+try:
+    from sglang.srt.rust_extensions._scheduler import priority_order
+except ModuleNotFoundError as exc:
+    if exc.name != "sglang.srt.rust_extensions._scheduler":
+        raise
+    priority_order = None
+
 _ROUTING_KEY_POLICY_DEBUG_LOG = get_bool_env_var("SGLANG_ROUTING_KEY_POLICY_DEBUG_LOG")
+# On short queues, packing the keys costs more than the native sort saves.
+_MIN_RUST_PRIORITY_QUEUE_SIZE = 64
 logger = logging.getLogger(__name__)
 
 
@@ -32,13 +42,25 @@ class FcfsRanker(BaseRanker):
         processed_tokens: int = 0,
         running_reqs: Optional[List[Req]] = None,
     ) -> None:
-        if self.priority_sign is not None:
+        if self.priority_sign is None:
+            return
+        if priority_order is None or len(waiting_queue) < _MIN_RUST_PRIORITY_QUEUE_SIZE:
             waiting_queue.sort(
                 key=lambda x: (
                     x.priority * self.priority_sign,
                     x.time_stats.wait_queue_entry_time,
                 )
             )
+            return
+
+        order = priority_order(
+            waiting_queue,
+            [r.priority for r in waiting_queue],
+            [r.time_stats.wait_queue_entry_time for r in waiting_queue],
+            self.priority_sign == 1,
+        )
+        if order is not None:
+            waiting_queue[:] = order
 
 
 class LofRanker(BaseRanker):
