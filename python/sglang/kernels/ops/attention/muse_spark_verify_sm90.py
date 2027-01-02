@@ -10,8 +10,10 @@ import torch
 from sglang.kernels.jit import muse_spark_cuda as cu
 
 _XR = 272
-# hard limit: one warp scans the whole batch
-MAX_BATCH = 32
+# single-launch hard limit: one warp scans the whole batch
+_MAX_KERNEL_BATCH = 32
+# public batch cap supported via balanced bit-exact chunking (push requires <= _MAX_KERNEL_BATCH)
+MAX_BATCH = 128
 # (max batch = co-resident C-CTA clusters on H200, C, T 64-key stages per part)
 _VS_CFG = ((15, 8, 5), (17, 6, 6), (22, 5, 7), (30, 4, 9), (32, 3, 11))
 
@@ -46,7 +48,7 @@ class _Mod:
             for i in (0, 1)
         )
         self.ws = torch.empty(
-            (self.nsm + MAX_BATCH) * _VF_SLOT, dtype=torch.uint8, device=dev
+            (self.nsm + _MAX_KERNEL_BATCH) * _VF_SLOT, dtype=torch.uint8, device=dev
         )
         for n, s, *c in (
             [("vf_main", _VF_SMEM)]
@@ -130,8 +132,43 @@ def verify_attention(
     push=None,
 ):
     """[B, 8, 1024] bf16 out (``out`` if given), new K / V written at cache_loc."""
-    B, dev, kv = (
-        qkv.shape[0],
+    B = qkv.shape[0]
+    if B > _MAX_KERNEL_BATCH:
+        if push is not None:
+            raise ValueError(
+                f"verify_attention with push supports B <= {_MAX_KERNEL_BATCH}, got B={B}"
+            )
+        if out is None:
+            out = torch.empty((B, 8, 16 * 64), dtype=torch.bfloat16, device=qkv.device)
+        n_chunks = (B + _MAX_KERNEL_BATCH - 1) // _MAX_KERNEL_BATCH
+        base, rem = B // n_chunks, B % n_chunks
+        s = 0
+        for ci in range(n_chunks):
+            sz = base + (1 if ci < rem else 0)
+            e = s + sz
+            chunk_tree = (
+                (None, None)
+                if tree is None or (tree[0] is None and tree[1] is None)
+                else (
+                    None if tree[0] is None else tree[0][s:e],
+                    None if tree[1] is None else tree[1][s:e],
+                )
+            )
+            verify_attention(
+                qkv[s:e],
+                cache_seqlens[s:e],
+                cache_loc[s * 8 : e * 8],
+                k_cache,
+                v_cache,
+                page_table[s:e],
+                cfg,
+                tree=chunk_tree,
+                out=out[s:e],
+                push=None,
+            )
+            s = e
+        return out
+    dev, kv = (
         qkv.device,
         (cache_seqlens, cache_loc, k_cache, v_cache, page_table),
     )

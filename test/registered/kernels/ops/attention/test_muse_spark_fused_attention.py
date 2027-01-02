@@ -139,8 +139,13 @@ PFA = [
     ([0, 1, 127, 128, 2047, 2048, 3001], [1, 127, 129, 64, 2, 300, 1000], 0, W, False)
 ]
 PFA += [([100, 2600, 2047, 5000, 70], [300, 50, 8, 8, 8], 3, 0, False)]
-# (verify batch, window, tree, sink): a sliding cluster batch with tree masks, a full one with sinks
-SRV = [(32, W, True, False), (16, 0, False, True)]
+# (verify batch, window, tree, sink): sliding cluster / full sink batches, including B > 32 chunked verify
+SRV = [
+    (32, W, True, False),
+    (16, 0, False, True),
+    (48, W, True, False),
+    (64, 0, False, True),
+]
 
 
 @sm90
