@@ -1414,7 +1414,8 @@ def _maybe_attach_attention_schedule(batch: Req, ctx: DenoisingContext) -> None:
         and ctx.target_dtype == torch.bfloat16
         and ctx.latents.device.type == "cuda"
         and torch.version.hip is None
-        and torch.cuda.get_device_capability(ctx.latents.device) in ((10, 0), (10, 3))
+        and torch.cuda.get_device_capability(ctx.latents.device)
+        in ((9, 0), (10, 0), (10, 3))
     ):
         # The final scheduler sigma is the terminal value, without a DiT call.
         ctx.extra["attention_schedule"] = _attention_schedule(
@@ -1461,7 +1462,10 @@ class HiDreamO1ImageDenoisingStage(DenoisingStage):
     def _bcg_run(self, runner, call_kwargs: dict, current_model):
         batch = get_forward_context().forward_batch
         input_ids = call_kwargs["input_ids"]
-        if input_ids.size(0) != 1 or batch.sampling_params.quality != "lossless":
+        if input_ids.size(0) != 1 or batch.sampling_params.quality not in (
+            "lossless",
+            "high",
+        ):
             return current_model(**call_kwargs)
 
         # The mask and mRoPE are a pure function of the *exact* text length and
@@ -1495,7 +1499,8 @@ class HiDreamO1ImageDenoisingStage(DenoisingStage):
             # ids, timestep and latents. Point the runner at its own immutable
             # buffers so copy_ is a no-op for the O(S^2) mask and position ids.
             inputs["position_ids"] = entry.static_kwargs["position_ids"]
-            inputs["attention_mask"] = entry.static_kwargs["attention_mask"]
+            if "attention_mask" in entry.static_kwargs:
+                inputs["attention_mask"] = entry.static_kwargs["attention_mask"]
         return runner(**inputs)
 
     def _capture_text_lengths(self, runner, inputs: dict, batch: Req) -> None:
@@ -1528,11 +1533,15 @@ class HiDreamO1ImageDenoisingStage(DenoisingStage):
                 w_patches=w_patches,
                 device=ids.device,
             ),
-            attention_mask=build_hidream_o1_attention_mask(
-                text_len=text_len,
-                image_len=h_patches * w_patches,
-                dtype=inputs["attention_mask"].dtype,
-                device=ids.device,
+            attention_mask=(
+                None
+                if inputs["attention_mask"] is None
+                else build_hidream_o1_attention_mask(
+                    text_len=text_len,
+                    image_len=h_patches * w_patches,
+                    dtype=inputs["attention_mask"].dtype,
+                    device=ids.device,
+                )
             ),
         )
 
