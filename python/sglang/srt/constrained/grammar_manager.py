@@ -285,7 +285,8 @@ class GrammarManager:
                         self._apply_request_reasoning_config(req)
         elif self._enable_strict_thinking:
             grammar_obj = self.grammar_backend.init_strict_reasoning_grammar(
-                req.require_reasoning
+                req.require_reasoning,
+                thinking_budget=self._get_request_thinking_budget(req),
             )
             if grammar_obj is not None:
                 req.grammar = grammar_obj

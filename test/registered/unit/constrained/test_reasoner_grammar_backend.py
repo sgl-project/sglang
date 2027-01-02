@@ -25,6 +25,7 @@ from sglang.srt.constrained.torch_ops.token_filter_torch_ops import (
 )
 from sglang.srt.constrained.xgrammar_backend import XGrammarGrammarBackend
 from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest, Tool
+from sglang.srt.environ import envs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.inkling_detector import (
     InklingDetector as InklingToolDetector,
@@ -41,6 +42,7 @@ from sglang.srt.parser.inkling_tokenizer import (
 )
 from sglang.srt.parser.reasoning_parser import (
     BaseReasoningFormatDetector,
+    DeepSeekR1Detector,
     ErgoReasoningDetector,
     InklingDetector,
 )
@@ -1208,6 +1210,29 @@ class TestImplicitToolStartOnRealBackends(CustomTestCase):
             self.hf_tokenizer,
         )
         return reasoner._init_value_dispatch(("regex", regex), True)
+
+    def test_strict_thinking_with_nothing_to_filter_adds_no_grammar(self):
+        """DeepSeek-R1 excludes no tokens, so without a think budget there is no
+        mask to build, and llguidance and outlines cannot allocate one."""
+        from sglang.srt.constrained.outlines_backend import OutlinesGrammarBackend
+
+        backends = (
+            XGrammarGrammarBackend(self.hf_tokenizer, 5),
+            GuidanceBackend(self.hf_tokenizer, n_vocab=5),
+            OutlinesGrammarBackend(self.hf_tokenizer, whitespace_pattern=None),
+        )
+        for backend in backends:
+            with (
+                self.subTest(backend=type(backend).__name__),
+                envs.SGLANG_MAX_THINK_TOKENS.override(-1),
+            ):
+                reasoner = ReasonerGrammarBackend(
+                    backend,
+                    SimpleNamespace(detector=DeepSeekR1Detector()),
+                    self.hf_tokenizer,
+                    enable_strict_thinking=True,
+                )
+                self.assertIsNone(reasoner.init_strict_reasoning_grammar(True))
 
     def _constrained_tokens(self, wrapper, tokens):
         """Tokens the inner grammar constrains when `tokens` are generated, or None
