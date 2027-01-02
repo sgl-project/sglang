@@ -21,7 +21,13 @@ from unittest import mock
 import torch
 
 from sglang.srt.mem_cache.device_pool_info import MambaStateBufferInfo
+from sglang.srt.mem_cache.hicache_storage import (
+    HiCacheStorageConfig,
+    PoolName,
+    PoolTransfer,
+)
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
+from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -135,6 +141,69 @@ def _stub_conv_and_temporal_copies():
     )
 
 
+class _InMemoryMooncakeClient:
+    """The Mooncake binding's zero-copy calls over a dict."""
+
+    def __init__(self):
+        self.objects = {}
+
+    def setup(self, *args, **kwargs):
+        return 0
+
+    def register_buffer(self, ptr, size):
+        return 0
+
+    def put(self, key, value, *args):
+        self.objects[key] = value
+        return 0
+
+    def is_exist(self, key):
+        return int(key in self.objects)
+
+    def get(self, key):
+        return self.objects.get(key)
+
+    def batch_is_exist(self, keys):
+        return [self.is_exist(key) for key in keys]
+
+    def batch_put_from(self, keys, ptrs, sizes, *args):
+        for key, ptr, size in zip(keys, ptrs, sizes, strict=True):
+            self.objects[key] = ctypes.string_at(int(ptr), int(size))
+        return [0] * len(keys)
+
+    def batch_get_into(self, keys, ptrs, sizes):
+        read = []
+        for key, ptr, size in zip(keys, ptrs, sizes, strict=True):
+            value = self.objects.get(key)
+            if value is not None:
+                ctypes.memmove(int(ptr), value, int(size))
+            read.append(-1 if value is None else len(value))
+        return read
+
+
+def _make_mooncake_store(client):
+    config = HiCacheStorageConfig(
+        tp_rank=0,
+        tp_size=1,
+        pp_rank=0,
+        pp_size=1,
+        attn_cp_rank=0,
+        attn_cp_size=1,
+        is_mla_model=False,
+        enable_storage_metrics=False,
+        is_page_first_layout=True,
+        model_name=None,
+        extra_config={
+            "master_server_address": "127.0.0.1:50051",
+            "check_server": False,
+        },
+    )
+    with mock.patch.object(
+        MooncakeStore, "_import_mooncake_store", return_value=lambda: client
+    ):
+        return MooncakeStore(config)
+
+
 class TestHiCacheMambaSlotSideStates(CustomTestCase):
     def test_size_per_token_accounts_for_side_state(self):
         with_side, _ = _make_pools(True)
@@ -197,23 +266,29 @@ class TestHiCacheMambaSlotSideStates(CustomTestCase):
         self.assertTrue(torch.all(short_conv_host[1] == 2.25))
         self.assertEqual(ngram_host[1].tolist(), [7, 9])
 
-    def test_zero_copy_page_carries_side_state(self):
+    def test_mooncake_round_trip_carries_side_state(self):
         host, _ = _make_pools(True)
+        client = _InMemoryMooncakeClient()
+        store = _make_mooncake_store(client)
+        store.register_mem_host_pool_v2(host, PoolName.MAMBA)
         buffers = host.get_hybrid_pool_buffer()
         for value, buffer in enumerate(buffers, start=1):
             buffer[1] = value
 
-        ptrs, sizes = host.get_page_buffer_meta(torch.tensor([1, 3]))
-        names = host.page_component_names()
-        self.assertEqual(names, ["temporal", "conv_0", "side_0", "side_1"])
-        self.assertEqual(len(ptrs), 2 * len(names))
-        self.assertEqual(sum(sizes), 2 * host.size_per_token)
+        def page(slot):
+            return PoolTransfer(
+                name=PoolName.MAMBA, keys=["page"], host_indices=torch.tensor([slot])
+            )
 
-        for src, dst, size in zip(ptrs[:4], ptrs[4:], sizes[:4]):
-            ctypes.memmove(int(dst), int(src), int(size))
+        self.assertEqual(store.batch_set_v2([page(1)]), {PoolName.MAMBA: [True]})
+        self.assertEqual(store.batch_get_v2([page(3)]), {PoolName.MAMBA: [True]})
         for buffer in buffers:
             self.assertTrue(torch.equal(buffer[3], buffer[1]))
             self.assertFalse(buffer[[0, 2]].any())
+
+        # A page missing any one state is a miss: a restore must not mix requests.
+        client.objects.pop(next(key for key in client.objects if "side_1" in key))
+        self.assertEqual(store.batch_get_v2([page(2)]), {PoolName.MAMBA: [False]})
 
     def test_short_page_is_refused_rather_than_half_applied(self):
         host, _ = _make_pools(True)
