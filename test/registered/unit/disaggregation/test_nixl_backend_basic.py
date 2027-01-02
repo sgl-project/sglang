@@ -5,6 +5,7 @@ import itertools
 import queue
 import sys
 import threading
+import time
 import types
 import unittest
 import weakref
@@ -15,10 +16,13 @@ from unittest.mock import MagicMock, call, patch
 import msgspec
 import numpy as np
 import requests
+import zmq
 
-from sglang.srt.disaggregation.base.conn import KVPoll, StateType
+from sglang.srt.disaggregation import role_switch
+from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import (
+    CommonKVBootstrapServer,
     CommonKVManager,
     CommonKVSender,
     _new_success_times,
@@ -47,11 +51,14 @@ from sglang.srt.disaggregation.nixl.transport import (
     NixlTransferError,
     NixlTransport,
     Registration,
+    StridedRun,
 )
 from sglang.srt.disaggregation.nixl.wire import legacy as nixl_legacy
 from sglang.srt.disaggregation.nixl.wire.legacy import GUARD
 from sglang.srt.disaggregation.transport.base import Copy, Status
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, reset_context
+from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.common import temp_set_env
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.nixl_utils import (
     attach_nixl_transport,
@@ -2092,32 +2099,26 @@ class TestNixlPrefillComplete(CustomTestCase):
         self.assertEqual(puts, [])
         self.assertEqual(mgr.send_counts(1), (1, 0))
 
-        mgr.server_socket = SimpleNamespace(
-            recv_multipart=MagicMock(
-                side_effect=[
-                    [b"BOOTSTRAP", b"1", b"decode", b"2"],
-                    [GUARD, b"1", b"decode", b"2", b"agent"]
-                    + [np.array([5], np.int32).tobytes(), b"0", b"1"],
-                    SystemExit(),
-                ]
-            )
+        inbox = iter(
+            [
+                [b"BOOTSTRAP", b"1", b"decode", b"2"],
+                [GUARD, b"1", b"decode", b"2", b"agent"]
+                + [np.array([5], np.int32).tobytes(), b"0", b"1"],
+            ]
         )
-        threads = []
-        real_thread = threading.Thread
 
-        def make_thread(target):
-            def run():
-                # The fake socket ends the loop with SystemExit.
-                with contextlib.suppress(SystemExit):
-                    target()
+        def recv():
+            message = next(inbox, None)
+            if message is None:
+                mgr._stopped = True
+            return message
 
-            threads.append(real_thread(target=run))
-            return threads[-1]
-
-        with patch.object(threading, "Thread", side_effect=make_thread):
-            mgr._start_bootstrap_thread()
-        threads[0].join(5)
-        self.assertFalse(threads[0].is_alive())
+        mgr.server_socket = SimpleNamespace(recv_multipart=recv)
+        mgr._worker_threads = []
+        mgr._start_bootstrap_thread()
+        (bootstrap_thread,) = mgr._worker_threads
+        bootstrap_thread.join(5)
+        self.assertFalse(bootstrap_thread.is_alive())
 
         # BOOTSTRAP registered decode's endpoint, which heard the readiness.
         [(endpoint, parts), _] = mgr._send_multipart_locked.call_args
@@ -2126,7 +2127,7 @@ class TestNixlPrefillComplete(CustomTestCase):
         self.assertEqual(int(parts[2]), KVPoll.WaitingForInput)
         [(chunk, thread)] = puts
         self.assertTrue(chunk.is_last_chunk)
-        self.assertIs(thread, threads[0])
+        self.assertIs(thread, bootstrap_thread)
         self.assertEqual(mgr.send_counts(1), (1, 0))
 
         # A send after the transfer info is queued and counted at once.
@@ -2253,6 +2254,250 @@ class TestNixlTransferLatency(CustomTestCase):
         manager.update_status(42, KVPoll.Success)
         sender.clear()
         self.assertIsNone(manager.pop_success_time(42))
+
+
+class _InMemoryNixlAgent(ReloadFakeAgent):
+    def __init__(self):
+        super().__init__()
+        self.events = []
+        self.handles = {}
+
+    def prep_xfer_dlist(self, name, descs, mem_kind):
+        return self.handles.setdefault(name, [name])
+
+    def release_dlist_handle(self, handle):
+        self.events.append(("release", handle))
+
+    def remove_remote_agent(self, name):
+        super().remove_remote_agent(name)
+        self.events.append(("unload", name))
+
+    def get_reg_descs(self, descs, mem_kind):
+        return descs
+
+    def deregister_memory(self, descs):
+        self.events.append(("deregister", descs))
+
+
+class TestNixlRoleSwitchTeardown(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        reset_context()
+        self.addCleanup(reset_context)
+        self.kv = np.zeros(16, dtype=np.uint8)
+        self.aux = np.zeros(8, dtype=np.uint8)
+
+    def _manager(self, mode, *, bootstrap_port=None):
+        args = KVArgs()
+        args.engine_rank = args.system_dp_rank = args.pp_rank = args.gpu_id = 0
+        args.ib_device = None
+        args.page_size = 1
+        args.kv_cache_dtype_str = "auto"
+        args.kv_data_ptrs = [self.kv.ctypes.data]
+        args.kv_data_lens = [self.kv.nbytes]
+        args.kv_item_lens = [4]
+        args.aux_data_ptrs = [self.aux.ctypes.data]
+        args.aux_data_lens = [self.aux.nbytes]
+        args.aux_item_lens = [4]
+        args.state_types = []
+        args.state_data_ptrs = []
+        args.state_data_lens = []
+        sa = ServerArgs(
+            model_path="dummy",
+            device="cpu",
+            host="127.0.0.1",
+            disaggregation_mode=mode.value,
+            disaggregation_transfer_backend="nixl",
+            disaggregation_bootstrap_port=bootstrap_port or 8998,
+            enable_pd_role_switch=True,
+        )
+        get_context().set_server_args(sa)
+        with (
+            temp_set_env(allow_sglang=True, SGLANG_HOST_IP="127.0.0.1"),
+            get_context().parallel.override(
+                attn_tp_rank=0,
+                attn_cp_rank=0,
+                attn_dcp_rank=0,
+                attn_dp_rank=0,
+                pp_group=None,
+            ),
+            patch.object(
+                NixlTransport,
+                "create",
+                return_value=NixlTransport(agent=_InMemoryNixlAgent()),
+            ),
+            patch.object(CommonKVManager, "register_to_bootstrap")
+            if bootstrap_port is None
+            else contextlib.nullcontext(),
+        ):
+            manager = NixlKVManager(args, mode, sa)
+        self.addCleanup(manager.teardown)
+        return manager
+
+    def test_nixl_prefill_decode_role_switch_cycle_teardown_and_rebind(self):
+        self.assertTrue(NixlKVManager.supports_role_switch)
+        for mode in (
+            DisaggregationMode.PREFILL,
+            DisaggregationMode.DECODE,
+            DisaggregationMode.PREFILL,
+        ):
+            manager = self._manager(mode)
+            workers = list(manager._worker_threads)
+            decode = mode == DisaggregationMode.DECODE
+            self.assertEqual(
+                len(workers), 2 if decode else 1 + len(manager.transfer_queues)
+            )
+            self.assertTrue(all(t.is_alive() for t in workers))
+            registrations = manager.transport._registrations
+            self.assertEqual(
+                {r[0] for r in registrations.values()},
+                {self.kv.ctypes.data, self.aux.ctypes.data},
+            )
+            if decode:
+                manager.connection_pool["peer"] = []
+                session = manager.session_pool["peer"]
+                pool = session.get_adapter("http://").poolmanager
+                pool.connection_from_url("http://127.0.0.1")
+                self.assertEqual(len(pool.pools), 1)
+                executor = manager._ensure_prefill_recompute_executor()
+                workers.append(
+                    executor.submit(threading.current_thread).result(timeout=2)
+                )
+            manager.teardown()
+            manager.teardown()
+            self.assertFalse(any(t.is_alive() for t in workers))
+            self.assertFalse(registrations)
+            self.assertIsNone(manager.transport._agent)
+            self.assertTrue(manager._zmq_ctx.closed)
+            with zmq.Context() as ctx, ctx.socket(zmq.PULL) as sock:
+                sock.bind(f"tcp://127.0.0.1:{manager.rank_port}")
+            if decode:
+                self.assertFalse(manager.session_pool)
+                self.assertEqual(len(pool.pools), 0)
+                self.assertFalse(manager.connection_pool)
+                with self.assertRaises(RuntimeError):
+                    executor.submit(int)
+
+    def test_nixl_teardown_fails_closed_when_transfer_worker_blocks(self):
+        """An in-flight chunk must keep its registrations and sockets until retry."""
+        manager = self._manager(DisaggregationMode.PREFILL)
+        entered, resume = queue.SimpleQueue(), threading.Event()
+        self.addCleanup(resume.set)
+
+        def synchronize():
+            entered.put(threading.current_thread())
+            resume.wait(timeout=5)
+
+        manager.update_status(1, KVPoll.WaitingForInput)
+        queues = list(manager.transfer_queues)
+        queues[0].put(
+            TransferKVChunk(
+                room=1,
+                prefill_kv_indices=np.array([0], dtype=np.int32),
+                index_slice=slice(0, 1),
+                is_last_chunk=False,
+                prefill_aux_index=None,
+                state_indices=None,
+                wait_event=SimpleNamespace(synchronize=synchronize),
+            )
+        )
+        worker = entered.get(timeout=2)
+        agent = manager.transport._agent
+        registrations = manager.transport._registrations.copy()
+        with patch.object(NixlKVManager, "_TEARDOWN_JOIN_TIMEOUT_S", 0.01):
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                manager.teardown()
+        self.assertIn(worker, manager._worker_threads)
+        self.assertFalse(manager.server_socket.closed)
+        self.assertIs(manager.transport._agent, agent)
+        self.assertEqual(manager.transport._registrations, registrations)
+        resume.set()
+        manager.teardown()
+        self.assertFalse(worker.is_alive())
+        self.assertIsNone(manager.transport._agent)
+        for transfer_queue in queues:
+            marker = object()
+            transfer_queue.put(marker)
+            self.assertIs(transfer_queue.get(), marker)
+
+    def test_nixl_transport_close_releases_dlists_before_deregister_and_is_idempotent(
+        self,
+    ):
+        agent = _InMemoryNixlAgent()
+        transport = NixlTransport(agent=agent)
+        key = NixlBufferKey(BufferKind.KV, 0)
+        transport.register(key, ptr=100, length=16, device=0)
+        remote = nixl_peer(transport, "peer", kv=[200]).remote
+        runs = [StridedRun(key=key, offset=0, length=4, stride=4, count=4)]
+        transport.prepare(None, "local", runs)
+        transport.prepare(None, "alias", runs)
+        transport.prepare(remote, "remote", runs)
+        transport.close()
+        transport.close()
+        self.assertEqual(
+            agent.events,
+            [
+                ("release", agent.handles[""]),
+                ("release", agent.handles["peer"]),
+                ("unload", "peer"),
+                ("deregister", [(100, 16, 0, "")]),
+            ],
+        )
+        self.assertFalse(transport._layouts)
+        self.assertFalse(transport._remotes)
+        self.assertFalse(transport._registrations)
+        self.assertIsNone(transport._agent)
+
+    def test_nixl_role_switch_passes_rejection_gate_and_deregisters_bootstrap(self):
+        server = CommonKVBootstrapServer("127.0.0.1", 0)
+        self.addCleanup(server.close)
+        deadline = time.monotonic() + 2
+        while not (server._runner and server._runner.addresses):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        for task in list(server._background_tasks):
+            self.addCleanup(server._loop.call_soon_threadsafe, task.cancel)
+        manager = self._manager(
+            DisaggregationMode.PREFILL, bootstrap_port=server._runner.addresses[0][1]
+        )
+        scheduler = SimpleNamespace(
+            server_args=manager.server_args,
+            disaggregation_mode=manager.disaggregation_mode,
+            disagg_prefill_bootstrap_queue=SimpleNamespace(kv_manager=manager),
+            _pd_role_switch_in_progress=False,
+            _pd_role_switch_unhealthy=False,
+            request_lists=dict,
+            disable_radix_cache=True,
+        )
+        self.assertIsNone(role_switch._reject_reason(scheduler, "decode"))
+        self.assertTrue(server.prefill_port_table)
+        generation = server._generation
+        role_switch.teardown_disaggregation(scheduler)
+        self.assertIsNone(manager.transport._agent)
+        self.assertFalse(server.prefill_port_table)
+        self.assertEqual(server._generation, generation + 1)
+
+    def test_nixl_decode_listener_handles_kv_status_and_exits_on_teardown(self):
+        manager = self._manager(DisaggregationMode.DECODE)
+        manager.update_status(7, KVPoll.Bootstrapping)
+        manager.required_prefill_response_num_table[7] = 1
+        manager.prefill_response_tracker[7] = set()
+        manager.send_kv_status_message(
+            targets=[("127.0.0.1", manager.rank_port)],
+            bootstrap_room=7,
+            status=KVPoll.Success,
+        )
+        deadline = time.monotonic() + 2
+        while manager.request_status[7] != KVPoll.Success:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        workers = list(manager._worker_threads)
+        sockets = [*manager._socket_cache.values(), *manager._monitor_cache.values()]
+        self.assertEqual(len(sockets), 2)
+        manager.teardown()
+        self.assertFalse(any(t.is_alive() for t in workers))
+        self.assertTrue(all(sock.closed for sock in sockets))
+        self.assertFalse(manager._socket_send_locks)
 
 
 if __name__ == "__main__":

@@ -592,10 +592,32 @@ class NixlTransport(Transport):
         return handle.result
 
     def close(self) -> None:
-        self._layouts.clear()
-        for remotes in list(self._remotes.values()):
-            remote = remotes[-1]
-            if self.is_loaded(remote):
-                self.unload(remote)
-        self._remotes.clear()
-        self.deregister(list(self._registrations))
+        if self._agent is None:
+            return
+        try:
+            # Prepared descriptors borrow both local and imported memory.
+            dlists = {
+                id(layout.dlist): layout.dlist
+                for layouts in self._layouts.values()
+                for layout in layouts.values()
+                if layout.dlist is not None
+            }
+            self._layouts.clear()
+            for dlist in dlists.values():
+                try:
+                    self._agent.release_dlist_handle(dlist)
+                except Exception:
+                    logger.exception("Failed to release NIXL dlist %s", id(dlist))
+
+            peers = list(self._remotes.values())
+            self._remotes.clear()
+            for remotes in peers:
+                remote = remotes[-1]
+                try:
+                    if self.is_loaded(remote):
+                        self.unload(remote)
+                except Exception:
+                    logger.exception("Failed to unload NIXL peer %s", remote.agent_name)
+            self.deregister(list(self._registrations))
+        finally:
+            self._agent = None
