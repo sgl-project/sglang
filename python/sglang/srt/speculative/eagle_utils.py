@@ -149,17 +149,26 @@ def _eagle_prefill_tail_tokens(
 ) -> torch.Tensor:
     """Per-seq tail token for EAGLE prefill rotation; uses next prompt token for
     non-final chunks (chunked-prefill chain consistency, see PR #26329)."""
+    from sglang.srt.managers.schedule_batch import (
+        batch_is_chunked_req,
+        batch_next_prompt_token,
+    )
+
     tail_tokens = next_token_ids.to(batch.input_ids.dtype)
-    next_prompt_token = batch.chunked_req_next_prompt_token
-    if next_prompt_token is not None:
-        for i, r in enumerate(batch.reqs):
-            if r is batch.chunked_req:
-                tail_tokens = tail_tokens.clone()
-                # Keep the scalar as a kernel argument. Assigning a Python scalar
-                # through scalar indexing issues a pageable H2D copy and
-                # synchronizes the current CUDA stream before draft extend.
-                tail_tokens[i : i + 1].fill_(next_prompt_token)
-                break
+    cloned = False
+    for i, r in enumerate(batch.reqs):
+        if not batch_is_chunked_req(batch, r):
+            continue
+        next_prompt_token = batch_next_prompt_token(batch, r)
+        if next_prompt_token is None:
+            continue
+        if not cloned:
+            tail_tokens = tail_tokens.clone()
+            cloned = True
+        # Keep the scalar as a kernel argument. Assigning a Python scalar
+        # through scalar indexing issues a pageable H2D copy and
+        # synchronizes the current CUDA stream before draft extend.
+        tail_tokens[i : i + 1].fill_(next_prompt_token)
     return tail_tokens
 
 

@@ -406,6 +406,24 @@ def _compute_chunked_req_next_prompt_token(
     return None
 
 
+def batch_is_chunked_req(batch: Any, req: Req) -> bool:
+    """Return whether ``req`` is running a non-final prefill chunk in ``batch``."""
+    checker = getattr(batch, "is_chunked_req", None)
+    if checker is not None:
+        return checker(req)
+    return req is getattr(batch, "chunked_req", None)
+
+
+def batch_next_prompt_token(batch: Any, req: Req) -> Optional[int]:
+    """Return the next prompt token after the chunk boundary for ``req``, if any."""
+    getter = getattr(batch, "next_prompt_token_for", None)
+    if getter is not None:
+        return getter(req)
+    if req is getattr(batch, "chunked_req", None):
+        return getattr(batch, "chunked_req_next_prompt_token", None)
+    return None
+
+
 @dataclasses.dataclass
 class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     """Store all information of a batch on the scheduler."""
@@ -434,9 +452,13 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # This is an optimization to reduce the overhead of the prefill check.
     batch_is_full: bool = False
 
-    # For chunked prefill in PP
+    # For chunked prefill in PP / multi-chunked prefill prep
     chunked_req: Optional[Req] = None
+    chunked_reqs: Tuple[Req, ...] = ()
     chunked_req_next_prompt_token: Optional[int] = None
+    chunked_req_next_prompt_tokens: Dict[int, int] = dataclasses.field(
+        default_factory=dict
+    )
     contains_last_prefill_chunk: bool = True
     # Carries an external-linker load verdict around the PP ring.
     pp_linker_load: bool = False
@@ -680,13 +702,36 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             return_hidden_states_mode=return_hidden_states_mode,
             is_prefill_only=all(req.is_prefill_only for req in reqs),
             chunked_req=chunked_req,
-            chunked_req_next_prompt_token=_compute_chunked_req_next_prompt_token(
-                chunked_req,
-                model_config.token_id_vocab_size,
+            chunked_reqs=(chunked_req,) if chunked_req is not None else (),
+            chunked_req_next_prompt_token=(
+                next_prompt_token := _compute_chunked_req_next_prompt_token(
+                    chunked_req,
+                    model_config.token_id_vocab_size,
+                )
+            ),
+            chunked_req_next_prompt_tokens=(
+                {id(chunked_req): next_prompt_token}
+                if chunked_req is not None and next_prompt_token is not None
+                else {}
             ),
             dllm_config=dllm_config,
         )
         return batch
+
+    def is_chunked_req(self, req: Req) -> bool:
+        """Return whether ``req`` is running a non-final prefill chunk in this batch."""
+        if self.chunked_req is not None and req is self.chunked_req:
+            return True
+        return any(req is r for r in self.chunked_reqs)
+
+    def next_prompt_token_for(self, req: Req) -> Optional[int]:
+        """Return the next prompt token after the chunk boundary for ``req``, if any."""
+        tok = self.chunked_req_next_prompt_tokens.get(id(req))
+        if tok is not None:
+            return tok
+        if self.chunked_req is not None and req is self.chunked_req:
+            return self.chunked_req_next_prompt_token
+        return None
 
     def batch_size(self):
         return len(self.reqs)
@@ -1545,6 +1590,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             launched_reqs=self.launched_reqs,
             prefix_step=self.prefix_step,
             chunked_req=self.chunked_req,
+            chunked_reqs=self.chunked_reqs,
+            chunked_req_next_prompt_token=self.chunked_req_next_prompt_token,
+            chunked_req_next_prompt_tokens=self.chunked_req_next_prompt_tokens,
             pp_linker_load=self.pp_linker_load,
             extend_lens=self.extend_lens,
             prefix_lens=self.prefix_lens,

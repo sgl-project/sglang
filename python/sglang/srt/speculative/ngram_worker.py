@@ -11,7 +11,7 @@ from sglang.kernels.ops.speculative.reconstruct_tree import (
 from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
     STOCK_SPECULATIVE_RUNTIME_HOOKS,
 )
-from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.schedule_batch import ScheduleBatch, batch_is_chunked_req
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -398,7 +398,7 @@ class NGRAMWorker(BaseSpecWorker):
         batch_tokens = []
         for req in batch.reqs:
             # A middle chunk would re-insert the same tail on every chunk.
-            if req is batch.chunked_req:
+            if batch_is_chunked_req(batch, req):
                 continue
             # Unpadded: multimodal pad values are cache identities, not tokens.
             tail = list(req.output_ids[-NGRAM_EXTEND_PROMPT_WINDOW:])

@@ -36,7 +36,7 @@ from sglang.srt.managers.req_types import (
     FINISH_MATCHED_TOKEN,
     InitialReasoningState,
 )
-from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.schedule_batch import ScheduleBatch, batch_is_chunked_req
 from sglang.srt.managers.scheduler_components.request_retirer import (
     run_release_ops,
     stream_then_release,
@@ -582,7 +582,7 @@ class SchedulerBatchResultProcessor:
             logprob_pt = 0
 
             for i, (req, next_token_id) in enumerate(zip(batch.reqs, next_token_ids)):
-                is_middle_chunk = req is batch.chunked_req
+                is_middle_chunk = batch_is_chunked_req(batch, req)
                 should_commit_output = still_in_batch_rows[i] and not is_middle_chunk
                 # A reason here finishes the request without committing this
                 # forward's output: a failed KV load or an unusable sampling mask.
@@ -771,7 +771,7 @@ class SchedulerBatchResultProcessor:
                 if not still_in_batch_rows[i]:
                     continue
 
-                is_middle_chunk = req is batch.chunked_req
+                is_middle_chunk = batch_is_chunked_req(batch, req)
                 if req.discard_output_reason is not None and not is_middle_chunk:
                     req.request_finish(req.discard_output_reason)
                     req.update_finish_state(0)
@@ -965,7 +965,7 @@ class SchedulerBatchResultProcessor:
         if not getattr(result, "skipped_output_comm", False):
             if batch.forward_mode.is_extend() and not batch.forward_mode.is_prebuilt():
                 has_consumed_output = any(
-                    req is not batch.chunked_req
+                    not batch_is_chunked_req(batch, req)
                     for req, row_still_in_batch in zip(batch.reqs, still_in_batch_rows)
                     if row_still_in_batch
                 )
@@ -974,18 +974,20 @@ class SchedulerBatchResultProcessor:
                     and len(batch.reqs) > 0
                     and not batch.pp_linker_load
                 ):
-                    chunked = batch.chunked_req
+                    chunked_rids = [
+                        r.rid for r in batch.reqs if batch_is_chunked_req(batch, r)
+                    ]
                     logger.warning(
                         f"PP non-skip output comm: no req consumed next_token_ids. "
                         f"contains_last_prefill_chunk={batch.contains_last_prefill_chunk}, "
                         f"num_reqs={len(batch.reqs)}, "
-                        f"chunked_rid={chunked.rid if chunked else None}"
+                        f"chunked_rids={chunked_rids}"
                     )
             return
 
         for req, row_still_in_batch in zip(batch.reqs, still_in_batch_rows):
             if row_still_in_batch:
-                assert req is batch.chunked_req, (
+                assert batch_is_chunked_req(batch, req), (
                     f"PP skip output comm invariant violated: req {req.rid} "
                     f"runs no middle chunk but output was skipped "
                     f"(contains_last_prefill_chunk="
@@ -1263,7 +1265,7 @@ class SchedulerBatchResultProcessor:
                 output_ids.append(run)
         else:
             for i, req in enumerate(batch.reqs):
-                if req is batch.chunked_req:
+                if batch_is_chunked_req(batch, req):
                     output_ids.append([])
                     continue
                 if req.grammar is not None and still_in_batch_rows[i]:
