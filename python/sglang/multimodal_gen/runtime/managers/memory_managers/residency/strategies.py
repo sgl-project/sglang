@@ -19,7 +19,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
     module_weight_bytes,
     physical_host_memory_available_bytes,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.use_dtype_copies import (
@@ -348,6 +348,34 @@ def is_fsdp_managed_module(module: nn.Module) -> bool:
     return isinstance(module, FSDPModule)
 
 
+def component_uses_mapped_snapshot(
+    module: nn.Module,
+    *,
+    target_dtype: torch.dtype | None = None,
+    weight_bytes: int | None = None,
+) -> bool:
+    """Whether ``ComponentOffloadStrategy`` keeps an mmap snapshot (no D2H)."""
+    if not current_platform.is_cuda() or current_platform.device_shares_host_memory():
+        return False
+    parameters = list(module.parameters())
+    if not parameters or not all(
+        p.device.type == "cpu"
+        and not p.is_pinned()
+        and (
+            target_dtype is None or not p.is_floating_point() or p.dtype == target_dtype
+        )
+        for p in parameters
+    ):
+        return False
+    resolved_weight_bytes = (
+        module_weight_bytes(module) if weight_bytes is None else weight_bytes
+    )
+    if not host_copies_would_not_fit(resolved_weight_bytes):
+        return False
+    regions = MappedRegions()
+    return all(regions.holds(p) for p in parameters)
+
+
 class ComponentResidencyStrategy:
     """Controls one component's device placement around declared use intervals."""
 
@@ -443,29 +471,12 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
             ):
                 return
             target_dtype = None
-        if (
-            current_platform.is_cuda()
-            and not current_platform.device_shares_host_memory()
-            and weight_snapshot(module) is None
+        if weight_snapshot(module) is None and component_uses_mapped_snapshot(
+            module, target_dtype=target_dtype
         ):
-            parameters = list(module.parameters())
-            if parameters and all(
-                p.device.type == "cpu"
-                and not p.is_pinned()
-                and (
-                    target_dtype is None
-                    or not p.is_floating_point()
-                    or p.dtype == target_dtype
-                )
-                for p in parameters
-            ):
-                regions = MappedRegions()
-                if all(
-                    regions.holds(p) for p in parameters
-                ) and host_copies_would_not_fit(module_weight_bytes(module)):
-                    # preserve reclaimable mappings under host pressure; with
-                    # room, the normal swap-out yields faster pinned H2D next time
-                    capture_weight_snapshot(module)
+            # preserve reclaimable mappings under host pressure; with
+            # room, the normal swap-out yields faster pinned H2D next time
+            capture_weight_snapshot(module)
         _module_to_local_device(module, dtype=target_dtype)
 
     def prepare_for_use(
@@ -526,6 +537,16 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
         if restore_weight_snapshot(module):
             module.__dict__.pop(_PARTIAL_MOVE_ATTR, None)
             self._ready_events.pop(use.component_name, None)
+            # Reclaim fragmented weight-sized caching-allocator blocks released
+            # by restoring the CPU snapshot (which already synced the device) so
+            # subsequent stages can allocate large contiguous activation buffers.
+            if (
+                current_platform.is_cuda()
+                and torch.cuda.is_available()
+                and torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+                >= 1024**3
+            ):
+                _empty_device_cache()
             return
         # a failed H2D may leave children on device while the first parameter is on CPU
         if any(
@@ -671,9 +692,7 @@ class LayerwiseOffloadStrategy(ComponentResidencyStrategy):
             # The stage's streamed layer windows are freed but still reserved
             # by the caching allocator. On a shared pool that reserve is host
             # memory the next stage's mapping needs as page cache; hand it back.
-            empty_cache = getattr(torch.get_device_module(), "empty_cache", None)
-            if empty_cache is not None:
-                empty_cache()
+            _empty_device_cache()
             # And this component's own pages are now the least valuable in the
             # cache until its next stage; say so before the next phase evicts.
             # The room the cache will have for this component's next stream is

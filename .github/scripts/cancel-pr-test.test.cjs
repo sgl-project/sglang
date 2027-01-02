@@ -6,7 +6,7 @@ const path = require("node:path");
 const { test } = require("node:test");
 
 const { cancelPrTestOnLintFail } = require("./cancel-pr-test-on-lint-fail.cjs");
-const { cancelOnEarlyFailure } = require("./cancel-pr-test-on-early-failure.cjs");
+const { watchAndCancelOnTestFailure } = require("./cancel-pr-test-watchdog.cjs");
 
 const WORKSPACE = path.join(__dirname, "..", "..");
 
@@ -15,16 +15,22 @@ function makeCore() {
   const warnings = [];
   const failures = [];
   return {
-    infos,
-    warnings,
-    failures,
-    core: {
-      info: (m) => infos.push(m),
-      warning: (m) => warnings.push(m),
-      setFailed: (m) => failures.push(m),
-    },
+    infos, warnings, failures,
+    core: { info: (m) => infos.push(m), warning: (m) => warnings.push(m), setFailed: (m) => failures.push(m) },
   };
 }
+
+const job = (name, status, conclusion = null, steps = []) => ({ name, status, conclusion, steps });
+const failedJob = (name, stepName = "Run test") =>
+  job(name, "completed", "failure", [typeof stepName === "string" ? { name: stepName, conclusion: "failure" } : stepName]);
+const queuedJob = (name) => job(name, "queued");
+const runningJob = (name) => job(name, "in_progress");
+const doneJob = (name, conclusion = "success") => job(name, "completed", conclusion);
+
+const WATCHDOG = runningJob("cancel-watchdog");
+const BASE_B_FAIL = failedJob("base-b-test-1-gpu-small / base-b-test-1-gpu-small (0)");
+const H100_QUEUED = queuedJob("base-b-test-1-gpu-large / base-b-test-1-gpu-large (0)");
+const FINISH_DONE = doneJob("pr-test-finish", "failure");
 
 // ============================================================================
 // cancel-pr-test-on-lint-fail.cjs
@@ -64,13 +70,8 @@ async function runLintCancel({
     repo: { owner: "sgl-project", repo: "sglang" },
     payload: {
       workflow_run: {
-        id: 100,
-        event: "pull_request",
-        conclusion: "failure",
-        head_sha: "deadbeef1234",
-        head_branch: "feat",
-        head_repository: { id: 9 },
-        ...wr,
+        id: 100, event: "pull_request", conclusion: "failure",
+        head_sha: "deadbeef1234", head_branch: "feat", head_repository: { id: 9 }, ...wr,
       },
     },
   };
@@ -84,7 +85,6 @@ test("lint failure cancels queued and in_progress pr-test.yml runs for the exact
       { id: 201, status: "queued", head_branch: "feat", head_repository: { id: 9 } },
       { id: 202, status: "in_progress", head_branch: "feat", head_repository: { id: 9 } },
       { id: 203, status: "completed", head_branch: "feat", head_repository: { id: 9 } },
-      // Same SHA on a different fork/branch must not be touched.
       { id: 204, status: "queued", head_branch: "feat", head_repository: { id: 77 } },
       { id: 205, status: "queued", head_branch: "other", head_repository: { id: 9 } },
     ],
@@ -93,325 +93,216 @@ test("lint failure cancels queued and in_progress pr-test.yml runs for the exact
   assert.deepEqual(result.cancelledRunIds, [201, 202]);
 });
 
-test("lint cancel skips push events and non-failure conclusions", async () => {
+test("lint cancel skips push events, non-failures, newer Lint runs, and 409 races", async () => {
   assert.deepEqual((await runLintCancel({ wr: { event: "push" } })).cancelled, []);
   assert.deepEqual((await runLintCancel({ wr: { conclusion: "success" } })).cancelled, []);
-  assert.deepEqual((await runLintCancel({ wr: { conclusion: "cancelled" } })).cancelled, []);
-});
-
-test("lint cancel does not cancel when a newer Lint run is in progress or passed", async () => {
   for (const latest of [
     { id: 101, status: "in_progress", conclusion: null, head_branch: "feat", head_repository: { id: 9 } },
     { id: 102, status: "completed", conclusion: "success", head_branch: "feat", head_repository: { id: 9 } },
   ]) {
-    const { cancelled } = await runLintCancel({
-      lintRuns: [
-        latest,
-        { id: 100, status: "completed", conclusion: "failure", head_branch: "feat", head_repository: { id: 9 } },
-      ],
-    });
-    assert.deepEqual(cancelled, []);
+    const old = { id: 100, status: "completed", conclusion: "failure", head_branch: "feat", head_repository: { id: 9 } };
+    assert.deepEqual((await runLintCancel({ lintRuns: [latest, old] })).cancelled, []);
   }
-});
-
-test("lint cancel ignores 409 when a run finishes concurrently", async () => {
   const err409 = Object.assign(new Error("already completed"), { status: 409 });
-  const { result, cancelled } = await runLintCancel({ cancelError: err409 });
-  assert.deepEqual(cancelled, []);
-  assert.deepEqual(result.cancelledRunIds, []);
+  assert.deepEqual((await runLintCancel({ cancelError: err409 })).cancelled, []);
 });
 
 // ============================================================================
-// cancel-pr-test-on-early-failure.cjs
+// cancel-pr-test-watchdog.cjs
 // ============================================================================
 
-async function runEarlyCancel({
+async function runWatchdog({
   eventName = "pull_request_target",
   labels = [],
-  lintRuns = [{ id: 10, status: "completed", conclusion: "success", head_branch: "feat", head_repository: { id: 9 } }],
-  jobs = [
-    {
-      name: "base-b-test-1-gpu-small / base-b-test-1-gpu-small (0)",
-      status: "completed",
-      conclusion: "failure",
-      steps: [{ name: "Run test", conclusion: "failure" }],
-    },
-    {
-      name: "base-b-test-1-gpu-large / base-b-test-1-gpu-large (0)",
-      status: "queued",
-      conclusion: null,
-      steps: [],
-    },
-    { name: "cancel-on-base-b-failure", status: "in_progress", conclusion: null, steps: [] },
-  ],
-  jobErrors = [],
+  snapshots = null,
+  jobs = [BASE_B_FAIL, H100_QUEUED, WATCHDOG],
+  responses = null,
   cancelError = null,
+  maxWaitMinutes = 2,
+  pollIntervalSeconds = 30,
+  maxIdlePolls = 2,
 } = {}) {
   const cancelled = [];
   const pageSizes = [];
+  const etagsSent = [];
+  let pollIndex = 0;
+  let nowMs = 0;
+  let labelReads = 0;
   const { core, infos, warnings, failures } = makeCore();
+  const effectiveSnapshots = snapshots || [jobs];
+
   const github = {
     rest: {
-      pulls: {
-        get: async () => ({ data: { labels: labels.map((name) => ({ name })) } }),
-      },
+      pulls: { get: async () => { labelReads++; return { data: { labels: labels.map((name) => ({ name })) } }; } },
       actions: {
-        listJobsForWorkflowRun: () => {},
-        listWorkflowRuns: async (params) => {
-          assert.equal(params.workflow_id, "lint.yml");
-          return { data: { workflow_runs: lintRuns } };
-        },
         cancelWorkflowRun: async (params) => {
           if (cancelError) throw cancelError;
           cancelled.push(params.run_id);
         },
       },
     },
-    paginate: async (endpoint, params) => {
-      assert.equal(endpoint, github.rest.actions.listJobsForWorkflowRun);
+    request: async (route, params) => {
+      assert.equal(route, "GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs");
       assert.equal(params.filter, "latest");
       pageSizes.push(params.per_page);
-      if (jobErrors.length) throw jobErrors.shift();
-      return jobs;
+      etagsSent.push(params.headers?.["if-none-match"] || "");
+      if (responses && responses.length > 0) {
+        const next = responses.shift();
+        if (next instanceof Error || next?.throwError) throw next.throwError || next;
+        return next;
+      }
+      const snapshot = effectiveSnapshots[Math.min(pollIndex++, effectiveSnapshots.length - 1)];
+      return { headers: { etag: `"etag-${pollIndex}"` }, data: { jobs: snapshot, total_count: snapshot.length } };
     },
   };
   const context = {
     eventName,
     repo: { owner: "sgl-project", repo: "sglang" },
     runId: 999,
-    payload: {
-      pull_request: {
-        number: 42,
-        head: { sha: "deadbeef1234", ref: "feat", repo: { id: 9 } },
-      },
-    },
+    payload: { pull_request: { number: 42 } },
   };
-  const result = await cancelOnEarlyFailure({ github, context, core });
-  return { result, cancelled, pageSizes, infos, warnings, failures };
+  const result = await watchAndCancelOnTestFailure({
+    github, context, core,
+    options: { pollIntervalSeconds, maxWaitMinutes, maxIdlePolls, now: () => nowMs, sleep: async (ms) => { nowMs += ms; } },
+  });
+  return { result, cancelled, pageSizes, etagsSent, labelReads, infos, warnings, failures };
 }
 
-test("early failure cancels workflow run when H100 jobs are queued", async () => {
-  const { result, cancelled, failures } = await runEarlyCancel();
-  assert.equal(result.cancelled, true);
-  assert.deepEqual(cancelled, [999]);
-  assert.deepEqual(failures, []);
-});
-
-test("early failure honors bypass-fail-fast and highest-priority labels", async () => {
-  for (const label of ["bypass-fail-fast", "highest-priority"]) {
-    const { result, cancelled } = await runEarlyCancel({ labels: [label] });
-    assert.equal(result.cancelled, false);
-    assert.equal(result.reason, "bypass-fail-fast");
-    assert.deepEqual(cancelled, []);
+test("watchdog cancels on test and build step failures across stages", async () => {
+  for (const jobs of [
+    [BASE_B_FAIL, H100_QUEUED, WATCHDOG],
+    [failedJob("base-c-test-4-gpu-h100 / base-c-test-4-gpu-h100 (0)", "Run test: extra pytest"), queuedJob("base-c-test-8-gpu-b300 / base-c-test-8-gpu-b300 (0)"), WATCHDOG],
+    [failedJob("rust-ext-build / build", "Build: Rust extension modules"), H100_QUEUED, WATCHDOG],
+  ]) {
+    const { result, cancelled, failures } = await runWatchdog({ jobs });
+    assert.equal(result.cancelled, true);
+    assert.deepEqual(cancelled, [999]);
+    assert.deepEqual(failures, []);
   }
 });
 
-test("early failure still cancels on failed lint even when bypass-fail-fast is present", async () => {
-  const { result, cancelled } = await runEarlyCancel({
-    labels: ["bypass-fail-fast"],
-    lintRuns: [{ id: 10, status: "completed", conclusion: "failure", head_branch: "feat", head_repository: { id: 9 } }],
-    jobs: [
-      {
-        name: "base-a-test-1-gpu-small / base-a-test-1-gpu-small (0)",
-        status: "completed",
-        conclusion: "failure",
-        steps: [{ name: "Run ./.ci-prefetch/.github/actions/check-pr-test-health", conclusion: "failure" }],
-      },
-      { name: "base-b-test-1-gpu-large / base-b-test-1-gpu-large (0)", status: "queued", conclusion: null, steps: [] },
-      { name: "cancel-on-base-a-failure", status: "in_progress", conclusion: null, steps: [] },
-    ],
-  });
-  assert.equal(result.cancelled, true);
-  assert.equal(result.reason, "lint failed");
-  assert.deepEqual(cancelled, [999]);
-});
-
-test("early failure skips cancelling when only observer and finish meta jobs remain", async () => {
-  const { result, cancelled } = await runEarlyCancel({
-    jobs: [
-      {
-        name: "base-a-test-1-gpu-small / base-a-test-1-gpu-small (0)",
-        status: "completed",
-        conclusion: "failure",
-        steps: [{ name: "Run test", conclusion: "failure" }],
-      },
-      { name: "cancel-on-base-a-failure", status: "in_progress", conclusion: null, steps: [] },
-      { name: "cancel-on-base-a-cpu-failure", status: "queued", conclusion: null, steps: [] },
-      { name: "pr-test-finish", status: "queued", conclusion: null, steps: [] },
-    ],
-  });
-  assert.equal(result.cancelled, false);
-  assert.equal(result.reason, "no-active-jobs");
-  assert.deepEqual(cancelled, []);
-});
-
-test("early failure does not cancel independent diffusion peers after a diffusion 5090 test -> base-b health cascade", async () => {
-  for (const diffusionFailureStep of [
-    { name: "Run diffusion suite", conclusion: "failure" },
-    { name: "Run pre-suite commands", conclusion: "failure" },
-    { name: "Run diffusion suite", status: "in_progress", conclusion: null },
+test("watchdog does not cancel on setup/infra or mid-test disconnect failures", async () => {
+  for (const step of [
+    "Install dependencies",
+    "Run ./.ci-prefetch/.github/actions/check-maintenance",
+    { name: "Run test", status: "in_progress", conclusion: null },
   ]) {
-    const { result, cancelled } = await runEarlyCancel({
-      jobs: [
-        {
-          name: "call-multimodal-gen-tests / diffusion-1-gpu-5090 (0)",
-          status: "completed",
-          conclusion: "failure",
-          steps: [diffusionFailureStep],
-        },
-        {
-          name: "base-b-test-1-gpu-small / base-b-test-1-gpu-small (0)",
-          status: "completed",
-          conclusion: "failure",
-          steps: [{ name: "Run ./.ci-prefetch/.github/actions/check-pr-test-health", conclusion: "failure" }],
-        },
-        {
-          name: "wait-for-base-b",
-          status: "completed",
-          conclusion: "failure",
-          steps: [{ name: "Run ./.github/actions/wait-for-jobs", conclusion: "failure" }],
-        },
-        {
-          name: "call-multimodal-gen-tests / diffusion-1-gpu-h100 (0)",
-          status: "queued",
-          conclusion: null,
-          steps: [],
-        },
-        {
-          name: "call-multimodal-gen-tests / diffusion-4-gpu-b200 (0)",
-          status: "in_progress",
-          conclusion: null,
-          steps: [],
-        },
-        { name: "cancel-on-base-b-failure", status: "in_progress", conclusion: null, steps: [] },
-      ],
+    const bad = failedJob("base-b-test-1-gpu-small / base-b-test-1-gpu-small (2)", step);
+    const { result, cancelled, labelReads } = await runWatchdog({
+      snapshots: [[bad, runningJob("base-b-test-1-gpu-large / base-b-test-1-gpu-large (0)"), WATCHDOG], [bad, FINISH_DONE, WATCHDOG]],
     });
     assert.equal(result.cancelled, false);
-    assert.equal(result.reason, "no-root-cause-failure");
+    assert.equal(result.reason, "run-finished");
     assert.deepEqual(cancelled, []);
+    assert.equal(labelReads, 0);
   }
 });
 
-test("early failure still cancels on diffusion setup failure or non-diffusion test failure alongside a diffusion peer", async () => {
-  // Setup failure inside diffusion stops all lanes (matching check-pr-test-health).
-  const setupFail = await runEarlyCancel({
-    jobs: [
-      {
-        name: "call-multimodal-gen-tests / diffusion-1-gpu-5090 (0)",
-        status: "completed",
-        conclusion: "failure",
-        steps: [{ name: "Install dependencies", conclusion: "failure" }],
-      },
-      {
-        name: "call-multimodal-gen-tests / diffusion-1-gpu-h100 (0)",
-        status: "queued",
-        conclusion: null,
-        steps: [],
-      },
-      { name: "cancel-on-base-b-failure", status: "in_progress", conclusion: null, steps: [] },
+test("watchdog polls with ETag 304 and paginates (>100 jobs) without stale ETags", async () => {
+  const err304 = Object.assign(new Error("Not Modified"), { status: 304 });
+  const running = [runningJob("base-b-test-1-gpu-small / base-b-test-1-gpu-small (0)"), H100_QUEUED, WATCHDOG];
+  const r1 = await runWatchdog({
+    responses: [
+      { headers: { etag: '"e1"' }, data: { jobs: running, total_count: running.length } },
+      { throwError: err304 },
+      { headers: { etag: '"e2"' }, data: { jobs: [BASE_B_FAIL, H100_QUEUED, WATCHDOG], total_count: 3 } },
     ],
   });
-  assert.equal(setupFail.result.cancelled, true);
-  assert.deepEqual(setupFail.cancelled, [999]);
+  assert.equal(r1.result.cancelled, true);
+  assert.deepEqual(r1.etagsSent, ["", '"e1"', '"e1"']);
 
-  // Real SRT base-b test failure alongside a diffusion 5090 test failure still cancels.
-  const srtFail = await runEarlyCancel({
-    jobs: [
-      {
-        name: "call-multimodal-gen-tests / diffusion-1-gpu-5090 (0)",
-        status: "completed",
-        conclusion: "failure",
-        steps: [{ name: "Run diffusion suite", conclusion: "failure" }],
-      },
-      {
-        name: "base-b-test-1-gpu-small / base-b-test-1-gpu-small (0)",
-        status: "completed",
-        conclusion: "failure",
-        steps: [{ name: "Run test", conclusion: "failure" }],
-      },
-      {
-        name: "call-multimodal-gen-tests / diffusion-1-gpu-h100 (0)",
-        status: "queued",
-        conclusion: null,
-        steps: [],
-      },
-      { name: "cancel-on-base-b-failure", status: "in_progress", conclusion: null, steps: [] },
+  const page1 = Array.from({ length: 100 }, (_, i) => runningJob(`base-b-test-1-gpu-small (${i})`));
+  const page2 = [failedJob("base-c-test-4-gpu-h100 / base-c-test-4-gpu-h100 (0)"), WATCHDOG];
+  const r2 = await runWatchdog({
+    responses: [
+      { headers: { etag: '"p1"' }, data: { jobs: page1, total_count: 102 } },
+      { headers: {}, data: { jobs: page2, total_count: 102 } },
     ],
   });
-  assert.equal(srtFail.result.cancelled, true);
-  assert.deepEqual(srtFail.cancelled, [999]);
-
-  // diffusion-test-cpu (outside call-multimodal-gen-tests /) failing still cancels.
-  const diffCpuFail = await runEarlyCancel({
-    jobs: [
-      {
-        name: "diffusion-test-cpu / diffusion-test-cpu (0)",
-        status: "completed",
-        conclusion: "failure",
-        steps: [{ name: "Run test", conclusion: "failure" }],
-      },
-      {
-        name: "call-multimodal-gen-tests / diffusion-1-gpu-h100 (0)",
-        status: "queued",
-        conclusion: null,
-        steps: [],
-      },
-      { name: "cancel-on-diffusion-cpu-failure", status: "in_progress", conclusion: null, steps: [] },
-    ],
-  });
-  assert.equal(diffCpuFail.result.cancelled, true);
-  assert.deepEqual(diffCpuFail.cancelled, [999]);
+  assert.equal(r2.result.cancelled, true);
+  assert.deepEqual(r2.etagsSent, ["", ""]);
 });
 
-test("early failure does not cancel on a standalone wait-for-jobs API failure with no failed producer", async () => {
-  const { result, cancelled } = await runEarlyCancel({
-    jobs: [
-      {
-        name: "wait-for-base-b",
-        status: "completed",
-        conclusion: "failure",
-        steps: [{ name: "Run ./.github/actions/wait-for-jobs", conclusion: "failure" }],
-      },
-      { name: "base-b-test-1-gpu-large / base-b-test-1-gpu-large (0)", status: "queued", conclusion: null, steps: [] },
-      { name: "cancel-on-base-b-failure", status: "in_progress", conclusion: null, steps: [] },
-    ],
-  });
-  assert.equal(result.cancelled, false);
-  assert.equal(result.reason, "no-root-cause-failure");
-  assert.deepEqual(cancelled, []);
-});
-
-test("early failure skips non-pull_request_target events", async () => {
-  for (const eventName of ["schedule", "workflow_dispatch", "workflow_call"]) {
-    const { result, cancelled } = await runEarlyCancel({ eventName });
+test("watchdog honors bypass labels for sibling test failures", async () => {
+  for (const label of ["bypass-fail-fast", "highest-priority"]) {
+    const { result, cancelled } = await runWatchdog({
+      labels: [label],
+      snapshots: [[BASE_B_FAIL, H100_QUEUED, WATCHDOG], [runningJob("pr-test-finish"), WATCHDOG]],
+    });
     assert.equal(result.cancelled, false);
-    assert.equal(result.reason, "non-pr-event");
+    assert.equal(result.reason, "run-finished");
     assert.deepEqual(cancelled, []);
   }
 });
 
-test("early failure retries jobs listing on 502 with smaller pages and handles 409/500 cleanly", async () => {
-  const retry = await runEarlyCancel({ jobErrors: [{ status: 502 }] });
+test("watchdog stays alive across stage transitions, ignores stale finish on rerun, and exits when idle", async () => {
+  const transition = [doneJob("base-a-test-1-gpu-small / base-a-test-1-gpu-small (0)"), runningJob("wait-for-base-a"), WATCHDOG];
+  const transRes = await runWatchdog({
+    maxWaitMinutes: 5, pollIntervalSeconds: 60, maxIdlePolls: 2,
+    snapshots: [transition, transition, transition, [BASE_B_FAIL, H100_QUEUED, WATCHDOG]],
+  });
+  assert.equal(transRes.result.cancelled, true);
+
+  const staleFinish = await runWatchdog({ jobs: [FINISH_DONE, BASE_B_FAIL, H100_QUEUED, WATCHDOG] });
+  assert.equal(staleFinish.result.cancelled, true);
+
+  const idle = await runWatchdog({ jobs: [BASE_B_FAIL, doneJob("wait-for-base-b", "failure"), WATCHDOG] });
+  assert.equal(idle.result.cancelled, false);
+  assert.equal(idle.result.reason, "no-active-jobs");
+});
+
+test("watchdog isolates independent diffusion peers while cancelling on SRT or diffusion-test-cpu failures", async () => {
+  const diffH100 = queuedJob("call-multimodal-gen-tests / diffusion-1-gpu-h100 (0)");
+  for (const step of ["Run test: diffusion suite", "Run test: pre-suite commands", { name: "Run test: diffusion suite", status: "in_progress", conclusion: null }]) {
+    const res = await runWatchdog({
+      snapshots: [[
+        failedJob("call-multimodal-gen-tests / diffusion-1-gpu-5090 (0)", step),
+        failedJob("base-b-test-1-gpu-small / base-b-test-1-gpu-small (0)", "Run ./.ci-prefetch/.github/actions/check-pr-test-health"),
+        failedJob("wait-for-base-b", "Run ./.github/actions/wait-for-jobs"),
+        diffH100, WATCHDOG,
+      ], [FINISH_DONE, WATCHDOG]],
+    });
+    assert.equal(res.result.cancelled, false);
+  }
+
+  for (const root of [BASE_B_FAIL, failedJob("diffusion-test-cpu / diffusion-test-cpu (0)")]) {
+    const res = await runWatchdog({
+      jobs: [failedJob("call-multimodal-gen-tests / diffusion-1-gpu-5090 (0)", "Run test: diffusion suite"), root, diffH100, WATCHDOG],
+    });
+    assert.equal(res.result.cancelled, true);
+  }
+});
+
+test("watchdog handles non-PR events, standalone wait failures, 502 retry, and 409/500 cancel responses", async () => {
+  for (const eventName of ["schedule", "workflow_dispatch", "workflow_call"]) {
+    assert.equal((await runWatchdog({ eventName })).result.reason, "non-pr-event");
+  }
+
+  const waitOnly = await runWatchdog({
+    snapshots: [[failedJob("wait-for-base-b", "Run ./.github/actions/wait-for-jobs"), H100_QUEUED, WATCHDOG], [FINISH_DONE, WATCHDOG]],
+  });
+  assert.equal(waitOnly.result.cancelled, false);
+
+  const retry = await runWatchdog({
+    responses: [
+      { throwError: Object.assign(new Error("bad gateway"), { status: 502 }) },
+      { headers: {}, data: { jobs: [BASE_B_FAIL, H100_QUEUED, WATCHDOG], total_count: 3 } },
+    ],
+  });
   assert.deepEqual(retry.pageSizes, [100, 30]);
   assert.equal(retry.result.cancelled, true);
 
-  const raced = await runEarlyCancel({ cancelError: Object.assign(new Error("done"), { status: 409 }) });
-  assert.equal(raced.result.cancelled, false);
-  assert.equal(raced.result.reason, "already-completed");
-  assert.deepEqual(raced.failures, []);
-
-  const err = await runEarlyCancel({ cancelError: Object.assign(new Error("boom"), { status: 500 }) });
-  assert.equal(err.result.cancelled, false);
-  assert.equal(err.result.reason, "cancel-error");
-  assert.equal(err.warnings.length, 1);
-  assert.deepEqual(err.failures, []);
+  assert.equal((await runWatchdog({ cancelError: Object.assign(new Error("done"), { status: 409 }) })).result.reason, "already-completed");
+  const err500 = await runWatchdog({ cancelError: Object.assign(new Error("boom"), { status: 500 }) });
+  assert.equal(err500.result.reason, "cancel-error");
+  assert.equal(err500.warnings.length, 1);
 });
 
 // ============================================================================
 // Workflow security & structural invariants
 // ============================================================================
 
-test("workflow security and H100 queue-relief invariants hold", () => {
+test("workflow security and single-watchdog invariants hold", () => {
   const prTest = fs.readFileSync(path.join(WORKSPACE, ".github/workflows/pr-test.yml"), "utf8");
   const checkChanges = fs.readFileSync(path.join(WORKSPACE, ".github/workflows/_pr-test-check-changes.yml"), "utf8");
   const stage = fs.readFileSync(path.join(WORKSPACE, ".github/workflows/_pr-test-stage.yml"), "utf8");
@@ -420,47 +311,33 @@ test("workflow security and H100 queue-relief invariants hold", () => {
   const lintCancel = fs.readFileSync(path.join(WORKSPACE, ".github/workflows/cancel-pr-test-on-lint-fail.yml"), "utf8");
   const lintWf = fs.readFileSync(path.join(WORKSPACE, ".github/workflows/lint.yml"), "utf8");
 
-  // Top-level pr-test.yml permissions stay strictly read-only.
   const topPerms = prTest.split("\njobs:\n")[0];
   assert.match(topPerms, /actions:\s*read/);
   assert.doesNotMatch(topPerms, /actions:\s*write/);
 
-  // Early-failure observers are split per boundary and only check out trusted base-branch scripts.
-  const cancelSection = prTest.split("\n  cancel-on-base-a-failure:\n")[1].split("\n  pr-test-finish:\n")[0];
-  assert.match(cancelSection, /ref:\s*\$\{\{\s*github\.sha\s*\}\}/);
-  assert.doesNotMatch(cancelSection, /allow-unsafe-pr-checkout/);
-  assert.doesNotMatch(cancelSection, /pull_request\.head\.sha/);
-  assert.match(cancelSection, /actions:\s*write/);
-  for (const [observer, dep] of [
-    ["cancel-on-base-a-failure", "wait-for-base-a"],
-    ["cancel-on-base-a-cpu-failure", "base-a-test-cpu"],
-    ["cancel-on-base-b-failure", "wait-for-base-b"],
-    ["cancel-on-diffusion-cpu-failure", "diffusion-test-cpu"],
-  ]) {
-    const match = prTest.match(new RegExp(`\\n  ${observer}:\\n    needs: \\[([^\\]]+)\\]`));
-    assert.ok(match, `missing single-dependency observer ${observer}`);
-    assert.equal(match[1].trim(), dep, `${observer} must depend only on ${dep}`);
-  }
+  assert.equal((prTest.match(/^\s+actions:\s*write\s*$/gm) || []).length, 1);
+  assert.doesNotMatch(prTest, /\n  cancel-on-.+-failure:/);
 
-  // cancel-pr-test-on-lint-fail.yml matches lint.yml's exact workflow name and never checks out PR code.
+  const watchdogSection = prTest.split("\n  cancel-watchdog:\n")[1].split("\n  pr-test-finish:\n")[0];
+  assert.match(watchdogSection, /needs:\s*\[check-changes,\s*call-gate\]/);
+  assert.match(watchdogSection, /ref:\s*\$\{\{\s*github\.sha\s*\}\}/);
+  assert.doesNotMatch(watchdogSection, /allow-unsafe-pr-checkout/);
+  assert.doesNotMatch(watchdogSection, /pull_request\.head\.sha/);
+  assert.match(watchdogSection, /actions:\s*write/);
+  assert.doesNotMatch(prTest.split("\n  pr-test-finish:\n")[1], /cancel-watchdog/);
+
   assert.match(lintWf, /^name: Lint$/m);
   assert.match(lintCancel, /workflows:\s*\["Lint"\]/);
   assert.doesNotMatch(lintCancel, /allow-unsafe-pr-checkout/);
   assert.doesNotMatch(lintCancel, /pull_request\.head\.sha/);
 
-  // Both stage workflows run trusted check-pr-test-health and check-maintenance BEFORE HF prefetch.
   for (const [label, content] of [["_pr-test-stage.yml", stage], ["_diffusion-pr-test-stage.yml", diffStage]]) {
     const healthIdx = content.indexOf("uses: ./.ci-prefetch/.github/actions/check-pr-test-health");
     const maintIdx = content.indexOf("uses: ./.ci-prefetch/.github/actions/check-maintenance");
     const prefetchIdx = content.indexOf("uses: ./.ci-prefetch/.github/actions/prefetch-hf-models");
-    assert.ok(healthIdx > 0, `${label}: missing trusted check-pr-test-health`);
-    assert.ok(maintIdx > 0, `${label}: missing trusted check-maintenance`);
-    assert.ok(prefetchIdx > 0, `${label}: missing trusted prefetch-hf-models`);
-    assert.ok(healthIdx < prefetchIdx, `${label}: check-pr-test-health must precede HF prefetch`);
-    assert.ok(maintIdx < prefetchIdx, `${label}: check-maintenance must precede HF prefetch`);
+    assert.ok(healthIdx > 0 && maintIdx > 0 && prefetchIdx > 0 && healthIdx < prefetchIdx && maintIdx < prefetchIdx, label);
   }
 
-  // Diffusion 1-GPU H100 stage has max_parallel wired with max-concurrency / highest-priority override.
   assert.match(checkChanges, /max_concurrency:\s*\$\{\{\s*steps\.ci-labels\.outputs\.max_concurrency == 'true'/);
   assert.match(prTest, /max_concurrency:\s*\$\{\{\s*needs\.check-changes\.outputs\.max_concurrency == 'true'\s*\}\}/);
   assert.match(diffStage, /max-parallel:\s*\$\{\{\s*inputs\.max_parallel\s*\}\}/);

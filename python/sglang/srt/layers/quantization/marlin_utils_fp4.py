@@ -14,6 +14,7 @@ from sglang.srt.layers.quantization.marlin_utils import (
 )
 from sglang.srt.layers.quantization.utils import get_scalar_types
 from sglang.srt.utils import is_cuda
+from sglang.srt.utils.common import round_up
 from sglang.srt.utils.custom_op import register_custom_op
 
 _is_cuda = is_cuda()
@@ -377,10 +378,18 @@ def _repack_moe_fp4_weight_for_marlin(
     size_n: int,
     size_k: int,
     perm: torch.Tensor,
+    in_place: bool = False,
 ) -> torch.Tensor:
     assert weight.shape == (num_experts, size_n, size_k // 2)
+    assert weight.is_contiguous() or not in_place
 
-    tensor_list = []
+    # The Marlin layout has the same byte count as the packed checkpoint layout, so a
+    # layer's own weight can take the repacked experts one at a time (no second copy).
+    out = (
+        weight
+        if in_place
+        else torch.empty_like(weight, memory_format=torch.contiguous_format)
+    )
     for i in range(num_experts):
         qweight = weight[i].view(torch.int32).T.contiguous()
         marlin_qweight = gptq_marlin_repack(
@@ -390,8 +399,8 @@ def _repack_moe_fp4_weight_for_marlin(
             size_n=size_n,
             num_bits=4,
         )
-        tensor_list.append(marlin_qweight)
-    return torch.stack(tensor_list)
+        out[i].view(torch.int32).view(-1).copy_(marlin_qweight.view(-1))
+    return out.view(torch.int32).view(num_experts, size_k // 16, size_n * 2)
 
 
 # Input scale bytes per chunk of experts. Measured on 256 experts of
@@ -429,6 +438,21 @@ def _permute_moe_fp4_scales_for_marlin(
             out = processed.new_empty((num_experts, *processed.shape[1:]))
         out[start:end] = processed
     return out
+
+
+def _pad_w13_shards(
+    x: torch.Tensor, *, num_shards: int, padded_size: int
+) -> torch.Tensor:
+    """Zero-pad each of the ``num_shards`` row blocks of an MoE w13 tensor
+    ``[experts, num_shards * size, ...]`` (gate and up, or the one non-gated
+    block) to ``padded_size`` rows, since a gated activation splits the GEMM
+    output in half."""
+    num_experts, rows = x.shape[:2]
+    size = rows // num_shards
+    x = x.reshape(num_experts, num_shards, size, *x.shape[2:])
+    pad = (0, 0) * (x.dim() - 3) + (0, padded_size - size)
+    x = torch.nn.functional.pad(x, pad)
+    return x.reshape(num_experts, num_shards * padded_size, *x.shape[3:])
 
 
 def prepare_moe_mxfp4_layer_for_marlin(layer: torch.nn.Module) -> None:
@@ -480,11 +504,9 @@ def prepare_moe_mxfp4_layer_for_marlin(layer: torch.nn.Module) -> None:
     def _pad_w13(x: torch.Tensor) -> torch.Tensor:
         if padded_intermediate_size == intermediate_size:
             return x
-        x = x.view(num_experts, num_shards, intermediate_size, x.shape[-1])
-        x = torch.nn.functional.pad(
-            x, (0, 0, 0, padded_intermediate_size - intermediate_size)
+        return _pad_w13_shards(
+            x, num_shards=num_shards, padded_size=padded_intermediate_size
         )
-        return x.reshape(num_experts, num_shards * padded_intermediate_size, -1)
 
     def _pad_w2(x: torch.Tensor, packing: int) -> torch.Tensor:
         if padded_intermediate_size == intermediate_size:
@@ -518,10 +540,20 @@ def prepare_moe_mxfp4_layer_for_marlin(layer: torch.nn.Module) -> None:
         return torch.stack(tensor_list)
 
     w13_marlin = _repack_moe_fp4_weight_for_marlin(
-        w13, num_experts=num_experts, size_n=w13_size_n, size_k=w13_size_k, perm=perm
+        w13,
+        num_experts=num_experts,
+        size_n=w13_size_n,
+        size_k=w13_size_k,
+        perm=perm,
+        in_place=True,
     )
     w2_marlin = _repack_moe_fp4_weight_for_marlin(
-        w2, num_experts=num_experts, size_n=w2_size_n, size_k=w2_size_k, perm=perm
+        w2,
+        num_experts=num_experts,
+        size_n=w2_size_n,
+        size_k=w2_size_k,
+        perm=perm,
+        in_place=True,
     )
     w13_scale_marlin = _permute_moe_fp4_scales_for_marlin(
         w13_scale_data,
@@ -560,6 +592,43 @@ def prepare_moe_mxfp4_layer_for_marlin(layer: torch.nn.Module) -> None:
             delattr(layer, stale)
 
 
+def _nvfp4_moe_marlin_padded_intermediate_size(
+    intermediate_size: int, *, num_shards: int
+) -> int:
+    # GEMM1's N (num_shards * intermediate size) needs a multiple of 128.
+    return round_up(intermediate_size, 128 // num_shards)
+
+
+def check_gated_w13_scale_collapse_for_marlin(
+    *,
+    intermediate_size: int,
+    w1_global_scale: torch.Tensor,
+    w3_global_scale: torch.Tensor,
+) -> None:
+    """Refuse a gated layer whose w1 and w3 global scale columns are not
+    exactly equal when Marlin pads its shard."""
+    # Stopgap until #48931 applies the up projection's own global scale. Such
+    # shards did not run on Marlin before it padded them; refuse them rather
+    # than run w3 on w1's scale. Exact: 2e-9 and 8e-9 pass torch.allclose.
+    if intermediate_size % 16 != 0:
+        return  # prep refuses a split block-scale group with its own error
+    padded_size = _nvfp4_moe_marlin_padded_intermediate_size(
+        intermediate_size, num_shards=2
+    )
+    if padded_size != intermediate_size and not torch.equal(
+        w1_global_scale, w3_global_scale
+    ):
+        raise ValueError(
+            "The gate (w1) and up (w3) global weight scales of this NVFP4 MoE "
+            "layer differ, and NVFP4 Marlin MoE applies the gate's global scale "
+            "to both halves of w13. The intermediate size per partition "
+            f"{intermediate_size} is padded to {padded_size}, and Marlin does "
+            "not take such a layer until it applies the up projection's own "
+            "global scale, a pending fix. A checkpoint whose w1 and w3 share one "
+            "global scale per expert loads."
+        )
+
+
 def prepare_moe_nvfp4_layer_for_marlin(
     layer: torch.nn.Module, group_size: Optional[int] = None
 ) -> None:
@@ -582,31 +651,49 @@ def prepare_moe_nvfp4_layer_for_marlin(
 
     num_experts = w13.shape[0]
     num_shards = 2 if layer.moe_runner_config.is_gated else 1
-    intermediate_size = layer.intermediate_size_per_partition
+    intermediate_size = w13.shape[1] // num_shards
     hidden_size = w13.shape[2] * 2
     param_dtype = layer.params_dtype
     if param_dtype not in (torch.float16, torch.bfloat16):
         raise RuntimeError("NVFP4 Marlin MoE requires FP16 or BF16 activations.")
+    # moe_wna16_marlin.cuh's thread configs tile N by 128 or 256 and K by 64 or
+    # 128, so both GEMMs' N (num_shards * intermediate size, hidden_size) need
+    # a multiple of 128 and GEMM2's K (intermediate size) one of 64.
+    if hidden_size % 128 != 0:
+        raise ValueError(
+            f"NVFP4 Marlin MoE needs hidden_size divisible by 128, got {hidden_size}."
+        )
+    # w2's block scales group GEMM2's K (the intermediate size) by 16, so a
+    # shard that splits a group (MoE TP over an intermediate size not divisible
+    # by 16 * TP) has no scale layout to pad.
+    if intermediate_size % 16 != 0:
+        raise ValueError(
+            "NVFP4 Marlin MoE needs the intermediate size per partition divisible "
+            f"by 16, one block-scale group, got {intermediate_size}."
+        )
 
     device = w13.device
     layer.workspace = marlin_make_workspace(device, 4)
     perm = torch.empty(0, dtype=torch.int, device=device)
 
-    if not layer.moe_runner_config.is_gated:
-        padded_intermediate_size = ((intermediate_size + 127) // 128) * 128
-        intermediate_size_pad = padded_intermediate_size - intermediate_size
-        if intermediate_size_pad:
-            w13 = torch.nn.functional.pad(w13, (0, 0, 0, intermediate_size_pad))
-            w13_scale = torch.nn.functional.pad(
-                w13_scale, (0, 0, 0, intermediate_size_pad)
+    padded_intermediate_size = _nvfp4_moe_marlin_padded_intermediate_size(
+        intermediate_size, num_shards=num_shards
+    )
+    intermediate_size_pad = padded_intermediate_size - intermediate_size
+    if intermediate_size_pad:
+        w13 = _pad_w13_shards(
+            w13, num_shards=num_shards, padded_size=padded_intermediate_size
+        )
+        w13_scale = _pad_w13_shards(
+            w13_scale, num_shards=num_shards, padded_size=padded_intermediate_size
+        )
+        w2 = torch.nn.functional.pad(w2, (0, intermediate_size_pad // 2))
+        w2_scale = torch.nn.functional.pad(w2_scale, (0, intermediate_size_pad // 16))
+        if w13_bias is not None:
+            w13_bias = _pad_w13_shards(
+                w13_bias, num_shards=num_shards, padded_size=padded_intermediate_size
             )
-            w2 = torch.nn.functional.pad(w2, (0, intermediate_size_pad // 2, 0, 0))
-            w2_scale = torch.nn.functional.pad(
-                w2_scale, (0, intermediate_size_pad // 16)
-            )
-            if w13_bias is not None:
-                w13_bias = torch.nn.functional.pad(w13_bias, (0, intermediate_size_pad))
-            intermediate_size = padded_intermediate_size
+        intermediate_size = padded_intermediate_size
 
     w13_size_n, w13_size_k = intermediate_size * num_shards, hidden_size
     w2_size_n, w2_size_k = hidden_size, intermediate_size
@@ -629,12 +716,18 @@ def prepare_moe_nvfp4_layer_for_marlin(
             size_n=w13_size_n,
             size_k=w13_size_k,
             perm=perm,
+            in_place=True,
         ),
         requires_grad=False,
     )
     layer.w2_weight = torch.nn.Parameter(
         _repack_moe_fp4_weight_for_marlin(
-            w2, num_experts=num_experts, size_n=w2_size_n, size_k=w2_size_k, perm=perm
+            w2,
+            num_experts=num_experts,
+            size_n=w2_size_n,
+            size_k=w2_size_k,
+            perm=perm,
+            in_place=True,
         ),
         requires_grad=False,
     )

@@ -20,7 +20,6 @@ from typing import Any
 import torch
 from torch import nn
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.attention.attention_registry import ATTENTION_BACKENDS
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
@@ -91,6 +90,8 @@ class DSV4AttentionCase:
     # the reference reduces to plain softmax(q @ k.T); finite values exercise
     # the sink correction path.
     attn_sink_value: float = -1e30
+    # Plain BF16 SWA / C4 / C128 rows (`--kv-cache-dtype bfloat16`) instead of FP8.
+    main_kv_bf16: bool = False
 
     @property
     def batch_size(self) -> int:
@@ -406,7 +407,8 @@ class MockDSV4ModelRunner:
             c128_state_pool_size=pool_batch_size,
             page_size=case.page_size,
             swa_page_size=case.page_size,
-            dtype=torch.float8_e4m3fn,
+            dtype=torch.bfloat16 if case.main_kv_bf16 else torch.float8_e4m3fn,
+            main_kv_bf16=case.main_kv_bf16,
             c4_state_dtype=dtype,
             c128_state_dtype=dtype,
             qk_nope_head_dim=DSV4_QK_NOPE_HEAD_DIM,
@@ -445,6 +447,7 @@ class MockDSV4ModelRunner:
         self.sliding_window_size = DSV4_SWA_WINDOW
         self.use_mla_backend = True
         self.is_draft_worker = False
+        self.execution_config = None
         self.spec_algorithm = SpeculativeAlgorithm.NONE
         self._kernel_warmed_up = True
 
@@ -603,6 +606,12 @@ def _write_swa_cache(
     k_bf16: torch.Tensor,
 ):
     """Write packed FP8 nope + BF16 rope into the SWA pool at `loc` (full locs)."""
+    pool = runner.token_to_kv_pool
+    if pool.main_kv_bf16:
+        rows = pool.get_swa_key_buffer_radix(layer_id).view(-1, DSV4_HEAD_DIM)
+        swa_loc = pool.translate_loc_from_full_to_swa(loc.to(torch.int64))
+        rows[swa_loc] = k_bf16.detach().to(torch.bfloat16)
+        return
     pack = quant_to_nope_fp8_rope_bf16_pack_triton(k_bf16.to(torch.bfloat16))
     runner.token_to_kv_pool.set_swa_key_buffer_radix(
         layer_id=layer_id,
@@ -1268,6 +1277,11 @@ def _populate_extra_kv_cache(
     finally:
         torch.random.set_rng_state(cpu_state)
         torch.cuda.set_rng_state(cuda_state, device=device)
+    if pool.main_kv_bf16:
+        rows = pool.get_extra_key_buffer(layer_id).view(-1, DSV4_HEAD_DIM)
+        rows[:num_entries] = rand_k
+        fixture._extra_bf16_k = rand_k  # type: ignore[attr-defined]
+        return num_entries
     pack = quant_to_nope_fp8_rope_bf16_pack_triton(rand_k)
     loc = torch.arange(num_entries, dtype=torch.int64, device=device)
     pool.set_extra_key_buffer(
@@ -1646,8 +1660,8 @@ def run_dsv4_compress_attention_case(
 ) -> None:
     """SWA + compressed-cache path (compress ratios 1, 2, 4, 128) through
     `DeepseekV4AttnBackend.forward` against a pure-PyTorch reference that reads the
-    same cache bytes and metadata indices. `sparse_prefill` pins
-    `SGLANG_OPT_FLASHMLA_SPARSE_PREFILL`; the C4 seeding dispatches on the same flag.
+    same cache bytes and metadata indices. Pin the fixture backend and C4
+    seeding to the same prefill path.
     """
     assert case.compress_ratio in (1, 2, 4, 128), (
         f"DSV4 compact runner requires compress_ratio in (1, 2, 4, 128); "
@@ -1671,6 +1685,7 @@ def run_dsv4_compress_attention_case(
         compression_ratios=[case.compress_ratio],
     )
     fixture.seed_c4_for_sparse_prefill = sparse_prefill
+    fixture.backend._prefer_sparse_prefill = sparse_prefill
     fixture.extra_entries = extra_entries  # type: ignore[attr-defined]
     runner = fixture.runner
     max_context_len = runner.req_to_token_pool.req_to_token.shape[1]
@@ -1682,7 +1697,6 @@ def run_dsv4_compress_attention_case(
     with (
         torch.no_grad(),
         forward_context(ForwardContext(attn_backend=fixture.backend)),
-        envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.override(sparse_prefill),
     ):
         fixture.backend.init_forward_metadata(fixture.forward_batch)
         _seed_c4_if_needed(fixture, num_entries=extra_entries)
@@ -1709,6 +1723,12 @@ def run_dsv4_compress_attention_case(
             )
         expected = _pure_torch_dsv4_combined_reference(fixture, q_input)
 
+    if case.main_kv_bf16:
+        # BF16 rows hold K exactly; the FP8 tolerance exceeds the ~0.05 outputs.
+        torch.testing.assert_close(
+            actual.float(), expected.float(), atol=2e-3, rtol=1e-2
+        )
+        return
     torch.testing.assert_close(
         actual.float(), expected.float(), atol=DSV4_ATOL, rtol=DSV4_RTOL
     )

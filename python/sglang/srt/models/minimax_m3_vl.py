@@ -14,6 +14,7 @@ from sglang.srt.layers.moe.utils import (
     get_num_fused_shared_experts,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.vision import resolve_vision_quant_config
 from sglang.srt.layers.utils import PPMissingLayer
 from sglang.srt.layers.utils.common import add_prefix, get_layer_id
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
@@ -28,6 +29,7 @@ from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
+    resolve_expert_param_name,
 )
 from sglang.srt.models.minimax_common.minimax_weight_loader import (
     mxfp8_linear_scale_alias,
@@ -53,6 +55,7 @@ from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorCon
 from sglang.srt.runtime_context import (
     get_mm,
     get_parallel,
+    get_platform,
     should_skip_vision_tower,
 )
 from sglang.srt.utils import (
@@ -125,13 +128,14 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
 
         self.vision_tower = None
         if not should_skip_vision_tower(config):
-            # Vision model skips quantization: CLIP dimensions (head_dim=80) are not
-            # compatible with MXFP8 kernel alignment requirements (128).
+            # skip MXFP8 (CLIP head_dim=80 is incompatible with MXFP8 128-wide
+            # alignment) and serialized checkpoints whose vision weights stay BF16
+            vision_quant_config = resolve_vision_quant_config(quant_config)
             self.vision_tower = MiniMaxVLVisionModel(
                 config=vision_config,
                 text_hidden_size=text_hidden_size,
                 projector_hidden_size=projector_hidden_size,
-                quant_config=None,
+                quant_config=vision_quant_config,
                 prefix=add_prefix("vision_tower", prefix),
                 multimodal_projector_bias=getattr(
                     config, "multimodal_projector_bias", True
@@ -463,6 +467,8 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
                 continue
             is_expert_weight = True
             new_name = name.replace(weight_name, param_name)
+            if get_platform().is_sail and get_moe_a2a_backend().is_megamoe():
+                new_name = resolve_expert_param_name(new_name, params_dict) or new_name
             if new_name not in params_dict:
                 continue
             param = params_dict[new_name]

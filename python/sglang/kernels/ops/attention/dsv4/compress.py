@@ -65,9 +65,11 @@ def _jit_compress_norm_rope_module(
     )
     cuda_wrappers = [("forward", f"FusedNormRopeKernel<{args}>::forward")]
     if head_dim == 128:
-        cuda_wrappers.append(
-            ("forward_fp4", f"FusedNormRopeKernel<{args}>::forward_fp4")
-        )
+        # The FP4 store has its own row format, so a BF16 module never calls it.
+        if not bf16_store:
+            cuda_wrappers.append(
+                ("forward_fp4", f"FusedNormRopeKernel<{args}>::forward_fp4")
+            )
     # elif because forward_fp8_2buff cannot even instantiate at head_dim 128 -- the kernel
     # static_asserts the two-pool store is latent-only. The default latent arm skips it as
     # well, so it doesn't carry a symbol nothing calls.
@@ -99,6 +101,27 @@ def _jit_compress_module(
         make_name(f"compress_{ratio}_v2"),
         *args,
         cuda_files=[f"deepseek_v4/c{ratio}_v2.cuh"],
+        cuda_wrappers=[
+            ("decode", f"{kernel_class}::run_decode"),
+            ("prefill", f"{kernel_class}::run_prefill"),
+        ],
+        extra_cuda_cflags=["-use_fast_math"],
+    )
+
+
+@cache_once
+def _jit_compress_bf16in_module(
+    head_dim: int, dtype_out: torch.dtype, ratio: Literal[4, 128]
+) -> Module:
+    # fp32 state buffer, bf16 kv_score input, fp32 ape (see c{4,128}_v2_bf16in.cuh)
+    args = make_cpp_args(
+        head_dim, torch.float32, torch.bfloat16, dtype_out, is_arch_support_pdl()
+    )
+    kernel_class = f"FlashCompress{ratio}Kernel<{args}>"
+    return load_jit(
+        make_name(f"compress_{ratio}_v2_bf16in"),
+        *args,
+        cuda_files=[f"deepseek_v4/c{ratio}_v2_bf16in.cuh"],
         cuda_wrappers=[
             ("decode", f"{kernel_class}::run_decode"),
             ("prefill", f"{kernel_class}::run_prefill"),
@@ -435,6 +458,36 @@ def compress_forward(
     return out
 
 
+def compress_forward_bf16in(
+    kv_score_buffer: torch.Tensor,
+    kv_score_input: torch.Tensor,
+    ape: torch.Tensor,
+    plan: Union[CompressorDecodePlan, CompressorPrefillPlan],
+    *,
+    head_dim: int,
+    compress_ratio: Literal[4, 128],
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """compress_forward for a bf16 kv_score_input with the fp32 state buffer and fp32 ape.
+
+    Same result bits as ``compress_forward(kv_score_buffer, kv_score_input.float(), ...)``:
+    the kernels widen the bf16 rows to fp32 on load and do all math in fp32, so the
+    separate cast kernel and half of the input bytes go away. ``out`` defaults to fp32,
+    the dtype the fp32-input call returns.
+    """
+    assert plan.compress_ratio == compress_ratio
+    assert kv_score_input.dtype == torch.bfloat16
+    assert kv_score_buffer.dtype == torch.float32 and ape.dtype == torch.float32
+    if out is None:
+        num_q_tokens = plan[1].shape[0]  # NOTE: decode = bs, prefill = dynamic
+        out = kv_score_input.new_empty((num_q_tokens, head_dim), dtype=torch.float32)
+    assert out.dtype in (torch.float32, torch.bfloat16)
+    module = _jit_compress_bf16in_module(head_dim, out.dtype, compress_ratio)
+    fn = module.decode if plan.is_decode else module.prefill
+    fn(kv_score_buffer, kv_score_input, out, ape, *plan[1:3])
+    return out
+
+
 def compress_norm_rope_store(
     kv: torch.Tensor,
     plan: Union[CompressorDecodePlan, CompressorPrefillPlan],
@@ -466,6 +519,7 @@ def compress_norm_rope_store(
         )
     if use_fp4:
         assert kv.shape[-1] == 128
+        assert not bf16_store, "the FP4 and BF16 index-K rows are separate layouts"
     if is_hip() and use_fp4:
         from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (
             aiter_k_indexer_fp4_cache_write,

@@ -16,9 +16,9 @@ import torch
 import sglang.srt.arg_groups.mega_moe_hook as hook
 import sglang.srt.layers.moe.mega_moe_flydsl as mega
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_amd_ci
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_amd_ci(est_time=3, stage="base-b", runner_config="1-gpu-small-amd")
 
 LARGE = 16384
 DECODE = 512
@@ -55,6 +55,8 @@ def runtime(monkeypatch):
     monkeypatch.setenv("SGLANG_AMD_FLYDSL_MEGA_MOE_DECODE_MTPR", str(DECODE))
     monkeypatch.setenv("SGLANG_AITER_MEGA_RANK_SYNC", "1")
     monkeypatch.setenv("SGLANG_AMD_FLYDSL_MEGA_QUANT", "a8w4")
+    # MegaMoEV2 is the gfx950 op; gfx1250 builds MegaMoEGfx1250 instead.
+    monkeypatch.setattr(mega, "_is_gfx1250", False)
     monkeypatch.setattr(mega, "_MEGA_MOE_INSTANCE", {})
     mega._warn_decode_mtpr_merged.cache_clear()
     # CPU-only PyTorch raises from the real query.

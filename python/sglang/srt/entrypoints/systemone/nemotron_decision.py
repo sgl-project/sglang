@@ -7,6 +7,8 @@ import json
 import math
 import re
 
+import msgspec
+
 from sglang.srt.configs.nemotron_decision import (
     PACKED_ATTENTION_LAYOUT,
     is_nemotron_decision,
@@ -21,6 +23,12 @@ from sglang.srt.entrypoints.openai.protocol import (
 from sglang.srt.entrypoints.systemone.nemotron_packing import score_packed_decisions
 from sglang.srt.entrypoints.systemone.protocol import NemotronDecisionRequest
 from sglang.srt.runtime_context import get_device
+
+
+class _RequestCache(msgspec.Struct):
+    # The state is constant, but the rendered prefix can vary by question.
+    state_prefix: str | None = None
+    prefix_ids: dict[str, list[int]] = msgspec.field(default_factory=dict)
 
 
 class NemotronDecisionEncoder:
@@ -152,7 +160,14 @@ class NemotronDecisionEncoder:
                 return f"question {name!r} needs 2–{limit} options or levels"
         return None
 
-    def encode(self, state, question, chat_template_kwargs, *, prefix_cache=None):
+    def encode(
+        self,
+        state,
+        question,
+        chat_template_kwargs,
+        *,
+        prefix_cache: _RequestCache | None = None,
+    ):
         if chat_template_kwargs:
             raise ValueError(
                 "Nemotron Decision's trained prompt takes no chat_template_kwargs"
@@ -199,7 +214,7 @@ class NemotronDecisionEncoder:
 
     def encode_questions(self, state, questions, chat_template_kwargs):
         # Keep state tokens within this request, including when iterators interleave.
-        prefix_cache = {}
+        prefix_cache = _RequestCache()
         for name, question in questions.items():
             try:
                 yield self.encode(
@@ -294,15 +309,23 @@ class NemotronDecisionEncoder:
                 return '"' + text + '"'
             text = "".join((*pieces, text[last:]))
 
-    def _encode_content(self, content, *, prefix_cache=None):
-        state = self._json_content(dict(state=content["state"]))[:-1]
+    def _state_prefix(self, state):
+        return self._json_content(dict(state=state))[:-1] + self.state_end_token + ", "
+
+    def _encode_content(self, content, *, prefix_cache: _RequestCache | None = None):
+        if prefix_cache is None:
+            state_prefix = self._state_prefix(content["state"])
+        else:
+            if prefix_cache.state_prefix is None:
+                prefix_cache.state_prefix = self._state_prefix(content["state"])
+            state_prefix = prefix_cache.state_prefix
         question = self._json_content(
             {key: value for key, value in content.items() if key != "state"}
         )[1:]
         rendered = self.tokenizer.apply_chat_template(
             [{"role": "user", "content": ""}],
             chat_template=self.metadata["chat_template"],
-            decision_content=state + self.state_end_token + ", " + question,
+            decision_content=state_prefix + question,
             tokenize=False,
             add_generation_prompt=False,
         )
@@ -312,7 +335,7 @@ class NemotronDecisionEncoder:
         if rendered.count(self.state_end_token) != 1:
             return self.tokenizer.encode(rendered, add_special_tokens=False)
         prefix, separator, suffix = rendered.partition(self.state_end_token)
-        cached = prefix_cache.get(prefix) if separator else None
+        cached = prefix_cache.prefix_ids.get(prefix) if separator else None
         if cached is not None:
             # Include the added token so its whitespace rules stay the same.
             tail = self.tokenizer.encode(separator + suffix, add_special_tokens=False)
@@ -321,7 +344,7 @@ class NemotronDecisionEncoder:
         ids = self.tokenizer.encode(rendered, add_special_tokens=False)
         if separator and ids.count(self.state_end_token_id) == 1:
             boundary = ids.index(self.state_end_token_id) + 1
-            prefix_cache[prefix] = ids[:boundary]
+            prefix_cache.prefix_ids[prefix] = ids[:boundary]
         return ids
 
     def _check_prompt(self, ids):

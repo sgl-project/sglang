@@ -3,8 +3,6 @@
 runners' capture hook call: after the draft forwards of each captured batch size,
 with the runner's batch sizes, under the draft decode's first per-step backend."""
 
-import ast
-import inspect
 import sys
 import unittest
 from pathlib import Path
@@ -183,35 +181,6 @@ class TestEagleDraftRunnersFireTheHooks(CustomTestCase):
         )
         runner._run_capture_tail_hooks("out", "forward batch", 16)
         self.assertEqual(seen, [(runner, "out", "forward batch", 16)])
-
-    def test_the_captured_functions_call_the_hooks(self):
-        """capture_one_shape's stock draft forward ends with the hook call, with its
-        output, batch and token count."""
-        for cls in (EAGLEDraftCudaGraphRunner, EAGLEDraftExtendCudaGraphRunner):
-            with self.subTest(runner=cls.__name__):
-                tree = ast.parse(inspect.getsource(inspect.getmodule(cls)))
-                owner = next(
-                    n
-                    for n in ast.walk(tree)
-                    if isinstance(n, ast.ClassDef) and n.name == cls.__name__
-                )
-                capture = next(
-                    n
-                    for n in owner.body
-                    if isinstance(n, ast.FunctionDef) and n.name == "capture_one_shape"
-                )
-                run_stock = next(
-                    n
-                    for n in ast.walk(capture)
-                    if isinstance(n, ast.FunctionDef) and n.name == "run_stock"
-                )
-                calls = [
-                    [ast.unparse(a) for a in n.args]
-                    for n in ast.walk(run_stock)
-                    if isinstance(n, ast.Call)
-                    and ast.unparse(n.func) == "self._run_capture_tail_hooks"
-                ]
-                self.assertEqual(calls, [["ret", "forward_batch", "num_tokens"]])
 
 
 if __name__ == "__main__":

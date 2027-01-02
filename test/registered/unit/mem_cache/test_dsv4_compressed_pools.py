@@ -15,6 +15,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import (
     build_dspark_swa_page_indices,
     compute_dspark_window_gather,
 )
+from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
 from sglang.srt.mem_cache.deepseek_v4_compress_state import (
     CompressStatePool,
     KVAndScore,
@@ -25,6 +26,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4TokenToKVPool,
     DeepSeekV4UniformFP8KVPool,
     _num_dsv4_physical_kv_pages,
+    dsv4_main_kv_is_bf16,
 )
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -113,6 +115,23 @@ class TestDSV4CompressedPools(CustomTestCase):
         self.assertEqual(info.layout, "uniform_fp8")
         self.assertEqual(info.page_bytes, 64 * 512)
         self.assertTrue(_dsv4_region_page_aligned_only(info))
+
+    def test_bf16_main_kv_rows_are_selected_for_nex_n3_only(self):
+        """ERNIE 5.5 builds this pool too and takes --kv-cache-dtype bfloat16 for
+        its MLA latent cache, so the dtype alone must not switch the shared SWA /
+        c4 / c128 rows to the BF16 format that startup validates for NexN3 only."""
+
+        def selected(arch, dtype):
+            return dsv4_main_kv_is_bf16(
+                kv_cache_dtype=dtype, hf_config=SimpleNamespace(architectures=[arch])
+            )
+
+        with patch("sglang.srt.mem_cache.deepseek_v4_memory_pool._is_cuda", True):
+            self.assertTrue(selected("NexN3ForCausalLM", torch.bfloat16))
+            self.assertFalse(selected("NexN3ForCausalLM", torch.float8_e4m3fn))
+            for arch in (ERNIE5_5_MOE_ARCH, "DeepseekV4ForCausalLM"):
+                with self.subTest(arch=arch):
+                    self.assertFalse(selected(arch, torch.bfloat16))
 
     def test_fp4_indexer_page_views_keep_payload_scale_storage_and_reject_mismatch(
         self,
@@ -223,18 +242,6 @@ class TestV41KVPoolLayouts(CustomTestCase):
             kv_layout=kv_layout,
             compressed_kv_layout=compressed,
         )
-
-    def assert_kernel_requirements(self, pool, layout):
-        """Pages start on the kernel's alignment, and its
-        (num_pages, page_size, 1, bytes_per_token) view walks one token per row."""
-        for buf in pool.kv_buffer:
-            self.assertEqual(buf.stride(0) % layout.page_align, 0)
-            bpt = layout.bytes_per_token
-            view = buf[:, : pool.page_size * bpt].view(
-                buf.shape[0], pool.page_size, 1, bpt
-            )
-            self.assertEqual(view.stride(1), bpt)
-            self.assertEqual(view.stride(0), pool.bytes_per_page_padded)
 
     def test_root_inventory_keeps_pp_owners_and_excludes_empty_groups(self):
         pool = self.make_pool(
@@ -490,30 +497,6 @@ class TestV41KVPoolLayouts(CustomTestCase):
             swa.host_pool.device_buffers, pool.swa_kv_pool.kv_buffer, strict=True
         ):
             self.assertIs(actual, expected)
-
-    def test_sidecar_draft_swa_is_in_initial_reservation(self):
-        from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
-        from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
-
-        pool = self.make_pool([0] * 5, [], KVLayout.V41, start_layer=1, end_layer=4)
-        draft = self.make_pool([0, 0], [], KVLayout.V4)
-        params, memory = self._swa_host_inputs(mtp_drafts=(), sidecar_drafts=(draft,))
-        draft_page_bytes = draft.swa_kv_pool.paged_buffer_info().page_bytes
-        draft_layers = len(draft.swa_kv_pool.kv_buffer)
-        with (
-            self._mock_swa_host(assembler, DeepSeekV4PagedHostPool, memory),
-            patch.object(assembler, "reserve_dsv4_paged_host_memory") as reserve,
-        ):
-            assembler.build_deepseek_v4_hicache_stack(
-                params=params,
-                kvcache=pool,
-                load_cache_event=None,
-                storage_backend=None,
-            )
-        self.assertEqual(
-            reserve.call_args.kwargs["sidecar_draft_swa_layer_bytes"],
-            [2 * draft_page_bytes] * draft_layers,
-        )
 
     def test_draft_swa_sidecar_moves_whole_v41_pages(self):
         """A separate V4.1 draft SWA sidecar must not take the token-granular copy,

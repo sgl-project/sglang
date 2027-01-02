@@ -206,6 +206,8 @@ class KVBuffers(msgspec.Struct, frozen=True, kw_only=True):
 
 class KVScaleLayout(Enum):
     TOKEN = "token"
+    # One scale per token per KV head, stored as [num_pages, num_heads, page_size].
+    PAGED_PER_TOKEN_HEAD = "paged_per_token_head"
     MXFP8_INTERLEAVED = "mxfp8_interleaved"
     MXFP8_MODELSLIM_K_DYNAMIC_V_PER_CHANNEL = "mxfp8_modelslim_k_dynamic_v_per_channel"
 

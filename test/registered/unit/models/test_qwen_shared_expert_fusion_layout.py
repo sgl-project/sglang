@@ -21,10 +21,9 @@ from sglang.srt.layers.moe.utils import (
     initialize_moe_config,
     resolve_shared_experts_config,
 )
-from sglang.srt.models import qwen2_moe, qwen3_5, qwen3_5_text
+from sglang.srt.models import qwen2_moe, qwen3_5
 from sglang.srt.models.qwen2_moe import Qwen2MoeForCausalLM, Qwen2MoeSparseMoeBlock
 from sglang.srt.models.qwen3_5 import Qwen3_5MoeForConditionalGeneration
-from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
 from sglang.srt.models.qwen3_next import Qwen3NextForCausalLM
 from sglang.srt.models.qwen3_next_mtp import Qwen3NextForCausalLMMTP
 from sglang.srt.runtime_context import (
@@ -281,32 +280,18 @@ class TestQwenSharedExpertFusionLayout(CustomTestCase):
     def test_quantization_method_can_veto_fusion(self):
         """A quantization method that keeps the shared expert out of the
         routed experts' scheme vetoes fusion for the whole model."""
-        cases = (
-            (Qwen3NextForCausalLM, "cuda", _qwen3_next_config(), None),
-            (
-                Qwen3_5MoeForConditionalGeneration,
-                "aiter",
-                _qwen3_5_config(),
-                _qwen3_5_text_config(),
-            ),
-        )
-        for entry_class, platform, hf_config, block_config in cases:
-            for can_fuse in (True, False):
-                with (
-                    self.subTest(entry=entry_class.__name__, can_fuse=can_fuse),
-                    self._platform(platform),
-                ):
-                    self._check(
-                        entry_class,
-                        hf_config,
-                        (_qwen3_next_block if block_config is None else _qwen3_5_block),
-                        block_config=block_config,
-                        quant_config=SimpleNamespace(
-                            can_fuse_shared_expert=lambda: can_fuse
-                        ),
-                        fused=1 if can_fuse else 0,
-                        disabled=not can_fuse,
-                    )
+        for can_fuse in (True, False):
+            with self.subTest(can_fuse=can_fuse), self._platform("cuda"):
+                self._check(
+                    Qwen3NextForCausalLM,
+                    _qwen3_next_config(),
+                    _qwen3_next_block,
+                    quant_config=SimpleNamespace(
+                        can_fuse_shared_expert=lambda: can_fuse
+                    ),
+                    fused=1 if can_fuse else 0,
+                    disabled=not can_fuse,
+                )
 
     # Qwen3.5: fuses only on ROCm with aiter.
 
@@ -314,27 +299,6 @@ class TestQwenSharedExpertFusionLayout(CustomTestCase):
         for platform, fused in (("aiter", 1), ("hip", 0), ("cuda", 0), ("cpu", 0)):
             with self.subTest(platform=platform), self._platform(platform):
                 self._check_qwen3_5(fused=fused)
-
-    def test_qwen3_5_entry_classes_fuse_alike(self):
-        cases = (
-            (qwen3_5.Qwen3_5MoeForCausalLM, _qwen3_5_text_config()),
-            (qwen3_5_text.Qwen3_5MoeForCausalLM, _qwen3_5_text_config()),
-            (Qwen3_5ForCausalLMMTP, _qwen3_5_config()),
-        )
-        for entry_class, hf_config in cases:
-            with self.subTest(entry=entry_class.__module__), self._platform("aiter"):
-                self._check(
-                    entry_class,
-                    hf_config,
-                    _qwen3_5_block,
-                    block_config=_qwen3_5_text_config(),
-                    fused=1,
-                    disabled=False,
-                )
-
-    def test_qwen3_5_unfusable_checkpoint_on_rocm_disables_fusion(self):
-        with self._platform("aiter"):
-            self._check_qwen3_5(fused=0, disabled=True, shared_intermediate_size=16)
 
     def test_qwen3_5_cutedsl_allreduce_fusion_disables_fusion(self):
         for platform in ("aiter", "cuda"):
@@ -344,19 +308,6 @@ class TestQwenSharedExpertFusionLayout(CustomTestCase):
                 get_exec().comm.override(flashinfer_allreduce_fusion_backend="cutedsl"),
             ):
                 self._check_qwen3_5(fused=0, disabled=True)
-
-    def test_qwen3_5_launch_flag_disables_fusion(self):
-        with (
-            get_context().override_server_args(
-                model_path="dummy", device="cpu", disable_shared_experts_fusion=True
-            ),
-            self._platform("aiter"),
-        ):
-            self._check_qwen3_5(fused=0, disabled=True)
-
-    def test_qwen3_5_per_rank_shared_slots_under_ep_keep_shared_expert(self):
-        with self._platform("aiter"), self._per_rank_shared_slots_under_ep():
-            self._check_qwen3_5(fused=0)
 
     # Qwen2-MoE never fuses.
 

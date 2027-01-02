@@ -179,7 +179,7 @@ class RocmPlatform(Platform):
             logger.info("Using hybrid_window_attn_h3 on ROCm.")
             return (
                 "sglang.multimodal_gen.runtime.layers.attention.backends."
-                "hybrid_window_attn_h3.HybridWindowAttentionH3Backend"
+                "h3.hybrid_window.HybridWindowAttentionH3Backend"
             )
 
         elif selected_backend in (
@@ -279,6 +279,19 @@ class RocmPlatform(Platform):
                     "Failed to apply AITer GroupNorm to VAE.",
                     exc_info=True,
                 )
+
+        try:
+            from sglang.multimodal_gen.runtime.models.vaes.flux2_vae_cuda_opt import (
+                maybe_optimize_flux2_vae,
+            )
+
+            if is_gfx95_supported():
+                vae = maybe_optimize_flux2_vae(vae)
+        except Exception:
+            logger.warning(
+                "Failed to apply the FLUX.2 VAE fast path; using the unmodified VAE.",
+                exc_info=True,
+            )
 
         try:
             from sglang.multimodal_gen.runtime.models.vaes.minimax_h3 import (
