@@ -160,9 +160,11 @@ class TestShortNames(CustomTestCase):
             self.assertEqual(self._resolve("qwen5"), ("qwen5", ""))
 
     def test_list_subcommand(self):
+        """List must accept the short names suggested by the serve guide."""
         for argv, expected, absent in (
             (["sglang", "list"], "Qwen/Qwen3.8-27B-FP8", None),
             (["sglang", "list", "qwen3.8-27b"], "Qwen/Qwen3.8-27B-FP8", "Flash-Next"),
+            (["sglang", "list", "qwen4-a3b"], "Qwen/Qwen4-35B-A3B", None),
             (["sglang", "list", "zzzzz"], "No Cookbook model matches zzzzz.", None),
             (["sglang", "list", "???"], "No Cookbook model matches ???.", None),
         ):
