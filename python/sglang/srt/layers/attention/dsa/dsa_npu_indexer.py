@@ -577,6 +577,21 @@ def _project_indexer_weights(
     return indexer.weights_proj(x_2d.to(indexer.weights_proj.weight.dtype))[0], None
 
 
+def _get_indexer_sin_cos(
+    indexer, forward_batch: ForwardBatch, positions: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # Warmup and graph capture share a ForwardBatch. The first participating
+    # layer must record the lookup so replay reads the live positions.
+    cache = forward_batch.npu_indexer_sin_cos_cache
+    if cache is None or indexer.layer_id <= cache[0]:
+        cos, sin = indexer.rotary_emb.cos_sin_cache[positions].chunk(2, dim=-1)
+        cos = cos.repeat(1, 2).view(-1, 1, 1, indexer.rope_head_dim)
+        sin = sin.repeat(1, 2).view(-1, 1, 1, indexer.rope_head_dim)
+        forward_batch.npu_indexer_sin_cos_cache = (indexer.layer_id, sin, cos)
+        return sin, cos
+    return cache[1], cache[2]
+
+
 def _try_fused_prep_qwk(
     indexer,
     x: torch.Tensor,
@@ -664,14 +679,7 @@ def _try_fused_prep_qwk(
         weights = torch.empty((0, indexer.n_heads), dtype=x.dtype, device=x.device)
     else:
         if has_rope and not q_fuse_now:
-            if not hasattr(forward_batch, "npu_indexer_sin_cos_cache"):
-                cos_sin = indexer.rotary_emb.cos_sin_cache[positions]
-                cos, sin = cos_sin.chunk(2, dim=-1)
-                cos = cos.repeat(1, 2).view(-1, 1, 1, indexer.rope_head_dim)
-                sin = sin.repeat(1, 2).view(-1, 1, 1, indexer.rope_head_dim)
-                forward_batch.npu_indexer_sin_cos_cache = (sin, cos)
-            else:
-                sin, cos = forward_batch.npu_indexer_sin_cos_cache
+            sin, cos = _get_indexer_sin_cos(indexer, forward_batch, positions)
 
         weights, weights_event = _project_indexer_weights(indexer, x_2d)
 
@@ -924,14 +932,7 @@ class DSANPUIndexerMixin:
             k = self.k_norm(k_proj).unsqueeze(1)  # [bs, 1, 128]
 
         elif self.rotary_emb.is_neox_style:
-            if not hasattr(forward_batch, "npu_indexer_sin_cos_cache"):
-                cos_sin = self.rotary_emb.cos_sin_cache[positions]
-                cos, sin = cos_sin.chunk(2, dim=-1)
-                cos = cos.repeat(1, 2).view(-1, 1, 1, self.rope_head_dim)
-                sin = sin.repeat(1, 2).view(-1, 1, 1, self.rope_head_dim)
-                forward_batch.npu_indexer_sin_cos_cache = (sin, cos)
-            else:
-                sin, cos = forward_batch.npu_indexer_sin_cos_cache
+            sin, cos = _get_indexer_sin_cos(self, forward_batch, positions)
 
             # q rotates on this rank's rows; k still needs every one of them.
             sin_q, cos_q = (
