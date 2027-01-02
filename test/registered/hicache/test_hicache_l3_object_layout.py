@@ -167,10 +167,15 @@ class TestHiCacheL3ObjectLayout(CustomTestCase):
         layout = store.describe_l3_object_layout(
             sidecar_pool_specs=(), window_trailing_pages={}, page_size=64
         )
+        kv_tag = store.registered_pools[PoolName.KV].key_tag
+        mamba_tag = store.registered_pools[PoolName.MAMBA].key_tag
         self.assertTrue(layout["enabled"])
         kv, state = layout["hicache_object_layout"]["pools"]
-        self.assertEqual(kv["suffixes"], ["_tpshared_v1_pp0_k"])
-        self.assertEqual(state["suffixes"], ["_tp0_pp0_mamba", "_tp1_pp0_mamba"])
+        self.assertEqual(kv["suffixes"], [f"_tpshared_v1_pp0_{kv_tag}_k"])
+        self.assertEqual(
+            state["suffixes"],
+            [f"_tp0_pp0_{mamba_tag}_mamba", f"_tp1_pp0_{mamba_tag}_mamba"],
+        )
 
     def test_primary_multibuffer_still_describes_one_object(self):
         """A layer-first MLA page packs several buffers into one physical key."""

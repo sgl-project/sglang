@@ -1357,10 +1357,15 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     else PoolHitPolicy.ALL_PAGES
                 )
             )
+            host_pool = self.registered_pools[pool_name]
             pool_suffixes = self.direct_tp_suffixes
             if not pool_suffixes or pool_name in self.pool_suffixes:
                 # The normal key builder already resolves TP-shared objects.
                 pool_suffixes = (None,)
+            elif isinstance(host_pool, DevicePoolEntry):
+                pool_suffixes = tuple(
+                    f"{suffix}_{host_pool.key_tag}" for suffix in pool_suffixes
+                )
             suffixes = [
                 key
                 for suffix in pool_suffixes
@@ -1433,16 +1438,17 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 f"{page_key}_{suffix}" for page_key in page_keys for suffix in suffixes
             ], len(suffixes)
         host_pool = getattr(self, "registered_pools", {}).get(transfer.name)
-        if host_pool is None:
+        if host_pool is None and pool_suffix is None:
             raise ValueError(f"Unregistered Mooncake hybrid pool: {transfer.name}")
 
-        if isinstance(host_pool, DevicePoolEntry):
+        if pool_suffix is not None or isinstance(host_pool, DevicePoolEntry):
             # A direct-linker entry packs every buffer of a page into one object.
             object_name = "k" if transfer.name == PoolName.KV else transfer.name
             if pool_suffix is None:
                 pool_suffix = getattr(self, "pool_suffixes", {}).get(
                     transfer.name, self.mla_suffix
                 )
+                pool_suffix = f"{pool_suffix}_{host_pool.key_tag}"
             suffix = f"_{pool_suffix}_{object_name}"
             return [f"{page_key}{suffix}" for page_key in page_keys], 1
 
