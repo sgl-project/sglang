@@ -1,11 +1,16 @@
 """Unit tests for srt/parser/jinja_template_utils.py"""
 
+import copy
 import unittest
+from unittest.mock import patch
+
+import transformers.utils.chat_template_utils as hf_chat_utils
 
 from sglang.srt.multimodal.media_io import VideoData
 from sglang.srt.parser.jinja_template_utils import (
     detect_jinja_template_content_format,
     jinja_template_may_reorder_tool_results,
+    name_tool_results,
     process_content_for_template_format,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -478,6 +483,113 @@ class TestTemplateContentFormatDetection(CustomTestCase):
         """
         result = detect_jinja_template_content_format(template)
         self.assertEqual(result, "openai")
+
+
+# The tool-result part of the Muse Glimmer 1.5 and Muse Spark Open templates.
+_TOOL_NAME_SCAN_TEMPLATE = """
+{%- for message in messages -%}
+    {%- if message['role'] == 'tool' -%}
+        {%- set tname = message.get('name') -%}
+        {%- if not tname -%}
+            {%- set tcid = message.get('tool_call_id') -%}
+            {%- set tns = namespace(name=tcid if tcid else '') -%}
+            {%- for m in messages -%}
+                {%- if m.get('tool_calls') -%}
+                    {%- for tc in m['tool_calls'] -%}
+                        {%- if tcid is not none and tc.id is defined and tc.id == tcid -%}
+                            {%- set tns.name = tc.function.name -%}
+                        {%- endif -%}
+                    {%- endfor -%}
+                {%- endif -%}
+            {%- endfor -%}
+            {%- set tname = tns.name -%}
+        {%- endif -%}
+        {{- '<' ~ tname ~ '>' ~ message['content'] -}}
+    {%- endif -%}
+{%- endfor -%}
+"""
+
+
+class TestNameToolResults(CustomTestCase):
+    def _messages(self):
+        def call(call_id, name):
+            return {"id": call_id, "type": "function", "function": {"name": name}}
+
+        return [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [call("a", "f"), call("b", "g")],
+            },
+            {"role": "tool", "tool_call_id": "b", "content": "1"},
+            {"role": "tool", "tool_call_id": "a", "content": "2"},
+            {"role": "tool", "tool_call_id": "a", "name": "own", "content": "3"},
+            {"role": "tool", "tool_call_id": "unknown", "content": "4"},
+            {"role": "assistant", "content": "", "tool_calls": [call("a", "last")]},
+            {"role": "tool", "tool_call_id": "a", "content": "5"},
+        ]
+
+    @patch(
+        "sglang.srt.parser.jinja_template_utils._scans_for_tool_names",
+        return_value=True,
+    )
+    def test_names_match_the_template(self, _scan):
+        messages = self._messages()
+        before = copy.deepcopy(messages)
+        named = name_tool_results(_TOOL_NAME_SCAN_TEMPLATE, messages)
+        self.assertEqual(messages, before)
+        self.assertEqual(
+            [m["name"] for m in named if m["role"] == "tool"],
+            ["g", "last", "own", "unknown", "last"],
+        )
+
+        template = hf_chat_utils._compile_jinja_template(_TOOL_NAME_SCAN_TEMPLATE)
+        self.assertEqual(
+            template.render(messages=named), template.render(messages=messages)
+        )
+
+    @patch(
+        "sglang.srt.parser.jinja_template_utils._scans_for_tool_names",
+        return_value=True,
+    )
+    def test_result_without_an_id_is_left_to_the_template(self, _scan):
+        messages = [{"role": "tool", "content": "1"}]
+        self.assertEqual(
+            name_tool_results(_TOOL_NAME_SCAN_TEMPLATE, messages), messages
+        )
+
+    def test_custom_template_reads_name_before_lookup(self):
+        """Filling in the name changed an independent expression in the prompt."""
+        source = (
+            "{{ messages[-1].get('name') or 'anonymous' }}" + _TOOL_NAME_SCAN_TEMPLATE
+        )
+        messages = [
+            {
+                "role": "assistant",
+                "tool_calls": [{"id": "a", "function": {"name": "lookup"}}],
+            },
+            {"role": "tool", "tool_call_id": "a", "content": "42"},
+        ]
+        template = hf_chat_utils._compile_jinja_template(source)
+        self.assertEqual(
+            template.render(messages=name_tool_results(source, messages)),
+            "anonymous<lookup>42",
+        )
+
+    def test_other_templates_get_the_messages_as_they_are(self):
+        messages = self._messages()
+        different_lookup = _TOOL_NAME_SCAN_TEMPLATE.replace(
+            "set tns.name", "set other.name"
+        )
+        for template in (
+            "{{ messages[0]['name'] }}",
+            None,
+            {"default": "x"},
+            different_lookup,
+        ):
+            with self.subTest(template=template):
+                self.assertIs(name_tool_results(template, messages), messages)
 
 
 if __name__ == "__main__":

@@ -4,8 +4,10 @@ This module provides utilities for analyzing and processing Jinja chat templates
 including content format detection and message processing.
 """
 
+import hashlib
 import logging
-from typing import Optional
+from functools import lru_cache
+from typing import Any, Optional
 
 import jinja2
 import jinja2.meta
@@ -180,6 +182,56 @@ def jinja_template_may_reorder_tool_results(chat_template: str) -> bool:
             return True
 
     return False
+
+
+# Muse Glimmer 1.5 chat_template.jinja. Other templates may use the same
+# lookup loop but also read the original name elsewhere in the prompt.
+_MUSE_GLIMMER_TEMPLATE_SHA256 = (
+    "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3"
+)
+
+
+@lru_cache(maxsize=32)
+def _scans_for_tool_names(chat_template: str) -> bool:
+    return (
+        hashlib.sha256(chat_template.encode()).hexdigest()
+        == _MUSE_GLIMMER_TEMPLATE_SHA256
+    )
+
+
+def name_tool_results(
+    chat_template: Any, messages: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Give tool results the name such a template would look up for them.
+
+    The template uses a result's own ``name`` when there is one, so the prompt
+    is the same and rendering no longer grows with the square of the number of
+    tool calls. Messages for any other template are returned as they are.
+    """
+    if not isinstance(chat_template, str) or not _scans_for_tool_names(chat_template):
+        return messages
+
+    names: dict[str, Any] = {}
+    for message in messages:
+        for tool_call in message.get("tool_calls") or ():
+            # As in the template, the last call with an id wins.
+            if isinstance(tool_call.get("id"), str):
+                function = tool_call.get("function") or {}
+                names[tool_call["id"]] = function.get("name")
+
+    named = []
+    for message in messages:
+        call_id = message.get("tool_call_id")
+        if (
+            message.get("role") == "tool"
+            and call_id
+            and not message.get("name")
+            # Without a name here, the template still decides what happens.
+            and (name := names.get(call_id, call_id))
+        ):
+            message = {**message, "name": name}
+        named.append(message)
+    return named
 
 
 def _append_image_data(chunk: dict, image_data: list, modalities: list) -> None:
