@@ -40,7 +40,7 @@ def _layer(gated):
     )
 
 
-def _worker(rank, port, ep_ranks, runtime, paths, gated, results):
+def _worker(rank, port, ep_ranks, runtime, paths, gated, results, dp_rows):
     import torch.distributed as dist
 
     dist.init_process_group(
@@ -57,7 +57,7 @@ def _worker(rank, port, ep_ranks, runtime, paths, gated, results):
             tp_group=SimpleNamespace(device_group=group, cpu_group=group),
             moe_ep_size=WORLD,
             moe_ep_rank=ep_ranks[rank],
-            attn_tp_size=WORLD,
+            attn_tp_size=1 if dp_rows else WORLD,
         )
         model = SimpleNamespace(
             config=SimpleNamespace(hidden_size=8192),
@@ -104,6 +104,19 @@ def _worker(rank, port, ep_ranks, runtime, paths, gated, results):
                 m.prepare(model)
             except _Gathered:
                 pass
+            if dp_rows:
+                from sglang.srt.model_executor.forward_mode import ForwardMode
+
+                rows = dp_rows[rank]
+                batch = SimpleNamespace(
+                    forward_mode=ForwardMode.DECODE if rows else ForwardMode.IDLE
+                )
+                layer = model.model.layers[0]
+                layer._fused_attn_boundary.tlx_boundary_supported = lambda: True
+                if m.all_reduce_boundary_applies(layer, rows, batch, sp=None):
+                    raise AssertionError(
+                        f"DP rank {rank} would reduce {rows} independent rows"
+                    )
         results.put((rank, events))
     except Exception:
         results.put((rank, traceback.format_exc()))
@@ -117,7 +130,7 @@ def _open_port():
         return s.getsockname()[1]
 
 
-def _prepare(ep_ranks, runtime, paths, gated=False):
+def _prepare(ep_ranks, runtime, paths, gated=False, dp_rows=None):
     """Every rank's events of ``prepare`` (in order), which must be the same on every rank."""
     import sglang.srt.rocm_muse_spark.tlx_decode_moe  # noqa: F401
 
@@ -127,7 +140,7 @@ def _prepare(ep_ranks, runtime, paths, gated=False):
     procs = [
         ctx.Process(
             target=run_in_child,
-            args=(_worker, r, port, ep_ranks, runtime, paths, gated, results),
+            args=(_worker, r, port, ep_ranks, runtime, paths, gated, results, dp_rows),
         )
         for r in range(WORLD)
     ]
@@ -148,6 +161,13 @@ def _prepare(ep_ranks, runtime, paths, gated=False):
 
 
 class TestTlxDecodeMoePrepare(CustomTestCase):
+    def test_attention_dp_keeps_decodes_local(self):
+        """Each DP rank owns different requests and an idle rank skips attention entirely."""
+        events = _prepare(
+            ALIGNED, FBTRITON, (False, False, True), dp_rows=(1, 2, 3, 4, 5, 6, 8, 0)
+        )
+        self.assertEqual(events, [])
+
     def test_reordered_ep_ranks_skip_on_every_rank(self):
         ep_ranks = [0, 2, 1, 3, 4, 5, 6, 7]
         self.assertEqual(_prepare(ep_ranks, FBTRITON, (True, True, False)), [])
