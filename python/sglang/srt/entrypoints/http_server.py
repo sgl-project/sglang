@@ -239,6 +239,7 @@ from sglang.srt.utils import (
     kill_process_tree,
 )
 from sglang.srt.utils.auth import add_api_key_middleware, admin_auth_headers
+from sglang.srt.utils.cudacore_pyspy_dump_utils import collect_scheduler_processes
 from sglang.srt.utils.json_response import (
     ORJSONResponse,
     SGLangORJSONResponse,
@@ -249,7 +250,7 @@ from sglang.srt.utils.json_response import (
 )
 from sglang.srt.utils.log_utils import suppress_noisy_warnings
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
-from sglang.srt.utils.process import available_cpu_count
+from sglang.srt.utils.process import _wait_for_reap_or_raise, available_cpu_count
 from sglang.srt.utils.watchdog import SubprocessWatchdog
 from sglang.version import __version__
 
@@ -3024,10 +3025,23 @@ def _shutdown_schedulers_after_http_workers(
     subprocess_watchdog: Optional[SubprocessWatchdog],
     weight_cache_daemon_procs: Optional[List] = None,
 ) -> None:
+    # A rank losing its peer sends SIGQUIT; the launch-phase handler would
+    # SIGKILL this process before the daemons and the sweep run.
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGQUIT, signal.SIG_IGN)
     if subprocess_watchdog is not None:
         subprocess_watchdog.stop()
     router.dispatch_to_scheduler(ShutdownReq())
     wait_for_schedulers_to_exit()
+    # wait_for_schedulers_to_exit() only warns about stragglers; SIGKILL them
+    # all before the daemons they may still be using, then wait once for all.
+    stragglers = collect_scheduler_processes()
+    for proc in stragglers:
+        kill_process_tree(proc.pid, wait_timeout=None)
+    try:
+        _wait_for_reap_or_raise(stragglers, 60)
+    except RuntimeError as e:
+        logger.warning(f"Straggler schedulers not reaped, continuing shutdown: {e}")
     # Stop daemons before the SIGKILL sweep so their handlers unlink the
     # .sock/.ready files; keep them alive until the schedulers have exited.
     Engine._terminate_weight_cache_daemons(weight_cache_daemon_procs)

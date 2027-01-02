@@ -101,7 +101,7 @@ def _rank_sigquit_probe(
         except psutil.Error:
             break
         time.sleep(0.01)
-    psutil.Process().parent().send_signal(signal.SIGQUIT)
+    os.kill(int(os.environ["R3_TEST_PID"]), signal.SIGQUIT)
     while True:
         time.sleep(1)
 
@@ -133,6 +133,36 @@ class _PopenProc:
             pass
 
 
+class _DaemonProc:
+    """Fake daemon handle: ignores SIGTERM and dies `reap_secs` after SIGKILL."""
+
+    def __init__(self, pid, reap_secs=None, on_terminate=None):
+        self.pid = pid
+        self._reap_secs = reap_secs
+        self._on_terminate = on_terminate
+        self._killed_at = None
+
+    def is_alive(self):
+        if self._killed_at is None:
+            return True
+        return self._reap_secs is None or (
+            time.monotonic() < self._killed_at + self._reap_secs
+        )
+
+    def terminate(self):
+        if self._on_terminate is not None:
+            self._on_terminate()
+
+    def kill(self):
+        self._killed_at = time.monotonic()
+
+    def join(self, timeout=None):
+        if self._killed_at is None or self._reap_secs is None or timeout is None:
+            return
+        remaining = self._killed_at + self._reap_secs - time.monotonic()
+        time.sleep(max(0.0, min(timeout, remaining)))
+
+
 def _spawn():
     return subprocess.Popen(["sh", "-c", "trap '' INT; sleep 60"])
 
@@ -141,6 +171,13 @@ def _kill(pids):
     for pid in pids:
         with suppress(psutil.Error):
             psutil.Process(pid).kill()
+
+
+class _CleanupTestCase(CustomTestCase):
+    def _assert_dead(self, pids):
+        procs = [psutil.Process(pid) for pid in pids if psutil.pid_exists(pid)]
+        _, alive = psutil.wait_procs(procs, timeout=5)
+        self.assertFalse(alive, f"workers survived: {[p.pid for p in alive]}")
 
 
 def _run_launch(engine_mod, sa, init, *extra):
@@ -172,12 +209,7 @@ def _run_launch(engine_mod, sa, init, *extra):
         )
 
 
-class TestEngineInterruptCleanup(CustomTestCase):
-    def _assert_dead(self, pids):
-        procs = [psutil.Process(pid) for pid in pids if psutil.pid_exists(pid)]
-        _, alive = psutil.wait_procs(procs, timeout=5)
-        self.assertFalse(alive, f"workers survived: {[p.pid for p in alive]}")
-
+class TestEngineInterruptCleanup(_CleanupTestCase):
     def test_launch_subprocesses_cleanup(self):
         from sglang.srt.entrypoints import engine as engine_mod
 
@@ -259,12 +291,7 @@ class TestEngineInterruptCleanup(CustomTestCase):
         self._assert_dead([worker.pid])
 
 
-class TestStopRollbackFixes(CustomTestCase):
-    def _assert_dead(self, pids):
-        procs = [psutil.Process(pid) for pid in pids if psutil.pid_exists(pid)]
-        _, alive = psutil.wait_procs(procs, timeout=5)
-        self.assertFalse(alive, f"workers survived: {[p.pid for p in alive]}")
-
+class TestStopRollbackFixes(_CleanupTestCase):
     def test_scheduler_init_ignores_sigint(self):
         ctx = multiprocessing.get_context("fork")
         with tempfile.TemporaryDirectory() as tmp:
@@ -376,7 +403,10 @@ class TestStopRollbackFixes(CustomTestCase):
                             return_value=([], []),
                         ),
                         patch.object(engine_mod, "kill_process_tree", slow_kill),
-                        patch.dict(os.environ, {"R3_TEST_DIR": tmp}),
+                        patch.dict(
+                            os.environ,
+                            {"R3_TEST_DIR": tmp, "R3_TEST_PID": str(os.getpid())},
+                        ),
                     ):
                         stack.enter_context(cm)
                     sa = ServerArgs(
@@ -393,6 +423,7 @@ class TestStopRollbackFixes(CustomTestCase):
                             run_scheduler_process_func=_rank_sigquit_probe,
                             run_detokenizer_process_func=_sleeper,
                         )
+                self.assertEqual(len(pids), 2, f"both ranks must be ready: {pids}")
             finally:
                 restored_int = signal.getsignal(signal.SIGINT)
                 restored_quit = signal.getsignal(signal.SIGQUIT)
@@ -437,11 +468,11 @@ class TestStopRollbackFixes(CustomTestCase):
         from sglang.srt.entrypoints import engine as engine_mod
         from sglang.srt.entrypoints import http_server
 
+        self.addCleanup(signal.signal, signal.SIGQUIT, signal.getsignal(signal.SIGQUIT))
         with tempfile.TemporaryDirectory() as tmp:
             socket_path = os.path.join(tmp, "daemon.sock")
             ready_path = os.path.join(tmp, "daemon.ready")
             code = (
-                "import inspect\n"
                 "from sglang.srt.weight_cache.daemon import WeightCacheDaemon\n"
                 "d = object.__new__(WeightCacheDaemon)\n"
                 f"d.socket_path = {socket_path!r}\n"
@@ -449,10 +480,7 @@ class TestStopRollbackFixes(CustomTestCase):
                 "d.config = {}\n"
                 "d.gpu_id = 0\n"
                 "d.publisher = None\n"
-                "if 'no_sigint' in inspect.signature(d.serve).parameters:\n"
-                "    d.serve(no_sigint=True)\n"
-                "else:\n"
-                "    d.serve()\n"
+                "d.serve(no_sigint=True)\n"
             )
             daemon = subprocess.Popen([sys.executable, "-c", code])
             wrapper = _PopenProc(daemon)
@@ -474,6 +502,10 @@ class TestStopRollbackFixes(CustomTestCase):
             def fake_uvicorn(*args, **kwargs):
                 os.kill(daemon.pid, signal.SIGINT)
                 time.sleep(1.2)
+                self.assertIsNone(
+                    daemon.poll(),
+                    "the daemon must ignore the Stop SIGINT, or the sweep is untested",
+                )
 
             def fake_sweep(parent_pid, include_parent=True, **kwargs):
                 if daemon.poll() is None:
@@ -574,6 +606,126 @@ class TestStopRollbackFixes(CustomTestCase):
                 )
             self.assertFalse(os.path.exists(socket_path))
             self.assertFalse(os.path.exists(ready_path))
+
+
+class TestWeightCacheDaemonTeardown(CustomTestCase):
+    def test_stragglers_killed_together_before_daemons_stop(self):
+        """Two straggler schedulers, the second SIGQUITting us once the first
+        dies: no SIGQUIT handler runs, both are dead before the daemon gets
+        SIGTERM, and the reap waits are shared, not added up."""
+        from sglang.srt.entrypoints import http_server
+        from sglang.srt.utils import process as process_mod
+
+        straggler_a = subprocess.Popen(
+            ["sglang::scheduler", "60"], executable="/bin/sleep"
+        )
+        self.addCleanup(straggler_a.wait)
+        self.addCleanup(_kill, [straggler_a.pid])
+        with tempfile.TemporaryDirectory() as tmp:
+            ready_path = os.path.join(tmp, "b.ready")
+            code = (
+                "import os, signal, time\n"
+                "import psutil, setproctitle\n"
+                f"a_pid = {straggler_a.pid}\n"
+                "setproctitle.setproctitle('sglang::scheduler_TP1')\n"
+                "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+                f"open({ready_path!r}, 'w').write(str(os.getpid()))\n"
+                "while True:\n"
+                "    try:\n"
+                "        p = psutil.Process(a_pid)\n"
+                "        if not p.is_running() or p.status() == psutil.STATUS_ZOMBIE:\n"
+                "            break\n"
+                "    except psutil.Error:\n"
+                "        break\n"
+                "    time.sleep(0.001)\n"
+                f"os.kill({os.getpid()}, signal.SIGQUIT)\n"
+                "while True:\n"
+                "    time.sleep(1)\n"
+            )
+            straggler_b = subprocess.Popen([sys.executable, "-c", code])
+            self.addCleanup(straggler_b.wait)
+            self.addCleanup(_kill, [straggler_b.pid])
+            deadline = time.time() + 30
+            while time.time() < deadline and not os.path.exists(ready_path):
+                time.sleep(0.02)
+            self.assertTrue(os.path.exists(ready_path))
+
+            sigquits = []
+            previous_sigquit = signal.getsignal(signal.SIGQUIT)
+            signal.signal(signal.SIGQUIT, lambda signum, frame: sigquits.append(signum))
+            real_kill = http_server.kill_process_tree
+            events = []
+
+            def kill_or_sweep(parent_pid, *args, **kwargs):
+                if parent_pid == os.getpid():
+                    events.append("sweep")
+                    return
+                events.append("kill")
+                real_kill(parent_pid, *args, **kwargs)
+
+            def daemon_terminated():
+                dead = straggler_a.poll() is not None and straggler_b.poll() is not None
+                events.append(("daemon_term", "both_dead" if dead else "alive"))
+
+            daemon = _DaemonProc(
+                pid=424244, reap_secs=0.0, on_terminate=daemon_terminated
+            )
+            hold = 2.0
+            first_seen = {}
+
+            def held(procs):
+                now = time.monotonic()
+                return [
+                    p for p in procs if now < first_seen.setdefault(p.pid, now) + hold
+                ]
+
+            try:
+                with ExitStack() as stack:
+                    stack.enter_context(
+                        patch.object(
+                            http_server, "wait_for_schedulers_to_exit", lambda: None
+                        )
+                    )
+                    stack.enter_context(
+                        patch.object(http_server, "kill_process_tree", kill_or_sweep)
+                    )
+                    stack.enter_context(
+                        patch.object(process_mod, "_still_holding_resources", held)
+                    )
+                    started = time.monotonic()
+                    http_server._shutdown_schedulers_after_http_workers(
+                        router=MagicMock(),
+                        subprocess_watchdog=None,
+                        weight_cache_daemon_procs=[daemon],
+                    )
+                    elapsed = time.monotonic() - started
+            finally:
+                signal.signal(signal.SIGQUIT, previous_sigquit)
+            self.assertEqual(sigquits, [])
+            self.assertEqual(
+                events, ["kill", "kill", ("daemon_term", "both_dead"), "sweep"]
+            )
+            self.assertLess(elapsed, 2 * hold - 1.0)
+
+    def test_slow_sigkill_teardown_is_waited_for(self):
+        """A daemon whose GPU teardown takes 2s after SIGKILL is gone when
+        _terminate_weight_cache_daemons() returns."""
+        from sglang.srt.entrypoints import engine as engine_mod
+
+        daemon = _DaemonProc(pid=424242, reap_secs=2.0)
+        engine_mod.Engine._terminate_weight_cache_daemons([daemon])
+        self.assertFalse(daemon.is_alive(), "returned while the daemon was still dying")
+
+    def test_daemon_alive_after_the_sigkill_bound_is_logged(self):
+        """A daemon that outlives the SIGKILL bound is logged with its pid, and
+        the call still returns instead of raising."""
+        from sglang.srt.entrypoints import engine as engine_mod
+
+        daemon = _DaemonProc(pid=424243)
+        with self.assertLogs(engine_mod.logger, level="WARNING") as logs:
+            engine_mod.Engine._terminate_weight_cache_daemons([daemon])
+        self.assertIn("424243", "\n".join(logs.output))
+        self.assertIn("SIGKILL", "\n".join(logs.output))
 
 
 if __name__ == "__main__":

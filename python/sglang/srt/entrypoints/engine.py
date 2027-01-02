@@ -953,19 +953,30 @@ class Engine(EngineScoreMixin, EngineBase):
         for p in procs:
             if p.is_alive():
                 p.terminate()  # SIGTERM -> daemon cleanup handler runs
+        # One shared bound per signal: kill_process_tree waits 60s for a
+        # SIGKILLed child, GPU teardown can outlast 1s, and a live pid makes
+        # the next launch refuse the stale socket instead of cleaning it.
+        reap_timeout = 60.0
+        deadline = time.monotonic() + timeout
         for p in procs:
-            p.join(timeout=timeout)
+            p.join(timeout=max(0.0, deadline - time.monotonic()))
+        stragglers = [p for p in procs if p.is_alive()]
+        for p in stragglers:
+            logger.warning(
+                f"Weight cache daemon (pid={p.pid}) did not exit within "
+                f"{timeout}s of SIGTERM; sending SIGKILL."
+            )
+            p.kill()
+        deadline = time.monotonic() + reap_timeout
+        for p in stragglers:
+            p.join(timeout=max(0.0, deadline - time.monotonic()))
+        for p in stragglers:
             if p.is_alive():
                 logger.warning(
-                    f"Weight cache daemon (pid={p.pid}) did not exit within "
-                    f"{timeout}s of SIGTERM; sending SIGKILL."
+                    f"Weight cache daemon (pid={p.pid}) not reaped within "
+                    f"{reap_timeout}s of SIGKILL; its .sock/.ready files "
+                    f"may be left behind."
                 )
-                p.kill()
-                p.join(timeout=1.0)
-                if p.is_alive():
-                    logger.warning(
-                        f"Weight cache daemon (pid={p.pid}) still alive after SIGKILL."
-                    )
 
     @classmethod
     def _launch_scheduler_processes(
