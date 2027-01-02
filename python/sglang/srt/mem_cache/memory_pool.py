@@ -594,23 +594,63 @@ class ReqToTokenPool:
     def available_size(self):
         return len(self.free_slots)
 
-    def alloc(self, reqs: list[Req]) -> Optional[List[int]]:
-        # Indices of reqs that already have a req_pool_idx and will reuse
-        # their existing slot (e.g. chunked prefill continuing across chunks).
-        reusing = [i for i, r in enumerate(reqs) if r.kv.holds_kv]
-        assert all(reqs[i].kv.can_reuse_row for i in reusing), (
+    def _alloc_with_fresh(
+        self, reqs: list[Req], fresh_reqs: list[Req]
+    ) -> tuple[Optional[List[int]], List[int]]:
+        """Bind rows and return ``(all_rows, newly_allocated_rows)``."""
+        n = len(reqs)
+        if n == 0:
+            return [], []
+        if n == 1:
+            req = reqs[0]
+            if fresh_reqs:
+                select_index = self.alloc_rows(1)
+                if select_index is None:
+                    return None, []
+                req.kv.req_pool_idx = select_index[0]
+                rows = (
+                    select_index.copy()
+                    if self._on_alloc_rows is not None
+                    else select_index
+                )
+                return rows, select_index
+            assert req.kv.can_reuse_row, (
+                "a reused row must carry allocated KV or initialized recurrent state"
+            )
+            return [req.kv.req_pool_idx], []
+
+        need_size = len(fresh_reqs)
+        if need_size == n:
+            select_index = self.alloc_rows(n)
+            if select_index is None:
+                return None, []
+            for r, idx in zip(fresh_reqs, select_index):
+                r.kv.req_pool_idx = idx
+            rows = (
+                select_index.copy() if self._on_alloc_rows is not None else select_index
+            )
+            return rows, select_index
+
+        assert all(r.kv.can_reuse_row for r in reqs if r.kv.req_pool_idx is not None), (
             "a reused row must carry allocated KV or initialized recurrent state"
         )
-
-        select_index = self.alloc_rows(len(reqs) - len(reusing))
+        if need_size == 0:
+            return [r.kv.req_pool_idx for r in reqs], []
+        select_index = self.alloc_rows(need_size)
         if select_index is None:
-            return None
-        offset = 0
-        for r in reqs:
-            if not r.kv.holds_kv:
-                r.kv.req_pool_idx = select_index[offset]
-                offset += 1
-        return [r.kv.req_pool_idx for r in reqs]
+            return None, []
+        for r, idx in zip(fresh_reqs, select_index):
+            r.kv.req_pool_idx = idx
+        return [r.kv.req_pool_idx for r in reqs], select_index
+
+    def alloc(self, reqs: list[Req]) -> Optional[List[int]]:
+        if not reqs:
+            return []
+        fresh_reqs = [r for r in reqs if r.kv.req_pool_idx is None]
+        rows, _ = self._alloc_with_fresh(reqs, fresh_reqs)
+        return rows
+
+    _base_req_alloc = alloc
 
     def alloc_rows(self, need_size: int) -> Optional[List[int]]:
         """Take need_size rows and bump their generation, with no Req bound to
