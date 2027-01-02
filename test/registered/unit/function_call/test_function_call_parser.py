@@ -655,6 +655,42 @@ class TestPythonicDetector(unittest.TestCase):
         self.assertEqual(params["location"], "New York")
         self.assertEqual(params["unit"], "celsius")
 
+    def test_parse_streaming_brackets_inside_string_argument(self):
+        """Brackets in a quoted argument are text, not call structure.
+
+        A quoted "]" used to close the streaming bracket match early and
+        leak the call as normal text; a quoted "[" kept the completed
+        call buffered forever. Both must parse like the one-shot path.
+        """
+        cases = [
+            ('[search(query="a]b")]', "a]b"),
+            ('[search(query="a[b")]', "a[b"),
+            ("[search(query='a]b')]", "a]b"),
+            ('[search(query="a\\" ]b")]', 'a" ]b'),
+            ('[search(query="""a]b""")]', "a]b"),
+            ('[search(query="a[]b")]', "a[]b"),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                detector = PythonicDetector()
+                result = detector.parse_streaming_increment(text, self.tools)
+                self.assertEqual(result.normal_text, "")
+                self.assertEqual(len(result.calls), 1)
+                self.assertEqual(result.calls[0].name, "search")
+                params = json.loads(result.calls[0].parameters)
+                self.assertEqual(params["query"], expected)
+                self.assertEqual(detector._buffer, "")
+
+    def test_parse_streaming_bracket_in_string_split_across_chunks(self):
+        """A chunk boundary inside a quoted bracket must not emit early."""
+        detector = PythonicDetector()
+        result1 = detector.parse_streaming_increment('[search(query="a]', self.tools)
+        self.assertEqual(result1.calls, [])
+        result2 = detector.parse_streaming_increment('b")]', self.tools)
+        self.assertEqual(len(result2.calls), 1)
+        params = json.loads(result2.calls[0].parameters)
+        self.assertEqual(params["query"], "a]b")
+
     def test_parse_streaming_partial_tool_call(self):
         """Test parsing a partial tool call that spans multiple chunks."""
         # First chunk with opening bracket but no closing bracket
