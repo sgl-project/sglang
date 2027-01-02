@@ -81,6 +81,27 @@ def try_fused_qwen_qkv_epilogue(
     global _WARMED
     if torch.compiler.is_compiling():
         return None
+    if isinstance(img_q, torch.Tensor) and img_q.device.type == "npu":
+        from sglang.kernels.ops.diffusion.rope.qwen_qkv_epilogue_npu_triton import (
+            try_fused_qwen_qkv_epilogue_npu,
+        )
+
+        return try_fused_qwen_qkv_epilogue_npu(
+            img_q,
+            img_k,
+            img_v,
+            txt_q,
+            txt_k,
+            txt_v,
+            img_q_weight,
+            img_k_weight,
+            txt_q_weight,
+            txt_k_weight,
+            img_cache,
+            txt_cache,
+            img_eps,
+            txt_eps,
+        )
     if not (
         _qkv_tensor(img_q)
         and _qkv_tensor(img_k, img_q)
