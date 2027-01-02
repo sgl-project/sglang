@@ -148,6 +148,8 @@ _EXPORTS: dict[str, str] = {
     "can_use_rmsnorm_4096_bitexact": "norm.rmsnorm_4096_bitexact",
     "rmsnorm_4096_bitexact": "norm.rmsnorm_4096_bitexact",
     "residual_add_rmsnorm_4096_bitexact": "norm.rmsnorm_4096_bitexact",
+    "can_use_residual_add_rmsnorm_4096_npu": "norm.rmsnorm_4096_npu_triton",
+    "residual_add_rmsnorm_4096_npu": "norm.rmsnorm_4096_npu_triton",
     "can_use_wan_norm_silu_post": "norm.wan_norm_silu_post",
     "wan_norm_silu_post": "norm.wan_norm_silu_post",
     "can_use_wan_rmsnorm_silu": "norm.wan_rmsnorm_silu_triton",
@@ -210,12 +212,18 @@ _EXPORTS: dict[str, str] = {
     "fused_temb_table_slices": "modulate.wan_temb_table_slices_triton",
     # Rotary embeddings and the QK-norm chains fused around them
     "can_use_nomas_img_qk_norm_rope_bitexact": "rope.nomas_dit_qk_norm_rope_bitexact",
+    "can_use_nomas_img_qk_norm_rope_npu": "rope.nomas_dit_qk_norm_rope_npu_triton",
     "can_use_nomas_qkv_norm_rope_pack_bitexact": "rope.nomas_dit_qk_norm_rope_bitexact",
+    "can_use_nomas_qkv_norm_rope_pack_npu": "rope.nomas_dit_qk_norm_rope_npu_triton",
     "can_use_nomas_txt_qk_norm_bitexact": "rope.nomas_dit_qk_norm_rope_bitexact",
+    "can_use_nomas_txt_qk_norm_npu": "rope.nomas_dit_qk_norm_rope_npu_triton",
     "fused_nomas_qk_norm_mrope": "rope.nomas_qk_norm_mrope_triton",
     "nomas_img_qk_norm_rope_bitexact": "rope.nomas_dit_qk_norm_rope_bitexact",
+    "nomas_img_qk_norm_rope_npu": "rope.nomas_dit_qk_norm_rope_npu_triton",
     "nomas_qkv_norm_rope_pack_bitexact": "rope.nomas_dit_qk_norm_rope_bitexact",
+    "nomas_qkv_norm_rope_pack_npu": "rope.nomas_dit_qk_norm_rope_npu_triton",
     "nomas_txt_qk_norm_bitexact": "rope.nomas_dit_qk_norm_rope_bitexact",
+    "nomas_txt_qk_norm_npu": "rope.nomas_dit_qk_norm_rope_npu_triton",
     "try_fused_flux2_qkv_epilogue": "sglang.kernels.kda_kernels.flux2_qkv_epilogue_jit",
     "hunyuan_qkv_rope_pack": "rope.hunyuan_qkv_pack_triton",
     "fused_nomas_qk_norm_mrope_onepass": "rope.nomas_qk_norm_mrope_triton",
@@ -644,6 +652,30 @@ _register(
     KernelBackend.TRITON,
     spec.CUDA_SM90_PLUS,
     op="residual_add_rmsnorm_4096_bitexact",
+)
+_register(
+    "residual_add_rmsnorm_4096_npu",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.NPU}),
+    op="residual_add_rmsnorm_4096_npu",
+)
+_register(
+    "nomas_qkv_norm_rope_pack_npu",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.NPU}),
+    op="nomas_qkv_norm_rope_pack_npu",
+)
+_register(
+    "nomas_img_qk_norm_rope_npu",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.NPU}),
+    op="nomas_img_qk_norm_rope_npu",
+)
+_register(
+    "nomas_txt_qk_norm_npu",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.NPU}),
+    op="nomas_txt_qk_norm_npu",
 )
 _register("fused_ltx25_decoder_rope", KernelBackend.JIT, op="ltx25_decoder_rope")
 _register(

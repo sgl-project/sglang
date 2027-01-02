@@ -17,11 +17,17 @@ from torch.nn import functional as F
 from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
     can_use_nomas_img_qk_norm_rope_bitexact,
+    can_use_nomas_img_qk_norm_rope_npu,
     can_use_nomas_qkv_norm_rope_pack_bitexact,
+    can_use_nomas_qkv_norm_rope_pack_npu,
     can_use_nomas_txt_qk_norm_bitexact,
+    can_use_nomas_txt_qk_norm_npu,
     nomas_img_qk_norm_rope_bitexact,
+    nomas_img_qk_norm_rope_npu,
     nomas_qkv_norm_rope_pack_bitexact,
+    nomas_qkv_norm_rope_pack_npu,
     nomas_txt_qk_norm_bitexact,
+    nomas_txt_qk_norm_npu,
     tensors_equal,
 )
 from sglang.multimodal_gen.configs.models.dits.nomas import (
@@ -46,6 +52,9 @@ from sglang.multimodal_gen.runtime.loader.checkpoints.nomas import (
     NomasInt8Config,
     configure_nomas_int8,
     resolve_nomas_checkpoint_quantization,
+)
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    request_allows_lossless,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
@@ -73,6 +82,7 @@ from sglang.multimodal_gen.runtime.platforms import (
     current_platform,
 )
 from sglang.multimodal_gen.runtime.platforms.plugins import HookRegistry
+from sglang.multimodal_gen.runtime.utils.common import get_bool_env_var
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -81,6 +91,12 @@ _QKV_PACK_FUSION = BitExactFusionGate(
 )
 _IMG_QK_FUSION = BitExactFusionGate("Nomas DiT img QK norm+RoPE", per_signature=True)
 _TXT_QK_FUSION = BitExactFusionGate("Nomas DiT txt QK norm", per_signature=True)
+
+
+def _nomas_npu_lossless_fusions_enabled() -> bool:
+    return request_allows_lossless() and not get_bool_env_var(
+        "SGLANG_ENABLE_DETERMINISTIC_INFERENCE"
+    )
 
 
 def _has_forward_hooks(*modules: nn.Module) -> bool:
@@ -229,7 +245,109 @@ class NomasDoubleStreamBlock(nn.Module):
         vt = self.txt_attn_v(txt_h)[0].unflatten(-1, (self.heads, -1))
 
         cos, sin = rope
-        if _has_forward_hooks(self.txt_attn_q_norm, self.txt_attn_k_norm):
+        if qi.device.type == "npu":
+            if not _nomas_npu_lossless_fusions_enabled() or _has_forward_hooks(
+                self.txt_attn_q_norm, self.txt_attn_k_norm
+            ):
+                q, k, v = self._prepare_qkv_reference(qi, ki, vi, qt, kt, vt, rope)
+            elif (
+                self.info.sp_size == 1
+                and not _has_forward_hooks(self.img_attn_q_norm, self.img_attn_k_norm)
+                and self.img_attn_q_norm.eps
+                == self.img_attn_k_norm.eps
+                == self.txt_attn_q_norm.eps
+                == self.txt_attn_k_norm.eps
+                and can_use_nomas_qkv_norm_rope_pack_npu(
+                    qi,
+                    ki,
+                    vi,
+                    qt,
+                    kt,
+                    vt,
+                    self.img_attn_q_norm.weight,
+                    self.img_attn_k_norm.weight,
+                    self.txt_attn_q_norm.weight,
+                    self.txt_attn_k_norm.weight,
+                    cos,
+                    sin,
+                    eps=self.img_attn_q_norm.eps,
+                )
+            ):
+                q, k, v = nomas_qkv_norm_rope_pack_npu(
+                    qi,
+                    ki,
+                    vi,
+                    qt,
+                    kt,
+                    vt,
+                    self.img_attn_q_norm.weight,
+                    self.img_attn_k_norm.weight,
+                    self.txt_attn_q_norm.weight,
+                    self.txt_attn_k_norm.weight,
+                    cos,
+                    sin,
+                    eps=self.img_attn_q_norm.eps,
+                )
+            elif self.info.sp_size > 1:
+                if (
+                    not _has_forward_hooks(self.img_attn_q_norm, self.img_attn_k_norm)
+                    and vi.dtype == qi.dtype
+                    and self.img_attn_q_norm.eps == self.img_attn_k_norm.eps
+                    and can_use_nomas_img_qk_norm_rope_npu(
+                        qi,
+                        ki,
+                        self.img_attn_q_norm.weight,
+                        self.img_attn_k_norm.weight,
+                        cos,
+                        sin,
+                        eps=self.img_attn_q_norm.eps,
+                    )
+                ):
+                    qi, ki = nomas_img_qk_norm_rope_npu(
+                        qi,
+                        ki,
+                        self.img_attn_q_norm.weight,
+                        self.img_attn_k_norm.weight,
+                        cos,
+                        sin,
+                        eps=self.img_attn_q_norm.eps,
+                    )
+                else:
+                    qi = rms_norm_rotate(self.img_attn_q_norm, qi, rope, vi.dtype)
+                    ki = rms_norm_rotate(self.img_attn_k_norm, ki, rope, vi.dtype)
+                qi, ki, vi = ulysses_input_qkv(qi, ki, vi, self.info)
+
+                lo = self.info.sp_rank * self.attn_heads
+                hi = lo + self.attn_heads
+                qt, kt, vt = qt[:, :, lo:hi], kt[:, :, lo:hi], vt[:, :, lo:hi]
+                if (
+                    vt.dtype == qt.dtype
+                    and vt.device == qt.device
+                    and self.txt_attn_q_norm.eps == self.txt_attn_k_norm.eps
+                    and can_use_nomas_txt_qk_norm_npu(
+                        qt,
+                        kt,
+                        self.txt_attn_q_norm.weight,
+                        self.txt_attn_k_norm.weight,
+                        eps=self.txt_attn_q_norm.eps,
+                    )
+                ):
+                    qt, kt = nomas_txt_qk_norm_npu(
+                        qt,
+                        kt,
+                        self.txt_attn_q_norm.weight,
+                        self.txt_attn_k_norm.weight,
+                        eps=self.txt_attn_q_norm.eps,
+                    )
+                else:
+                    qt = self.txt_attn_q_norm(qt).to(vt)
+                    kt = self.txt_attn_k_norm(kt).to(vt)
+                q = torch.cat((qi, qt), 1)
+                k = torch.cat((ki, kt), 1)
+                v = torch.cat((vi, vt), 1)
+            else:
+                q, k, v = self._prepare_qkv_reference(qi, ki, vi, qt, kt, vt, rope)
+        elif _has_forward_hooks(self.txt_attn_q_norm, self.txt_attn_k_norm):
             # Text norm hooks must see all heads before the SP slice.
             q, k, v = self._prepare_qkv_reference(qi, ki, vi, qt, kt, vt, rope)
         elif (

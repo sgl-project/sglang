@@ -27,9 +27,11 @@ from sglang.kernels.ops.attention.flash_attention import (
 )
 from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
+    can_use_residual_add_rmsnorm_4096_npu,
     can_use_rmsnorm_4096_bitexact,
     can_use_rmsnorm_mean_square,
     residual_add_rmsnorm_4096_bitexact,
+    residual_add_rmsnorm_4096_npu,
     rmsnorm_4096_bitexact,
     rmsnorm_cast_before_weight_bitexact,
     rmsnorm_mean_square_bitexact,
@@ -46,6 +48,7 @@ from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
     VaeFastPathGate,
     register_vae_fast_path_gate,
 )
+from sglang.multimodal_gen.runtime.utils.common import get_bool_env_var
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -381,10 +384,31 @@ def _cached_paged_fa3_plan(
     )
 
 
+def _nomas_vae_npu_lossless_enabled(fast_path_gate: VaeFastPathGate | None) -> bool:
+    return (
+        fast_path_gate is not None
+        and fast_path_gate.enabled
+        and not get_bool_env_var("SGLANG_ENABLE_DETERMINISTIC_INFERENCE")
+    )
+
+
 def _residual_add_norm(
-    x: torch.Tensor, delta: torch.Tensor, norm: RMSNorm
+    x: torch.Tensor,
+    delta: torch.Tensor,
+    norm: RMSNorm,
+    *,
+    allow_npu_lossless: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute ``(res, norm(res))`` with ``res = x + delta``, fusing bit-exactly on SM90."""
+    """Compute ``(res, norm(res))`` with ``res = x + delta``, fusing on SM90 and Ascend NPU."""
+    if x.device.type == "npu":
+        if (
+            allow_npu_lossless
+            and not _has_forward_hooks(norm)
+            and can_use_residual_add_rmsnorm_4096_npu(x, delta, norm.weight, norm.eps)
+        ):
+            return residual_add_rmsnorm_4096_npu(x, delta, norm.weight, norm.eps)
+        res = x + delta
+        return res, norm(res)
     if not _has_forward_hooks(norm) and can_use_rmsnorm_4096_bitexact(
         x, norm.weight, norm.eps, delta
     ):
@@ -734,14 +758,23 @@ class DCAEVPixelUMMDecoder(nn.Module):
         )
         batch, _, frames, height, width = latent.shape
         grid = (frames, height * LATENT_TOKEN_GRID, width * LATENT_TOKEN_GRID)
-        fuse_layers = (
+        cuda_fuse_layers = (
             bool(self.layers)
             and nomas_ops.can_fuse(latent)
             and current_arch().is_sm(9, 0)
             and not any(_has_forward_hooks(layer) for layer in self.layers)
         )
+        npu_fuse_layers = (
+            bool(self.layers)
+            and latent.device.type == "npu"
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and _nomas_vae_npu_lossless_enabled(self._fast_path_gate)
+            and not any(_has_forward_hooks(layer) for layer in self.layers)
+        )
+        fuse_layers = cuda_fuse_layers or npu_fuse_layers
         hopper_fa3_allowed = (
-            fuse_layers
+            cuda_fuse_layers
             and self._fast_path_gate is not None
             and self._fast_path_gate.enabled
             and batch == 1
@@ -792,7 +825,10 @@ class DCAEVPixelUMMDecoder(nn.Module):
                     )
                     del normed
                     tokens, mlp_in = _residual_add_norm(
-                        tokens, attn_out, layer.post_attn_norm
+                        tokens,
+                        attn_out,
+                        layer.post_attn_norm,
+                        allow_npu_lossless=npu_fuse_layers,
                     )
                     del attn_out
                     mlp_out = layer.mlp(mlp_in)
@@ -802,7 +838,12 @@ class DCAEVPixelUMMDecoder(nn.Module):
                         if idx < last
                         else self.final_norm
                     )
-                    tokens, normed = _residual_add_norm(tokens, mlp_out, next_norm)
+                    tokens, normed = _residual_add_norm(
+                        tokens,
+                        mlp_out,
+                        next_norm,
+                        allow_npu_lossless=npu_fuse_layers,
+                    )
                     del mlp_out
                 tokens = normed
             else:
