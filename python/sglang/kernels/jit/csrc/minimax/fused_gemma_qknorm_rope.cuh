@@ -1,6 +1,7 @@
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
+#include <sgl_kernel/math.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
@@ -136,6 +137,142 @@ __global__ void fused_gemma_qknorm_rope_kernel(const __grid_constant__ FusedGemm
   return Trait::forward(params);
 }
 
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+struct FusedGemmaQKNormV256Params {
+  bf16_t* __restrict__ qkv;
+  const bf16_t* __restrict__ weight[kMaxGroups];
+  uint32_t group_offset[kMaxGroups];
+  uint32_t group_count[kMaxGroups];
+  uint32_t num_groups;
+  device::math::fast_mod_div_u32_t total_heads_div{1u};
+  fp8_e4m3_t* __restrict__ fp8_out[kMaxGroups];
+  int64_t fp8_token_stride[kMaxGroups];
+  const float* __restrict__ cos_sin_cache;
+  const void* __restrict__ positions;
+  uint32_t total_jobs;
+  int64_t token_stride;
+  float eps;
+};
+
+// Blackwell 256-bit vectorized path: 4 threads per 128-dim head, reading/writing
+// 16B (rope half 0) + 16B (rope half 1) + 32B (LDG.E.256 / STG.E.256 pass-through),
+// 32B cos/sin vectors, 4-lane sub-warp reduction, and fast_mod_div_u32_t.
+template <typename PosT, int64_t kHeadDim, int64_t kRopeDim, bool kUsePDL>
+__global__ void __launch_bounds__(128)
+    fused_gemma_qknorm_rope_v256_kernel(const __grid_constant__ FusedGemmaQKNormV256Params params) {
+  using namespace device;
+  static_assert(kHeadDim == 128 && kRopeDim == 64, "kernel specialized for HEAD_DIM=128, ROTARY_DIM=64");
+  constexpr uint32_t kWorkerSize = 4u;
+  constexpr int kRopeElems = 8;   // 8 x 2B = 16B per thread (4 lanes = 32 elements)
+  constexpr int kPassElems = 16;  // 16 x 2B = 32B per thread (4 lanes = 64 elements)
+
+  const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t lane = tid % kWorkerSize;
+  const uint32_t work_id = tid / kWorkerSize;
+  if (work_id >= params.total_jobs) return;
+
+  const uint32_t token_id = work_id / params.total_heads_div;
+  const uint32_t grouped_head = work_id - token_id * static_cast<uint32_t>(params.total_heads_div);
+
+  uint32_t g = 0, base = 0;
+  for (uint32_t i = 0; i < params.num_groups; ++i) {
+    const uint32_t cnt = params.group_count[i];
+    if (grouped_head < base + cnt) {
+      g = i;
+      break;
+    }
+    base += cnt;
+  }
+  const uint32_t local_head = grouped_head - base;
+  const uint32_t head_id = params.group_offset[g] + local_head;
+  const bf16_t* weight = params.weight[g];
+  bf16_t* input =
+      params.qkv + static_cast<int64_t>(token_id) * params.token_stride + static_cast<int64_t>(head_id) * kHeadDim;
+
+  using RopeVec = AlignedVector<bf16_t, kRopeElems>;
+  using PassVec = AlignedVector<bf16_t, kPassElems>;
+  using CosVec = AlignedVector<float, kRopeElems>;
+
+  // Prefetch static norm weights and rope index before PDL wait.
+  RopeVec w0v, w1v;
+  PassVec w2v;
+  w0v.load(weight, lane);
+  w1v.load(weight + 32, lane);
+  w2v.load(weight + 64, lane);
+
+  const int64_t rope_idx = static_cast<int64_t>(__ldg(static_cast<const PosT*>(params.positions) + token_id));
+  const float* cs = params.cos_sin_cache + rope_idx * kRopeDim;
+  CosVec cosv, sinv;
+  cosv.load(cs, lane);
+  sinv.load(cs + 32, lane);
+
+  PDLWaitPrimary<kUsePDL>();
+
+  RopeVec i0v, i1v;
+  PassVec i2v;
+  i0v.load(input, lane);
+  i1v.load(input + 32, lane);
+  i2v.load(input + 64, lane);
+
+  float ss = 0.0f;
+  float f0[kRopeElems], f1[kRopeElems], f2[kPassElems];
+#pragma unroll
+  for (int i = 0; i < kRopeElems; ++i) {
+    f0[i] = cast<float>(i0v[i]);
+    f1[i] = cast<float>(i1v[i]);
+    ss += f0[i] * f0[i] + f1[i] * f1[i];
+  }
+#pragma unroll
+  for (int i = 0; i < kPassElems; ++i) {
+    f2[i] = cast<float>(i2v[i]);
+    ss += f2[i] * f2[i];
+  }
+  ss = warp::reduce_sum<kWorkerSize>(ss);
+  const float inv_rms = rsqrtf(ss / static_cast<float>(kHeadDim) + params.eps);
+
+  RopeVec o0v, o1v;
+  PassVec o2v;
+#pragma unroll
+  for (int i = 0; i < kRopeElems; ++i) {
+    const float n0 = f0[i] * inv_rms * (1.0f + cast<float>(w0v[i]));
+    const float n1 = f1[i] * inv_rms * (1.0f + cast<float>(w1v[i]));
+    o0v[i] = cast<bf16_t>(n0 * cosv[i] - n1 * sinv[i]);
+    o1v[i] = cast<bf16_t>(n1 * cosv[i] + n0 * sinv[i]);
+  }
+#pragma unroll
+  for (int i = 0; i < kPassElems; ++i) {
+    const float n2 = f2[i] * inv_rms * (1.0f + cast<float>(w2v[i]));
+    o2v[i] = cast<bf16_t>(n2);
+  }
+
+  PDLTriggerSecondary<kUsePDL>();
+
+  o0v.store(input, lane);
+  o1v.store(input + 32, lane);
+  o2v.store(input + 64, lane);
+
+  fp8_e4m3_t* fp8 = params.fp8_out[g];
+  if (fp8 != nullptr) {
+    fp8_e4m3_t* out =
+        fp8 + static_cast<int64_t>(token_id) * params.fp8_token_stride[g] + static_cast<int64_t>(local_head) * kHeadDim;
+    AlignedVector<fp8_e4m3_t, kRopeElems> fp0, fp1;
+    AlignedVector<fp8_e4m3_t, kPassElems> fp2;
+#pragma unroll
+    for (int i = 0; i < kRopeElems; ++i) {
+      fp0[i] = cast<fp8_e4m3_t>(o0v[i]);
+      fp1[i] = cast<fp8_e4m3_t>(o1v[i]);
+    }
+#pragma unroll
+    for (int i = 0; i < kPassElems; ++i) {
+      fp2[i] = cast<fp8_e4m3_t>(o2v[i]);
+    }
+    fp0.store(out, lane);
+    fp1.store(out + 32, lane);
+    fp2.store(out + 64, lane);
+  }
+}
+#endif
+
 // Multi-group fused GemmaRMSNorm + partial NeoX RoPE, in place over `qkv`.
 //
 // Up to kMaxGroups norm groups are passed as (weight, head offset, head count)
@@ -230,6 +367,48 @@ void qknorm_rope_impl(
   const auto needed_threads = static_cast<int64_t>(params.num_tokens) * total_heads * device::kWarpThreads;
   RuntimeCheck(needed_threads < std::numeric_limits<uint32_t>::max());
   if (needed_threads == 0) return;
+
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+  if constexpr (HEAD_DIM == 128 && ROTARY_DIM == 64) {
+    const uint32_t total_jobs = params.num_tokens * total_heads;
+    bool aligned_v256 = (total_jobs >= 2048u) && (total_heads >= 1u) &&
+                        (reinterpret_cast<uintptr_t>(params.qkv) % 32u == 0u) && (params.token_stride % 16 == 0) &&
+                        (reinterpret_cast<uintptr_t>(params.cos_sin_cache) % 32u == 0u);
+    for (uint32_t i = 0; aligned_v256 && i < params.num_groups; ++i) {
+      if (reinterpret_cast<uintptr_t>(params.weight[i]) % 32u != 0u) {
+        aligned_v256 = false;
+      }
+      if (params.fp8_out[i] != nullptr &&
+          ((reinterpret_cast<uintptr_t>(params.fp8_out[i]) % 16u != 0u) || (params.fp8_token_stride[i] % 16 != 0))) {
+        aligned_v256 = false;
+      }
+    }
+    if (aligned_v256) {
+      FusedGemmaQKNormV256Params v256_params{};
+      v256_params.qkv = params.qkv;
+      for (int i = 0; i < kMaxGroups; ++i) {
+        v256_params.weight[i] = params.weight[i];
+        v256_params.group_offset[i] = params.group_offset[i];
+        v256_params.group_count[i] = params.group_count[i];
+        v256_params.fp8_out[i] = params.fp8_out[i];
+        v256_params.fp8_token_stride[i] = params.fp8_token_stride[i];
+      }
+      v256_params.num_groups = params.num_groups;
+      v256_params.total_heads_div = device::math::fast_mod_div_u32_t(total_heads);
+      v256_params.cos_sin_cache = params.cos_sin_cache;
+      v256_params.positions = params.positions;
+      v256_params.total_jobs = total_jobs;
+      v256_params.token_stride = params.token_stride;
+      v256_params.eps = params.eps;
+      constexpr uint32_t kV256BlockSize = 128u;
+      const uint32_t num_blocks_v256 = div_ceil(total_jobs * 4u, kV256BlockSize);
+      LaunchKernel(num_blocks_v256, kV256BlockSize, device.unwrap())
+          .enable_pdl(kUsePDL)(fused_gemma_qknorm_rope_v256_kernel<PosT, HEAD_DIM, ROTARY_DIM, kUsePDL>, v256_params);
+      return;
+    }
+  }
+#endif
+
   const uint32_t block_size = 256u;
   const uint32_t num_blocks = div_ceil(static_cast<uint32_t>(needed_threads), block_size);
   LaunchKernel(num_blocks, block_size, device.unwrap())  //
