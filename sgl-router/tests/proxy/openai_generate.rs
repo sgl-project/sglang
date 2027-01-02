@@ -8,12 +8,25 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
 use serde_json::{json, Value};
-use sgl_router::discovery::WorkerMode;
-use sgl_router::state::kv_events::HashTree;
+use sgl_router::config::{AffinityConfig, CachePrefixProvider};
+use sgl_router::discovery::{ModelId, WorkerId, WorkerMode, WorkerSpec};
+use sgl_router::policies::factory::build_registry;
+use sgl_router::policies::PolicyRegistry;
+use sgl_router::policies_reorg::factory::build_resolver;
+use sgl_router::proxy::Proxy;
+use sgl_router::server::app::build_router;
+use sgl_router::server::app_context::{AppContext, ChatRouting};
+use sgl_router::state::kv_events::{
+    compute_block_hashes, HashTree, KvEventIndex, KvWorkerId, RadixTreePrefixProvider,
+};
+use sgl_router::tokenizer::prompt::request_tokens_for;
+use sgl_router::tokenizer::TokenizerRegistry;
+use sgl_router::workers::{EngineProfile, WireProtocol, WorkerRegistry};
+use std::sync::Arc;
 use std::time::Duration;
 use tower::ServiceExt;
 
-use crate::common::cache_aware_fixture::{openai_router, radix_router_with, MODEL};
+use crate::common::cache_aware_fixture::{config, openai_router, radix_router_with, MODEL};
 use crate::common::mock_worker::MockWorker;
 use crate::common::streaming::{collect_body, parse_sse_data};
 
@@ -167,10 +180,7 @@ fn strict_router(
         String,
         Option<sglang_processor::openai::OpenAiSettings>,
     )>,
-) -> (
-    std::sync::Arc<sgl_router::server::app_context::AppContext>,
-    Router,
-) {
+) -> (Arc<AppContext>, Router) {
     use sgl_router::discovery::{ModelId, WorkerId, WorkerSpec};
     use sgl_router::policies::factory::build_registry;
     use sgl_router::proxy::Proxy;
@@ -181,7 +191,7 @@ fn strict_router(
     use sgl_router::workers::{EngineProfile, WireProtocol, WorkerRegistry};
     use std::sync::Arc;
 
-    let mut cfg = crate::common::cache_aware_fixture::config();
+    let mut cfg = config();
     cfg.server.strict_openai_lowering = true;
     cfg.model.default_chat_template_kwargs = router_defaults.into_iter().collect();
     let registry = WorkerRegistry::default();
@@ -324,4 +334,318 @@ async fn pd_legs_both_get_the_lowered_body() {
         ),
         (json!(8997), json!(true))
     );
+}
+
+fn openai_retry_router(
+    first: &MockWorker,
+    second: &MockWorker,
+    reorg: bool,
+) -> (Router, Arc<AppContext>) {
+    let mut cfg = config();
+    cfg.proxy.initial_backoff_ms = 1;
+    cfg.model.cache_aware.as_mut().unwrap().prefix_provider = CachePrefixProvider::RadixTree;
+    cfg.model.affinity = Some(AffinityConfig {
+        cache_affinity_min_matched_tokens: Some(0),
+        cache_candidate_min_workers: 1,
+        cache_candidate_ratio: 1.0,
+        cache_candidate_max_workers: 1,
+        ..Default::default()
+    });
+    let tokenizers = Arc::new(TokenizerRegistry::load_from_config(&cfg).unwrap());
+    let state = KvEventIndex::new();
+    let oracle = state.block_size_oracle();
+    oracle.try_set(1).unwrap();
+    let worker_key = KvWorkerId::new(first.url.clone(), 0);
+    let chat_body = json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}]});
+    for ids in [
+        tokenizers.encode_prompt(MODEL, "hi").unwrap(),
+        request_tokens_for(&tokenizers, &ModelId(MODEL.into()), &chat_body)
+            .unwrap()
+            .ids,
+    ] {
+        let hashes = compute_block_hashes(&ids, 1);
+        assert!(!hashes.is_empty());
+        state.tree().insert(&worker_key, None, &hashes);
+    }
+
+    let registry = WorkerRegistry::default();
+    for worker in [first, second] {
+        let spec = WorkerSpec {
+            id: WorkerId(worker.url.clone()),
+            url: worker.url.clone(),
+            mode: WorkerMode::Plain,
+            model_ids: vec![ModelId(MODEL.into())],
+            ..Default::default()
+        };
+        let profile = EngineProfile {
+            openai: Some(Arc::default()),
+            ..WireProtocol::default().into()
+        };
+        registry.add_with_cb(spec, None, profile).unwrap();
+    }
+
+    let policies = if reorg {
+        PolicyRegistry::default()
+    } else {
+        build_registry(&cfg, state.tree(), Arc::clone(&oracle)).unwrap()
+    };
+    let mut ctx = AppContext::new(
+        cfg.clone(),
+        tokenizers,
+        Arc::new(Proxy::new(Duration::from_secs(5)).unwrap()),
+        Arc::new(registry),
+        Arc::new(policies),
+    );
+    if reorg {
+        let (resolver, _) = build_resolver(&cfg.model, &state, None).unwrap();
+        ctx.chat_routing = ChatRouting::Reorg([(ModelId(MODEL.into()), resolver)].into());
+    }
+    ctx.radix_tree_prefix_provider = Some(RadixTreePrefixProvider::new(
+        state.tree(),
+        Arc::clone(&oracle),
+    ));
+    ctx.block_size_oracle = oracle;
+    let ctx = Arc::new(ctx);
+    (build_router(ctx.clone()), ctx)
+}
+
+fn hit(worker: &MockWorker) -> bool {
+    worker.captured.lock().unwrap().last_body.is_some()
+}
+
+fn retries(ctx: &AppContext) -> u64 {
+    let prefix = format!(r#"sgl_router_retries_total{{model_id="{MODEL}"}} "#);
+    ctx.metrics
+        .render()
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .map_or(0, |count| count.parse().unwrap())
+}
+
+fn assert_openai_ok(uri: &str, stream: bool, body: &[u8], expected_choices: &[&str], label: &str) {
+    let is_chat = uri == "/v1/chat/completions";
+    if !stream {
+        let response: Value = serde_json::from_slice(body).unwrap();
+        let object = if is_chat {
+            "chat.completion"
+        } else {
+            "text_completion"
+        };
+        assert_eq!(response["object"], object, "{label}");
+        let choices = response["choices"].as_array().unwrap();
+        assert_eq!(choices.len(), expected_choices.len(), "{label}");
+        for (choice, expected) in choices.iter().zip(expected_choices) {
+            let text = if is_chat {
+                choice["message"]["content"].as_str()
+            } else {
+                choice["text"].as_str()
+            };
+            assert_eq!(text, Some(*expected), "{label}");
+        }
+        return;
+    }
+    let object = if is_chat {
+        "chat.completion.chunk"
+    } else {
+        "text_completion"
+    };
+    let events = parse_sse_data(body);
+    assert_eq!(events.last().map(String::as_str), Some("[DONE]"), "{label}");
+    let mut text = String::new();
+    for event in &events[..events.len() - 1] {
+        let chunk: Value = serde_json::from_str(event).unwrap();
+        assert_eq!(chunk["object"], object, "{label}");
+        let delta = if is_chat {
+            chunk["choices"][0]["delta"]["content"].as_str()
+        } else {
+            chunk["choices"][0]["text"].as_str()
+        };
+        if let Some(delta) = delta {
+            text.push_str(delta);
+        }
+    }
+    assert_eq!(text, expected_choices[0], "{label}");
+}
+
+/// Pre-response 5xx/429 errors inside HTTP 200 lowered `/generate` attempts retry
+/// with OpenAI conversion intact; upstream 4xx other than 429 and mid-stream errors do not.
+#[tokio::test]
+async fn pre_response_errors_from_lowered_generate_retry_with_openai_conversion() {
+    enum WorkerReply {
+        Stream(Vec<&'static str>),
+        Json(StatusCode, Value),
+    }
+    enum Outcome {
+        Retried(&'static [&'static str]),
+        NoRetry(StatusCode),
+        MidStreamError(u64),
+    }
+
+    let ok_stream = vec![
+        "data: {\"text\":\"o\",\"meta_info\":{\"id\":\"r\",\"finish_reason\":null}}\n\n",
+        "data: {\"text\":\"ok\",\"meta_info\":{\"id\":\"r\",\"finish_reason\":{\"type\":\"stop\"}}}\n\n",
+        "data: [DONE]\n\n",
+    ];
+    let completions = "/v1/completions";
+    let chat = "/v1/chat/completions";
+    let completion_req = |stream| json!({"model": MODEL, "prompt": "hi", "stream": stream});
+    let chat_req = |stream| {
+        json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": stream,
+        })
+    };
+
+    for reorg in [false, true] {
+        let cases = [
+            (
+                "sse_early_500",
+                completions,
+                completion_req(true),
+                WorkerReply::Stream(vec![
+                    "data: {\"error\":{\"message\":\"boom\",\"code\":500,\"retryable\":true}}\n\n",
+                    "data: [DONE]\n\n",
+                ]),
+                None,
+                Outcome::Retried(&["ok"]),
+            ),
+            (
+                "sse_early_503",
+                chat,
+                chat_req(true),
+                WorkerReply::Stream(vec![
+                    "data: {\"error\":{\"message\":\"busy\",\"code\":503}}\n\n",
+                    "data: [DONE]\n\n",
+                ]),
+                None,
+                Outcome::Retried(&["ok"]),
+            ),
+            (
+                "unary_200_error_503",
+                chat,
+                chat_req(false),
+                WorkerReply::Json(
+                    StatusCode::OK,
+                    json!({"error": {"message": "busy", "code": 503}}),
+                ),
+                None,
+                Outcome::Retried(&["ok"]),
+            ),
+            (
+                "unary_batch_item_503_retries",
+                completions,
+                json!({"model": MODEL, "prompt": "hi", "n": 2, "stream": false}),
+                WorkerReply::Json(
+                    StatusCode::OK,
+                    json!([
+                        {"text": "ok", "meta_info": {"id": "r"}},
+                        {"error": {"message": "busy", "code": 503}, "index": 1}
+                    ]),
+                ),
+                Some(json!([
+                    {"text": "ok", "meta_info": {"id": "r", "finish_reason": {"type": "stop"}}},
+                    {"text": "second", "meta_info": {"id": "r", "finish_reason": {"type": "stop"}}}
+                ])),
+                Outcome::Retried(&["ok", "second"]),
+            ),
+            (
+                "unary_200_missing_text",
+                completions,
+                completion_req(false),
+                WorkerReply::Json(StatusCode::OK, json!({})),
+                None,
+                Outcome::Retried(&["ok"]),
+            ),
+            (
+                "unary_503_without_code",
+                completions,
+                completion_req(false),
+                WorkerReply::Json(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error": {"message": "the encoder returned no embeddings"}}),
+                ),
+                None,
+                Outcome::Retried(&["ok"]),
+            ),
+            (
+                "unary_200_error_400",
+                completions,
+                completion_req(false),
+                WorkerReply::Json(
+                    StatusCode::OK,
+                    json!({"error": {"message": "bad prompt", "code": 400}}),
+                ),
+                None,
+                Outcome::NoRetry(StatusCode::BAD_REQUEST),
+            ),
+            (
+                "upstream_400_with_503_body_does_not_retry",
+                completions,
+                completion_req(false),
+                WorkerReply::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": {"message": "bad prompt", "code": 503}}),
+                ),
+                None,
+                Outcome::NoRetry(StatusCode::SERVICE_UNAVAILABLE),
+            ),
+            (
+                "sse_mid_stream_503",
+                completions,
+                completion_req(true),
+                WorkerReply::Stream(vec![
+                    "data: {\"text\":\"hi\",\"meta_info\":{\"id\":\"r\",\"finish_reason\":null}}\n\n",
+                    "data: {\"error\":{\"message\":\"busy\",\"code\":503}}\n\n",
+                    "data: [DONE]\n\n",
+                ]),
+                None,
+                Outcome::MidStreamError(503),
+            ),
+        ];
+
+        for (name, uri, req, reply, w2_json, expected) in cases {
+            let label = format!("reorg={reorg}, case={name}");
+            let stream = req["stream"].as_bool().unwrap_or(false);
+            let w1 = match reply {
+                WorkerReply::Stream(frames) => MockWorker::start(frames).await,
+                WorkerReply::Json(status, body) => {
+                    MockWorker::start_returning_error(status, body).await
+                }
+            };
+            let w2 = match w2_json {
+                Some(body) => MockWorker::start_returning_error(StatusCode::OK, body).await,
+                None => MockWorker::start(ok_stream.clone()).await,
+            };
+            let (app, ctx) = openai_retry_router(&w1, &w2, reorg);
+            let (status, body) = post(&app, uri, req).await;
+            assert!(hit(&w1), "{label}: first worker was not selected");
+
+            match expected {
+                Outcome::Retried(expected_choices) => {
+                    assert!(hit(&w2), "{label}: second worker was not tried");
+                    assert_eq!(retries(&ctx), 1, "{label}");
+                    assert_eq!(status, StatusCode::OK, "{label}");
+                    assert_openai_ok(uri, stream, &body, expected_choices, &label);
+                }
+                Outcome::NoRetry(expected_status) => {
+                    assert!(!hit(&w2), "{label}: request must not retry");
+                    assert_eq!(retries(&ctx), 0, "{label}");
+                    assert_eq!(status, expected_status, "{label}");
+                }
+                Outcome::MidStreamError(code) => {
+                    assert!(!hit(&w2), "{label}: mid-stream error must not retry");
+                    assert_eq!(retries(&ctx), 0, "{label}");
+                    assert_eq!(status, StatusCode::OK, "{label}");
+                    let events = parse_sse_data(&body);
+                    assert_eq!(events.len(), 3, "{label}: {events:?}");
+                    let first: Value = serde_json::from_str(&events[0]).unwrap();
+                    let error: Value = serde_json::from_str(&events[1]).unwrap();
+                    assert_eq!(first["choices"][0]["text"], "hi", "{label}");
+                    assert_eq!(error["error"]["code"], code, "{label}");
+                    assert_eq!(events[2], "[DONE]", "{label}");
+                }
+            }
+        }
+    }
 }

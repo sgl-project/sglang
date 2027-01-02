@@ -32,7 +32,7 @@ pub(super) async fn respond(
                 .and_then(Result::err)
                 .map(Responder::rejected)
         } else {
-            unary_reply(responder.take().expect("OpenAI responder"), &bytes)
+            unary_reply(responder, &bytes)
         };
         // A reply the OpenAI layer would not have made passes through as the engine sent it.
         return match reply {
@@ -41,9 +41,8 @@ pub(super) async fn respond(
         };
     }
 
-    let mut responder = responder.take().expect("OpenAI responder");
     // Python answers only once the first OpenAI chunk exists, so an early
-    // error is still an error status.
+    // error is still an error status and leaves the responder for a retry.
     let mut frames = Box::pin(sse_data(body).fuse());
     let mut first = Vec::new();
     let mut failed = None;
@@ -52,12 +51,16 @@ pub(super) async fn respond(
         match frames.next().await {
             None => break,
             Some(Err(error)) => failed = Some(error),
-            Some(Ok(data)) => match stream_data(&mut responder, &data) {
-                Ok(events) => (first, last) = (events, data),
-                Err(reply) => return json_response(reply),
-            },
+            Some(Ok(data)) => {
+                let active = responder.as_mut().expect("OpenAI responder");
+                match stream_data(active, &data) {
+                    Ok(events) => (first, last) = (events, data),
+                    Err(reply) => return json_response(reply),
+                }
+            }
         }
     }
+    let responder = responder.take().expect("OpenAI responder");
     // The pump's terminal error still ends the converted stream as an error.
     let pending = after(frames, responder, &last);
     let rest = stream::unfold(pending, |pending| async move {
@@ -97,7 +100,7 @@ fn generate_result(
     }
 }
 
-fn unary_reply(responder: Responder, bytes: &[u8]) -> Option<Reply> {
+fn unary_reply(responder: &mut Option<Responder>, bytes: &[u8]) -> Option<Reply> {
     let items = match serde_json::from_slice(bytes).ok()? {
         Value::Array(items) => items,
         item => vec![item],
@@ -112,7 +115,13 @@ fn unary_reply(responder: Responder, bytes: &[u8]) -> Option<Reply> {
         .map(generate_result)
         .collect::<Result<Vec<_>, _>>()
         .ok()?;
-    responder.unary(output)
+    if output.iter().any(Result::is_err) {
+        return output
+            .into_iter()
+            .find_map(Result::err)
+            .map(Responder::rejected);
+    }
+    responder.take().expect("OpenAI responder").unary(output)
 }
 
 fn stream_data(responder: &mut Responder, data: &[u8]) -> Result<Vec<String>, Reply> {
@@ -203,7 +212,9 @@ mod tests {
             (r#"{}"#, 500, "Internal server error: 'text'"),
             (r#"{"text":7}"#, 500, "Internal server error: 'text'"),
         ] {
-            let reply = unary_reply(responder(), body.as_bytes()).unwrap();
+            let mut slot = Some(responder());
+            let reply = unary_reply(&mut slot, body.as_bytes()).unwrap();
+            assert!(slot.is_some());
             assert_eq!(reply.status, status);
             let body: Value = serde_json::from_str(&reply.body).unwrap();
             assert_eq!(body["message"], message);
