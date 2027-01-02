@@ -2122,7 +2122,10 @@ class Magi2ModalityLinear(nn.Module):
         qx: torch.Tensor,
         xs: torch.Tensor,
         modality_ids: torch.Tensor | None = None,
+        *,
+        x_bf16: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        del x_bf16
         lead = qx.shape[:-1]
         rows = math.prod(lead)
         self._validate_linear_inputs(rows, qx.shape[-1], modality_ids)

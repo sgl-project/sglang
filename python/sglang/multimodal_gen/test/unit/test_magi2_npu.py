@@ -243,3 +243,44 @@ def test_modality_linear_forward_prequant_npu_mxfp8_slices_runs():
     assert torch.equal(out[:2], torch.full((2, 16), 1.0, dtype=torch.bfloat16))
     assert torch.equal(out[2:4], torch.full((2, 16), 3.0, dtype=torch.bfloat16))
     assert torch.equal(out[4:], torch.full((1, 16), 2.0, dtype=torch.bfloat16))
+
+
+def test_modality_linear_with_lora_forwards_npu_mxfp8():
+    from sglang.multimodal_gen.runtime.layers.lora.linear import wrap_with_lora_layer
+    from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
+        Magi2ModalityLinear,
+    )
+
+    layer = Magi2ModalityLinear(in_features=64, out_features=16, num_modality=3)
+
+    class _ConstLinear(nn.Module):
+        def __init__(self, value: float):
+            super().__init__()
+            self.value = value
+
+        def forward(self, pair):
+            qx, _ = pair
+            return torch.full((qx.shape[0], 16), self.value, dtype=torch.bfloat16)
+
+    layer._npu_quant_scheme = "mxfp8"
+    layer._npu_quant_linears.extend(_ConstLinear(float(i + 1)) for i in range(3))
+
+    wrapped = wrap_with_lora_layer(layer, lora_rank=4, lora_alpha=4)
+    x = torch.ones((5, 64), dtype=torch.bfloat16)
+    qx = torch.zeros((5, 64), dtype=torch.uint8)
+    xs = torch.zeros((5, 2), dtype=torch.uint8)
+    ids = torch.tensor([0, 0, 2, 2, 1], dtype=torch.int64)
+
+    assert wrapped._can_run_npu_mxfp8(x) is False
+    base_out = layer.forward_prequant_npu_mxfp8(qx, xs, ids)
+    assert torch.equal(wrapped.forward_prequant_npu_mxfp8(qx, xs, ids), base_out)
+
+    lora_a = torch.full((4, 64), 0.25, dtype=torch.bfloat16)
+    lora_b = torch.full((3 * 16, 4), 0.5, dtype=torch.bfloat16)
+    wrapped.set_lora_weights(lora_a, lora_b, merge_weights=False, clear_existing=True)
+    with pytest.raises(RuntimeError, match="requires x_bf16"):
+        wrapped.forward_prequant_npu_mxfp8(qx, xs, ids)
+
+    lora_out = wrapped.forward_prequant_npu_mxfp8(qx, xs, ids, x_bf16=x)
+    # Each output element gets x (64*1) @ A^T (4*0.25=16) @ B^T (4*0.5=2) = 32.0
+    assert torch.allclose(lora_out, base_out + 32.0)

@@ -4253,7 +4253,9 @@ class _MoE(nn.Module):
             x_q, x_s = npu_quant_ops.dynamic_mx_quant(
                 x_in.contiguous(), dst_type=torch.float8_e4m3fn
             )
-            split = self.split_linear.forward_prequant_npu_mxfp8(x_q, x_s, ids)
+            split = self.split_linear.forward_prequant_npu_mxfp8(
+                x_q, x_s, ids, x_bf16=x_in
+            )
         else:
             split = self.split_linear(x, ids)
         # Preserve the reference expert GEMM shapes and accumulation order.
@@ -4279,7 +4281,7 @@ class _MoE(nn.Module):
                 )
             elif share_npu_mxfp8:
                 sh_up = self.shared_gate_up_proj.forward_prequant_npu_mxfp8(
-                    x_q, x_s, ids
+                    x_q, x_s, ids, x_bf16=x_in
                 )
             else:
                 sh_up = self.shared_gate_up_proj(x, ids)
@@ -4292,7 +4294,7 @@ class _MoE(nn.Module):
                 )
             elif share_npu_mxfp8:
                 mod_up = self.modality_gate_up_proj.forward_prequant_npu_mxfp8(
-                    x_q, x_s, ids
+                    x_q, x_s, ids, x_bf16=x_in
                 )
             else:
                 mod_up = self.modality_gate_up_proj(x, ids)
