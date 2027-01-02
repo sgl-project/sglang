@@ -53,6 +53,7 @@ import zmq.asyncio
 from pydantic import Discriminator, PlainValidator, StrictInt, Tag
 
 from sglang.srt.beam_search.types import BeamSearchSequence, PackedBeamOutput
+from sglang.srt.disaggregation.encoder.handoff import EncoderHandoffItem
 from sglang.srt.environ import envs
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.embed_types import PositionalEmbeds
@@ -450,9 +451,9 @@ class GenerateReqInput:
     # Snapshot of encoder URLs at the time tokenizer-side computed
     # ``num_items_assigned``.
     encoder_urls: Optional[List[str]] = None
-    # The encoder an external router selected. Only the Rust server's private
-    # listener consumes it; this ingress dispatches to encoders itself.
-    encoder_handoff: Optional[dict] = None
+    # External router handoff descriptor (legacy {encoder_url, parts} or
+    # selective {items: [...]}); accepted by both Python and Rust frontends.
+    encoder_handoff: Optional[Union[dict, str]] = None
 
     # Multimodal tiling controls (extensions)
     max_dynamic_patch: Optional[int] = None
@@ -573,9 +574,15 @@ class GenerateReqInput:
     def _validate_inputs(self):
         """Validate that the input configuration is valid."""
         if self.encoder_handoff is not None:
-            raise ValueError(
-                "encoder_handoff requires the private SGLANG_RUST_SERVER listener"
-            )
+            if (
+                self.input_ids is None
+                or self.text is not None
+                or self.input_embeds is not None
+                or self.contains_mm_input()
+            ):
+                raise ValueError(
+                    "encoder_handoff requires one tokenized prompt, n=1 and no raw media"
+                )
         if (
             self.text is None and self.input_ids is None and self.input_embeds is None
         ) or (
@@ -752,6 +759,10 @@ class GenerateReqInput:
 
     def _normalize_batch_inputs(self):
         """Normalize inputs for a batch of examples, including parallel sampling expansion."""
+        if self.encoder_handoff is not None:
+            raise ValueError(
+                "encoder_handoff requires one tokenized prompt, n=1 and no raw media"
+            )
         if self.token_ids_logprob_rows is not None:
             raise ValueError(
                 "token_ids_logprob_rows scores one input_ids sequence per request."
@@ -1435,6 +1446,7 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Append fields to preserve positional IPC compatibility with the Rust frontend.
     decision_layout: Optional[List[int]] = None
     initial_reasoning_state: Optional[InitialReasoningStateType] = None
+    encoder_handoff_items: Optional[List[EncoderHandoffItem]] = None
 
     def encode_ipc_fields(self):
         self.mm_inputs = encode_object_fields(self.mm_inputs)

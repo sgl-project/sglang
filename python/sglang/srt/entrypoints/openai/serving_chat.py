@@ -51,6 +51,7 @@ _CHAT_TEMPLATE_CLIENT_ERRORS: tuple[type[BaseException], ...] = (
 from fastapi.responses import Response, StreamingResponse
 from jsonschema import Draft202012Validator, SchemaError
 
+from sglang.srt.disaggregation.encoder.handoff import AbortHTTPException
 from sglang.srt.entrypoints.openai import (
     chat_encoding,
     chat_encoding_adapters,
@@ -4393,18 +4394,28 @@ class OpenAIServingChat(OpenAIServingBase):
                     # /abort_request or session lifecycle cleanup) falls through
                     # to the normal chunk path, matching the non-stream behavior
                     # in tokenizer_manager._handle_abort_finish_reason.
-                    if finish_reason_type == "abort" and isinstance(
-                        finish_reason.get("status_code"), HTTPStatus
+                    if finish_reason_type == "abort" and (
+                        isinstance(finish_reason.get("status_code"), int)
+                        and not isinstance(finish_reason.get("status_code"), bool)
                     ):
+                        status_val = int(finish_reason["status_code"])
+                        if not stream_started and status_val == HTTPStatus.CONFLICT:
+                            raise AbortHTTPException(
+                                status_code=status_val,
+                                detail=finish_reason.get(
+                                    "message", "Generation aborted."
+                                ),
+                                err_type=finish_reason.get("err_type"),
+                            )
                         wire.check_abort(finish_reason, stream_started=stream_started)
                         if wire.errors_end_choices:
                             finish_reasons[index] = finish_reason
                             interrupted = True
                             break
-                        code = finish_reason["status_code"]
+                        code = HTTPStatus(status_val)
                         error = self.create_streaming_error_response(
                             finish_reason.get("message", "Generation aborted."),
-                            code.name,
+                            finish_reason.get("err_type") or code.name,
                             code.value,
                         )
                         yield f"data: {error}\n\n"
@@ -5074,6 +5085,7 @@ class OpenAIServingChat(OpenAIServingBase):
         err_type: str = "BadRequestError",
         status_code: int = 400,
         param: Optional[str] = None,
+        extra_fields: Optional[Dict[str, Any]] = None,
     ) -> ORJSONResponse:
         """An error in the shape of this handler's wire."""
         error = ErrorResponse(
@@ -5085,7 +5097,15 @@ class OpenAIServingChat(OpenAIServingBase):
         )
         body = self.chat_wire.error_body(error)
         if body is None:
-            return super().create_error_response(message, err_type, status_code, param)
+            return super().create_error_response(
+                message,
+                err_type,
+                status_code,
+                param,
+                extra_fields=extra_fields,
+            )
+        if extra_fields:
+            body = {**body, **extra_fields}
         return ORJSONResponse(content=body, status_code=status_code)
 
     def _process_tool_call_id(

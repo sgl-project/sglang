@@ -1354,6 +1354,7 @@ async def execute_encode_pipeline(
                 embedding_size=nbytes,
                 embedding_len=embedding_len,
                 embedding_dim=embedding_dim,
+                shapes=[[embedding_len, embedding_dim]],
             )
             content = request
         else:
