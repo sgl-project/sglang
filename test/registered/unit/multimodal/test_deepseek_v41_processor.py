@@ -200,10 +200,15 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
             with self.subTest(names=names, tools=bool(tools)):
                 ids, images = self._prompt(content, tools)
                 self.assertEqual(ids.count(self.image_token_id), len(names))
-                with patch.object(
-                    asyncio, "to_thread", wraps=asyncio.to_thread
-                ) as to_thread:
+                original = ids.copy()
+                with (
+                    patch.object(self.tokenizer, "decode", side_effect=AssertionError),
+                    patch.object(
+                        asyncio, "to_thread", wraps=asyncio.to_thread
+                    ) as to_thread,
+                ):
                     output = self._process(ids, images)
+                self.assertEqual(ids, original)
                 self.assertEqual(to_thread.call_count, 1)
                 expected_ids, expected_offsets, expected_grids = [], [], []
                 expanded = iter(self._expanded(name) for name in names)
@@ -382,7 +387,7 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
         def fail_if_called(*args, **kwargs):
             raise AssertionError("cache-off path must not enter artifact caching")
 
-        self.processor._process_cached_images = fail_if_called
+        self.processor.prepare_media_artifacts = fail_if_called
         output = self._process(ids, images)
         self.assertEqual(len(output.mm_items), 1)
         self.assertEqual(output.mm_items[0].feature.dtype, torch.bfloat16)

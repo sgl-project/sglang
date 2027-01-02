@@ -23,7 +23,6 @@ from sglang.srt.multimodal.cache.identity import next_uncached_identity
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     GPU_PLAN_KEY,
     PACKED_PATCHES_KEY,
-    image_token_types,
     num_image_tokens,
     patchify_image,
     patchify_image_rust,
@@ -40,6 +39,7 @@ from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
     MultimodalSpecialTokens,
 )
+from sglang.srt.multimodal.token_space_mm_process.expansion import find_token_positions
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
@@ -193,65 +193,50 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
     async def process_mm_data_async(
         self, image_data, input_text, request_obj, *args, **kwargs
     ):
-        is_tokenized = isinstance(input_text, list)
-        ids = input_text if is_tokenized else self._processor.encode(input_text)
-        # Count request images before the legacy loader can drop unmatched ones.
-        # For tokenized prompts, the IDs distinguish placeholders from literal text.
-        num_placeholders = ids.count(self.image_token_id)
+        ids = (
+            input_text
+            if isinstance(input_text, list)
+            else self._processor.encode(input_text)
+        )
+        # Check the original placeholders before the loader can drop unmatched images.
+        positions = find_token_positions(ids, self.image_token_id)
         num_images = len(image_data or [])
-        if num_placeholders != num_images:
+        if len(positions) != num_images:
             raise ValueError(
-                f"Prompt has {num_placeholders} image placeholders "
+                f"Prompt has {len(positions)} image placeholders "
                 f"but {num_images} image inputs were provided"
             )
-        if self._uses_artifact_cache(image_data):
-            return await self._process_cached_images(ids, image_data, request_obj)
-        if is_tokenized:
+
+        use_cache = self._uses_artifact_cache(image_data)
+        if use_cache:
             self.validate_mm_data(image_data)
-            base = await self.fast_load_mm_data(
-                input_text,
-                image_data=image_data,
-                multimodal_tokens=self.mm_tokens,
-                input_ids=ids,
+            images = await self.prepare_media_artifacts(
+                image_data,
+                content_hashes=(
+                    request_obj.mm_content_hashes
+                    if isinstance(request_obj, GenerateReqInput)
+                    else None
+                ),
             )
         else:
-            base = await self.load_mm_data(
-                input_text, image_data=image_data, multimodal_tokens=self.mm_tokens
-            )
-        if num_placeholders != len(base.images):
-            raise ValueError("Image placeholders and images must match")
-        # One worker call per request; each await resumes after every ready request.
-        patchified = iter(
-            await asyncio.to_thread(self._patchify_images, base.images)
-            if base.images
-            else []
-        )
+            images = await self._load_and_patchify_images(image_data, input_text)
+
         defer_reconstruction = self._defer_cuda_ipc_reconstruction(request_obj)
         tokens, items = [], []
-        for token in ids:
-            if token != self.image_token_id:
-                tokens.append(token)
-                continue
-            patches, plan, h, w, lh, lw = next(patchified)
-            metadata = {"n_vit_h": h, "n_vit_w": w}
-            if plan is not None:
-                metadata[GPU_PLAN_KEY] = plan
-            if defer_reconstruction:
-                metadata[DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY] = True
-            count = len(image_token_types(lh, lw))
-            start = len(tokens)
-            tokens.extend([self.image_token_id] * count)
-            items.append(
-                MultimodalDataItem(
-                    modality=Modality.IMAGE,
-                    feature=patches,
-                    offsets=[(start, start + count - 1)],
-                    model_specific_data=metadata,
-                )
+        cursor = 0
+        for pos, image in zip(positions, images, strict=True):
+            tokens.extend(ids[cursor:pos])
+            item, count = self._build_image_item(
+                image, start=len(tokens), defer_reconstruction=defer_reconstruction
             )
-        if defer_reconstruction:
-            # scheduler only honors deferred IPC/VMM reconstruction once hash
-            # and pad_value are populated (cuda_vmm wraps outside this method)
+            items.append(item)
+            tokens.extend([self.image_token_id] * count)
+            cursor = pos + 1
+        tokens.extend(ids[cursor:])
+
+        if defer_reconstruction and not use_cache:
+            # Deferred IPC/VMM requires a pad value before transport. Cached
+            # items already have one from set_identity.
             await self.hash_executor.set_pad_values(items)
         return MultimodalProcessorOutput(
             input_ids=tokens,
@@ -330,43 +315,59 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
             and all(isinstance(item, (str, bytes, ImageData)) for item in image_data)
         )
 
-    async def _process_cached_images(self, ids, image_data, request_obj):
-        self.validate_mm_data(image_data)
-        artifacts = await self.prepare_media_artifacts(
-            image_data,
-            content_hashes=getattr(request_obj, "mm_content_hashes", None),
-        )
-        defer_reconstruction = self._defer_cuda_ipc_reconstruction(request_obj)
-        artifact_iter = iter(artifacts)
-        tokens, items = [], []
-        for token in ids:
-            if token != self.image_token_id:
-                tokens.append(token)
-                continue
-            artifact = next(artifact_iter)
-            metadata = {"n_vit_h": artifact.n_vit_h, "n_vit_w": artifact.n_vit_w}
-            if artifact.plan is not None:
-                metadata[GPU_PLAN_KEY] = dict(artifact.plan)
-            elif artifact.packed:
-                metadata[PACKED_PATCHES_KEY] = True
-            if defer_reconstruction:
-                metadata[DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY] = True
-            count = num_image_tokens(artifact.n_llm_h, artifact.n_llm_w)
-            start = len(tokens)
-            tokens.extend([self.image_token_id] * count)
-            item = MultimodalDataItem(
-                modality=Modality.IMAGE,
-                feature=artifact.feature,
-                offsets=[(start, start + count - 1)],
-                model_specific_data=metadata,
+    async def _load_and_patchify_images(self, image_data, input_text):
+        if isinstance(input_text, list):
+            self.validate_mm_data(image_data)
+            # The placeholder IDs are already known. Only the media needs decoding.
+            images, _, _ = await self._load_media_lists(
+                image_data=image_data,
+                video_data=None,
+                audio_data=None,
+                audio_sample_rate=None,
+                discard_alpha_channel=True,
+                gpu_image_decode=self._gpu_image_decode_override,
             )
+        else:
+            base = await self.load_mm_data(
+                input_text, image_data=image_data, multimodal_tokens=self.mm_tokens
+            )
+            images = base.images
+            if len(images) != len(image_data or []):
+                raise ValueError("Image placeholders and images must match")
+        # Submit the request as one job to avoid rescheduling after every image.
+        return await asyncio.to_thread(self._patchify_images, images) if images else []
+
+    @staticmethod
+    def _build_image_item(
+        image, *, start: int, defer_reconstruction: bool
+    ) -> tuple[MultimodalDataItem, int]:
+        """Give each occurrence its own offsets and metadata, even on a cache hit."""
+        artifact = image if isinstance(image, DeepseekV41ImageArtifact) else None
+        if artifact is not None:
+            patches, plan = artifact.feature, artifact.plan
+            h, w = artifact.n_vit_h, artifact.n_vit_w
+            lh, lw = artifact.n_llm_h, artifact.n_llm_w
+        else:
+            patches, plan, h, w, lh, lw = image
+
+        metadata = {"n_vit_h": h, "n_vit_w": w}
+        if plan is not None:
+            metadata[GPU_PLAN_KEY] = plan.copy()
+        elif artifact is not None and artifact.packed:
+            metadata[PACKED_PATCHES_KEY] = True
+
+        if defer_reconstruction:
+            metadata[DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY] = True
+        count = num_image_tokens(lh, lw)
+        item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            feature=patches,
+            offsets=[(start, start + count - 1)],
+            model_specific_data=metadata,
+        )
+        if artifact is not None:
             if envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
                 item.set_identity(next_uncached_identity())
             else:
                 item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
-            items.append(item)
-        return MultimodalProcessorOutput(
-            input_ids=tokens,
-            mm_items=self._prepare_mm_items_for_transport(items),
-            im_token_id=self.image_token_id,
-        )
+        return item, count
