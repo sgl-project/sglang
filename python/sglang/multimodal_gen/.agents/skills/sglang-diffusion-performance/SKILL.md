@@ -7,7 +7,7 @@ description: Choose SGLang Diffusion performance flags for a model, GPU, and VRA
 
 Use this skill to choose the fastest command line, lower VRAM, or right optimization flags for a specific diffusion model and GPU setup.
 
-Full option tables (15 output-preserving + 13 approximate options) and copy-paste baseline recipes live in [references/options-and-recipes.md](references/options-and-recipes.md).
+Full option tables (15 output-preserving + 14 approximate options) and copy-paste baseline recipes live in [references/options-and-recipes.md](references/options-and-recipes.md).
 
 ## Start from the Model's Cookbook Page
 
