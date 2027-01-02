@@ -299,15 +299,21 @@ fn env_nonempty(key: &str) -> Option<String> {
 }
 
 /// Resident component-spec names for a reported bitmask. Legacy (mask 0) means
-/// the full component alone; a mask without FULL yields no specs and the caller
-/// drops the block, because the manager counts a held block by *any* spec
-/// present.
-fn component_spec_names(mask: u32) -> Vec<&'static str> {
+/// the full component alone. Under whole-block `QT_PREFIX_MATCH` (`!hybrid_mamba`),
+/// a mask without FULL yields no specs and the caller drops the block, because
+/// the manager counts a held block by *any* spec present. Under `hybrid_mamba`,
+/// `QT_PREFIX_MATCH_WITH_MAMBA` evaluates `full` and `mamba` separately, so a
+/// MAMBA-only snapshot must still emit `mamba` (and withdraw stale `full`).
+fn component_spec_names(mask: u32, hybrid_mamba: bool) -> Vec<&'static str> {
     if mask == 0 {
         return vec![SPEC_FULL];
     }
     if mask & COMPONENT_FULL == 0 {
-        return Vec::new();
+        return if hybrid_mamba && mask & COMPONENT_MAMBA != 0 {
+            vec![SPEC_MAMBA]
+        } else {
+            Vec::new()
+        };
     }
     let mut names = vec![SPEC_FULL];
     if mask & COMPONENT_SWA != 0 {
@@ -566,7 +572,7 @@ fn translate_batch(
                     } else {
                         0
                     };
-                    let specs = component_spec_names(mask);
+                    let specs = component_spec_names(mask, hybrid_mamba);
                     if specs.is_empty() {
                         continue;
                     }
@@ -1267,5 +1273,369 @@ impl KvIndexerBackend for KvcmIndexerBackend {
         _request: GetExternalKvHitCountsRequest,
     ) -> Result<GetExternalKvHitCountsResponse, Status> {
         Ok(GetExternalKvHitCountsResponse::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::net::SocketAddr;
+    use std::sync::Mutex;
+
+    use tonic::transport::Server;
+    use tonic::Response;
+
+    use super::*;
+    use crate::kvcm_pb::meta_service_server::{MetaService, MetaServiceServer};
+    use crate::kvcm_pb::{RegisterInstanceResponse, Status as KvcmStatus};
+    use crate::pb::ExternalKvAction;
+
+    type PlacementMap = HashMap<(String, String, i64), BTreeSet<String>>;
+
+    #[derive(Clone, Default)]
+    struct TestKvcmService {
+        placements: Arc<Mutex<PlacementMap>>,
+    }
+
+    impl TestKvcmService {
+        fn ok_header() -> Option<CommonResponseHeader> {
+            Some(CommonResponseHeader {
+                status: Some(KvcmStatus {
+                    code: ErrorCode::Ok as i32,
+                    message: String::new(),
+                }),
+                request_id: String::new(),
+                tracer_result: String::new(),
+            })
+        }
+    }
+
+    #[tonic::async_trait]
+    impl MetaService for TestKvcmService {
+        async fn register_instance(
+            &self,
+            _request: Request<RegisterInstanceRequest>,
+        ) -> Result<Response<RegisterInstanceResponse>, Status> {
+            Ok(Response::new(RegisterInstanceResponse {
+                header: Self::ok_header(),
+                storage_configs: String::new(),
+                extra_info: String::new(),
+            }))
+        }
+
+        async fn report_event(
+            &self,
+            request: Request<ReportEventRequest>,
+        ) -> Result<Response<ReportEventResponse>, Status> {
+            let req = request.into_inner();
+            let mut placements = self.placements.lock().unwrap();
+            for event in &req.events {
+                match event.event_params.as_ref() {
+                    Some(event_item::EventParams::BlockAdd(add)) => {
+                        let key: i64 = add.block_key.parse().unwrap();
+                        let entry = placements
+                            .entry((req.host_ip_port.clone(), add.medium.clone(), key))
+                            .or_default();
+                        for spec in &add.specs {
+                            entry.insert(spec.name.clone());
+                        }
+                    }
+                    Some(event_item::EventParams::BlockDelete(del)) => {
+                        let key: i64 = del.block_key.parse().unwrap();
+                        let k = (req.host_ip_port.clone(), del.medium.clone(), key);
+                        if let Some(specs) = placements.get_mut(&k) {
+                            for name in &del.spec_names {
+                                specs.remove(name);
+                            }
+                            if specs.is_empty() {
+                                placements.remove(&k);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Response::new(ReportEventResponse {
+                header: Self::ok_header(),
+                item_results: Vec::new(),
+                committed_snapshot_version: "1".to_string(),
+                retry_after_ms: 0,
+                snapshot_required: false,
+                extra_info: String::new(),
+            }))
+        }
+
+        async fn get_host_cache_state(
+            &self,
+            request: Request<GetHostCacheStateRequest>,
+        ) -> Result<Response<GetHostCacheStateResponse>, Status> {
+            let req = request.into_inner();
+            let placements = self.placements.lock().unwrap();
+            let mamba_mode = req.query_type == QueryType::QtPrefixMatchWithMamba as i32;
+            let all_hosts: BTreeSet<String> =
+                placements.keys().map(|(h, _, _)| h.clone()).collect();
+            let mut hosts = Vec::new();
+            for host in all_hosts {
+                let mut full_prefix = 0i64;
+                let mut mamba_prefix = 0i64;
+                for (idx, key) in req.block_cache_keys.iter().copied().enumerate() {
+                    let mut combined = BTreeSet::new();
+                    for ((h, medium, k), specs) in placements.iter() {
+                        if h == &host
+                            && *k == key
+                            && (req.medium.is_empty() || req.medium.iter().any(|m| m == medium))
+                        {
+                            combined.extend(specs.iter().map(String::as_str));
+                        }
+                    }
+                    if !combined.contains(SPEC_FULL) {
+                        break;
+                    }
+                    full_prefix = (idx + 1) as i64;
+                    if combined.contains(SPEC_MAMBA) {
+                        mamba_prefix = (idx + 1) as i64;
+                    }
+                }
+                let matched = if mamba_mode {
+                    mamba_prefix
+                } else {
+                    full_prefix
+                };
+                if matched > 0 {
+                    hosts.push(HostCacheMatch {
+                        host_ip_port: host,
+                        local: matched,
+                        p2p_1_fetch: 0,
+                        p2p_1_total_match: matched,
+                    });
+                }
+            }
+            Ok(Response::new(GetHostCacheStateResponse {
+                header: Self::ok_header(),
+                hosts,
+            }))
+        }
+    }
+
+    async fn start_test_kvcm() -> (String, tokio::task::JoinHandle<()>) {
+        let addr: SocketAddr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let svc = MetaServiceServer::new(TestKvcmService::default());
+        let handle = tokio::spawn(async move {
+            Server::builder()
+                .add_service(svc)
+                .serve(addr)
+                .await
+                .unwrap();
+        });
+        for _ in 0..50 {
+            if tokio::net::TcpStream::connect(addr).await.is_ok() {
+                return (format!("http://{addr}"), handle);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("test kvcm failed to start on {addr}");
+    }
+
+    fn hybrid_mamba_batch(
+        worker_id: &str,
+        worker_address: &str,
+        tier_mask: u32,
+        actions: Vec<ExternalKvAction>,
+    ) -> ApplyExternalKvBatchRequest {
+        ApplyExternalKvBatchRequest {
+            worker_id: worker_id.to_string(),
+            worker_address: worker_address.to_string(),
+            seq: 1,
+            actions,
+            cache_spec: Some(WorkerCacheSpec {
+                version: 1,
+                components: COMPONENT_FULL | COMPONENT_MAMBA,
+                full_tier_mask: tier_mask,
+                swa_tier_mask: 0,
+                mamba_tier_mask: tier_mask,
+                swa_window_tokens: 0,
+            }),
+        }
+    }
+
+    fn placement_action(tier: TierType, hashes: &[i64], masks: &[u32]) -> ExternalKvAction {
+        ExternalKvAction {
+            r#type: ExternalKvActionType::ActionReportPlacement as i32,
+            tier: tier as i32,
+            hashes: hashes.to_vec(),
+            component_masks: masks.to_vec(),
+            block_sizes: vec![64; hashes.len()],
+            parent_block_hash: None,
+        }
+    }
+
+    #[test]
+    fn hybrid_mamba_translates_mamba_only_mask_with_full_withdrawal() {
+        let req = hybrid_mamba_batch(
+            "w1",
+            "http://10.0.0.1:8000",
+            1 << (TierType::TierHbm as i32),
+            vec![placement_action(
+                TierType::TierHbm,
+                &[42],
+                &[COMPONENT_MAMBA],
+            )],
+        );
+        let mediums = vec!["hbm".to_string()];
+
+        // Under hybrid_mamba, a MAMBA-only snapshot must withdraw stale "full"
+        // and report "mamba".
+        let segments = translate_batch(
+            &req,
+            false,
+            &[TierType::TierHbm],
+            &mediums,
+            "event_report://10.0.0.1:8000",
+            true,
+        );
+        assert_eq!(segments.len(), 1);
+        let TranslatedSegment::Delta(events) = &segments[0] else {
+            panic!("expected delta segment");
+        };
+        assert_eq!(events.len(), 2);
+        match events[0].event_params.as_ref() {
+            Some(event_item::EventParams::BlockDelete(del)) => {
+                assert_eq!(del.block_key, "42");
+                assert_eq!(del.medium, "hbm");
+                assert_eq!(del.spec_names, vec![SPEC_FULL.to_string()]);
+            }
+            other => panic!("expected BlockDelete for stale full, got {other:?}"),
+        }
+        match events[1].event_params.as_ref() {
+            Some(event_item::EventParams::BlockAdd(add)) => {
+                assert_eq!(add.block_key, "42");
+                assert_eq!(add.medium, "hbm");
+                let names: Vec<&str> = add.specs.iter().map(|s| s.name.as_str()).collect();
+                assert_eq!(names, vec![SPEC_MAMBA]);
+            }
+            other => panic!("expected BlockAdd for mamba, got {other:?}"),
+        }
+
+        // Under non-hybrid whole-block matching, a mask without FULL stays dropped.
+        let non_mamba = translate_batch(
+            &req,
+            false,
+            &[TierType::TierHbm],
+            &mediums,
+            "event_report://10.0.0.1:8000",
+            false,
+        );
+        assert!(non_mamba.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hybrid_mamba_mamba_only_update_withdraws_full_and_shrinks_prefix() {
+        let (endpoint, handle) = start_test_kvcm().await;
+        let mut cfg = KvcmBackendConfig::new(endpoint, "inst-mamba-evict");
+        cfg.report_tiers = vec![TierType::TierHbm];
+        cfg.hybrid_mamba = true;
+        cfg.heartbeat_interval = None;
+        let backend = KvcmIndexerBackend::new(cfg).unwrap();
+        let hbm_mask = 1 << (TierType::TierHbm as i32);
+
+        backend
+            .apply_external_kv_batch(hybrid_mamba_batch(
+                "w1",
+                "http://10.0.0.1:8000",
+                hbm_mask,
+                vec![placement_action(
+                    TierType::TierHbm,
+                    &[10, 20],
+                    &[
+                        COMPONENT_FULL | COMPONENT_MAMBA,
+                        COMPONENT_FULL | COMPONENT_MAMBA,
+                    ],
+                )],
+            ))
+            .await
+            .unwrap();
+
+        let before = backend
+            .match_external_kv_prefix(MatchExternalKvPrefixRequest {
+                hashes: vec![10, 20],
+                max_blocks: 0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(before.best_prefix_blocks, 2);
+
+        // Evicting FULL while MAMBA stays resident reports a MAMBA-only snapshot
+        // for block 20; KVCM must withdraw "full" so the prefix shrinks to 1.
+        backend
+            .apply_external_kv_batch(hybrid_mamba_batch(
+                "w1",
+                "http://10.0.0.1:8000",
+                hbm_mask,
+                vec![placement_action(
+                    TierType::TierHbm,
+                    &[20],
+                    &[COMPONENT_MAMBA],
+                )],
+            ))
+            .await
+            .unwrap();
+
+        let after = backend
+            .match_external_kv_prefix(MatchExternalKvPrefixRequest {
+                hashes: vec![10, 20],
+                max_blocks: 0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(after.best_prefix_blocks, 1);
+        assert_eq!(after.matches.len(), 1);
+        assert_eq!(after.matches[0].matched_prefix_blocks, 1);
+
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hybrid_mamba_split_tier_full_and_mamba_matches_prefix() {
+        let (endpoint, handle) = start_test_kvcm().await;
+        let mut cfg = KvcmBackendConfig::new(endpoint, "inst-mamba-split");
+        cfg.report_tiers = vec![TierType::TierHbm, TierType::TierDram];
+        cfg.hybrid_mamba = true;
+        cfg.heartbeat_interval = None;
+        let backend = KvcmIndexerBackend::new(cfg).unwrap();
+        let both_tiers = (1 << (TierType::TierHbm as i32)) | (1 << (TierType::TierDram as i32));
+
+        // Block 10 holds FULL on DRAM and MAMBA on HBM; block 20 holds MAMBA only.
+        backend
+            .apply_external_kv_batch(hybrid_mamba_batch(
+                "w1",
+                "http://10.0.0.1:8000",
+                both_tiers,
+                vec![
+                    placement_action(TierType::TierDram, &[10], &[COMPONENT_FULL]),
+                    placement_action(
+                        TierType::TierHbm,
+                        &[10, 20],
+                        &[COMPONENT_MAMBA, COMPONENT_MAMBA],
+                    ),
+                ],
+            ))
+            .await
+            .unwrap();
+
+        let resp = backend
+            .match_external_kv_prefix(MatchExternalKvPrefixRequest {
+                hashes: vec![10, 20],
+                max_blocks: 0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp.best_prefix_blocks, 1);
+        assert_eq!(resp.matches.len(), 1);
+        assert_eq!(resp.matches[0].matched_prefix_blocks, 1);
+
+        handle.abort();
     }
 }
