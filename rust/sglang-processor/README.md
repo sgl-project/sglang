@@ -16,7 +16,7 @@ processor's.
 The `render`, `tokenizer`, `parser`, `mm` and `openai` features (`render`,
 `tokenizer`, `parser`, `mm` are default) gate each component and its Dynamo
 crate, so a host that only renders and tokenizes skips `dynamo-parsers`, and
-an OpenAI-only build can compile `chat_protocol` + `openai` with `--no-default-features --features openai`.
+an OpenAI-only build can compile `chat_protocol` + `openai` with `--no-default-features --features openai` (using synchronous `dynamo-parsers-v2` without `dynamo-parsers` V1 or `dynamo-protocols`).
 
 ```text
 src/
@@ -483,9 +483,10 @@ dynamo_tool_parser_name(sglang_name) -> &str
 reasoning split, and `tools.rs` tool schemas, constraints and call deltas.
 `src/think/models/` and `src/tool_call/models/` list the parser names SGLang
 ports from Python because Dynamo's parsers split them differently; `src/think/`
-is the port of SGLang's `BaseReasoningFormatDetector` they configure and
-`src/tool_call/` of its `BaseFormatDetector`, both free of Dynamo so `openai`
-needs no `parser` feature. `tests/reasoning_parity.rs` and the test in
+is the port of SGLang's `BaseReasoningFormatDetector` they configure, and
+`src/tool_call/` is its `BaseFormatDetector` port plus the shared synchronous
+`dynamo-parsers-v2` adapter (`src/tool_call/v2.rs`) reused by both `parser` and
+`openai` without pulling `dynamo-parsers` V1 or `dynamo-protocols`. `tests/reasoning_parity.rs` and the test in
 `tool_call/models/mod.rs` check them against SGLang's `ReasoningParser` and
 `FunctionCallParser`. To port another model, add `think/models/<model>.rs` or
 `tool_call/models/<model>.rs` and its names in that `models/mod.rs`. A detector
@@ -542,8 +543,11 @@ exactly is `Unsupported`, and the host sends it to the engine's own route.
 `tests/openai_parity.rs` replays fixtures recorded by
 `tests/scripts/generate_openai_parity.py`, which runs SGLang's handler on the
 `/generate` output of a live engine, or on hand-written (`synthetic`) output.
-Chat splits reasoning with `think/`, and serves only the parser names
-`think/models/` ports.
+Chat splits reasoning with `think/` (serving the parser names `think/models/`
+ports) and parses tool calls with `tool_call/` (`tool_call/models/` native ports
+`kimi_k3`/`qwen3_coder`, plus the shared synchronous `dynamo-parsers-v2`
+`hermes` scanner in `tool_call/v2.rs` for `qwen` and `hermes`, matching
+`sglang-server`'s V2 semantics).
 
 Without a tool-call parser, a `required` or named `tool_choice` is constrained
 by the JSON-schema array `get_json_schema_constraint` builds
