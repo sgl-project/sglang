@@ -500,6 +500,8 @@ SNAPSHOT_REQUEST = b"snapshot"
 CURSOR_REQUEST = b"cursor"
 # Version of the snapshot reply. Bump on any incompatible change.
 SNAPSHOT_FORMAT = 1
+# Default batches kept for replay. Measured: a snapshot repairs a longer gap about as fast.
+DEFAULT_BUFFER_STEPS = 1_000
 # Default seconds from one snapshot export to the next.
 DEFAULT_SNAPSHOT_MIN_INTERVAL = 1.0
 # Default cap on the blocks the snapshot state holds.
@@ -1012,7 +1014,7 @@ class ZmqEventPublisher(EventPublisher):
         endpoint: str = "tcp://*:5557",
         replay_endpoint: Optional[str] = None,
         snapshot_endpoint: Optional[str] = None,
-        buffer_steps: int = 10_000,
+        buffer_steps: int = DEFAULT_BUFFER_STEPS,
         hwm: int = 100_000,
         max_queue_size: int = 100_000,
         topic: str = "",
@@ -1733,9 +1735,11 @@ class KVEventsConfig(BaseModel):
     0.1 KB at page size 1, 0.2 to 0.3 KB at 16 and up to 2 KB at 256.
     """
 
-    buffer_steps: int = 10_000
+    buffer_steps: int = DEFAULT_BUFFER_STEPS
     """The number of steps to cache for replay endpoint. Will only save
     events from the last N steps for the replay endpoint.
+    A step costs scheduler memory by the tokens it stores:
+    about 5 bytes per token, 13 at page size 1.
     """
 
     hwm: int = 100_000

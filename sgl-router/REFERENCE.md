@@ -104,8 +104,39 @@ python -m sglang.launch_server ... \
 
 Rank r publishes on 5557 + r and replays on 5558 + r, so with `dp_size > 1`
 place the replay base at least dp_size ports past the PUB base. The engine keeps
-the last `buffer_steps` batches (default 10000); older gaps stay unrepaired.
+the last `buffer_steps` batches (default 1000); an older gap needs a
+[snapshot](#engine-kv-snapshot) from the engine, or it stays unrepaired.
 `sgl_router_kv_event_replays_total{outcome}` counts the attempts.
+
+### Engine KV snapshot
+
+With a snapshot socket, the router loads an engine's current cache state when it
+starts after the engine, after a gap that replay cannot fill, and after an
+engine restart. Rank r serves it on 5559 + r here:
+
+```bash
+python -m sglang.launch_server ... --page-size 64 \
+  --kv-events-config '{"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:5558","snapshot_endpoint":"tcp://*:5559"}'
+```
+
+Sizing, per rank:
+
+- `--page-size`: 64 or 128 keeps most caches under the snapshot limit. Without
+  the flag, Llama 3 and Qwen3 models on H100 use page size 1, where every token
+  is a block. The cache reuses whole pages only, so a larger page reuses slightly
+  less of each prompt.
+- `snapshot_max_blocks` (default 1000000): at least the blocks the rank can
+  cache, `(GPU tokens + host tokens) / page size`. Past the limit the engine
+  serves no snapshot until it restarts. The limit also bounds the engine's
+  memory. 1000000 blocks take up to 0.1 GiB at page size 1, 0.5 GiB at 64,
+  0.9 GiB at 128 and 1.7 GiB at 256. Raise it for a model that runs only with
+  page size 1.
+- `buffer_steps`, with a snapshot socket: keep the default. Once the lost
+  batches hold about a quarter of the tokens in the cache, a snapshot is as
+  fast as a replay.
+- `buffer_steps`, without one: batches per second times the longest gap in
+  seconds to repair. The router waits 2 seconds for one replay, and an engine that
+  publishes rarely sends about 5000 batches in that time.
 
 ### Pending prefixes
 
