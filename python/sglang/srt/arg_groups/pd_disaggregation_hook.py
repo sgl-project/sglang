@@ -65,6 +65,9 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
                 server_args, "handle_pd_disaggregation", optimistic_prefill_attempts=1
             )
 
+    if cfg.load_balance_method == "kv_ready":
+        _validate_kv_ready_load_balance(server_args)
+
     # Resolved in every mode: a server can switch to decode at runtime.
     if cfg.disaggregation_decode_first_token_stream is None:
         declare_resolution(
@@ -321,6 +324,37 @@ def _validate_deferred_decode_allocation(server_args: ServerArgs) -> None:
             f"--disaggregation-decode-allocation-policy {policy} does not "
             "yet support " + ", ".join(unsupported)
         )
+
+
+def _validate_kv_ready_load_balance(server_args: ServerArgs) -> None:
+    cfg = resolving_view(server_args)
+    missing = []
+    if cfg.disaggregation_mode != "decode":
+        missing.append("--disaggregation-mode decode")
+    if cfg.disaggregation_decode_allocation_policy not in (
+        "just_in_time",
+        "prefill_start",
+        "prefill_complete",
+    ):
+        missing.append(
+            "--disaggregation-decode-allocation-policy just_in_time, prefill_start "
+            "or prefill_complete"
+        )
+    # Placement goes by load, not by the prefix a decode rank has cached.
+    if cfg.disaggregation_decode_enable_radix_cache:
+        missing.append("no --disaggregation-decode-enable-radix-cache")
+    # The controller places held requests in arrival order, not by priority.
+    if cfg.enable_priority_scheduling:
+        missing.append("no --enable-priority-scheduling")
+    if cfg.disaggregation_transfer_backend != "mooncake":
+        missing.append("--disaggregation-transfer-backend mooncake")
+    if not attn_dp_enabled_of(cfg) or num_dp_ranks_of(cfg) <= 1:
+        missing.append("DP attention with more than one DP rank")
+    # The controller's per-rank book covers the launch DP ranks only.
+    if cfg.elastic_ep_backend is not None:
+        missing.append("no --elastic-ep-backend")
+    if missing:
+        raise ValueError("--load-balance-method kv_ready needs " + ", ".join(missing))
 
 
 def _alias_bootstrap_port_to_api_port(server_args: ServerArgs) -> None:

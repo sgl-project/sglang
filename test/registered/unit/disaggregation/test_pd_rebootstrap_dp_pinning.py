@@ -47,7 +47,7 @@ def _req():
 def _queue():
     """A decode queue facing a prefill whose DP rank cannot be derived locally:
     several ranks, and the room does not imply one."""
-    queue = SimpleNamespace()
+    queue = SimpleNamespace(late_placement=None)
     queue.kv_manager = SimpleNamespace(
         prefill_info_table={
             f"{BOOTSTRAP_HOST}:{BOOTSTRAP_PORT}": SimpleNamespace(
