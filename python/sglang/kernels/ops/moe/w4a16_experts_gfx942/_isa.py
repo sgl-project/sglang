@@ -2,7 +2,7 @@
 
 The slot table (int32) is written by ``prep`` and read by the gate/up and down kernels.
 A slot is an expert and up to SLOT_COLS of the step's (token, expert) pairs routed to
-it; a pair is ``TOP_K * token + j``. Word 0 holds the slots times SLOT_TASKS and word 1
+it; a pair is ``TOP_K * token + j``. Word 0 holds the slots times ``slot_tasks`` and word 1
 the slots; slot ``u`` starts at ``TAB0 + TAB_SLOT * u`` with its expert and its pair
 count, and its pairs follow from ``+ TAB_PAIR``.
 """
@@ -15,9 +15,7 @@ from flydsl._mlir.dialects import llvm
 from flydsl.expr import rocdl
 from flydsl.expr.typing import T
 
-from . import HIDDEN, INTER
-
-UP_ROWS = 2 * INTER  # a rank's rows of an expert's gate/up weight: gate, then up
+from . import HIDDEN
 
 # A launch is BLOCKS workgroups of THREADS, no more than an MI300X's 304 compute units,
 # so that all of them run at once and none waits for another.
@@ -29,9 +27,15 @@ TAB0 = 8
 TAB_SLOT = 24
 TAB_PAIR = 8
 SLOT_COLS = 16
-# Both products cut a slot into the same number of tasks, so one count serves both.
-SLOT_TASKS = UP_ROWS // 16
-assert SLOT_TASKS == HIDDEN // 64
+
+
+# The tasks both products cut a slot into, so one count serves both: 8 gate and 8 up
+# rows of w13 a task, and HIDDEN / slot_tasks rows of w2.
+def slot_tasks(inter: int) -> int:
+    tasks = 2 * inter // 16
+    assert HIDDEN % (16 * tasks) == 0
+    return tasks
+
 
 CM_NT = 2  # nontemporal: a weight is read once a step
 

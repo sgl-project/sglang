@@ -153,7 +153,8 @@ def _route_w4a16_experts(arch, topk_ids, topk_weights, num_experts):
 
 _TRITON_W4A16_NUM_WARPS = 8
 # The most rows gfx942 runs in moe.w4a16_experts_gfx942, which takes no more a call;
-# it measured faster than triton_kernels on MI300X at 1, 2, 4 ... 64 rows.
+# it measured faster than triton_kernels at every row count timed, from 1 to 64:
+# MiniMax-M3.1 at TP4 on MI300X, at TP2 and TP8 on MI325X.
 _W4A16_EXPERTS_GFX942_MAX_ROWS = 64
 # An expert's w13 rows as _process_weights_triton_w4a16 swizzles them: as loaded,
 # its gate rows, then its up rows. moe.w4a16_experts_gfx942 takes this order alone.
@@ -1592,6 +1593,12 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         self._w4a16_experts = self._prepare_w4a16_experts_gfx942(
             layer, w13_rows=w13_rows
         )
+        if self._w4a16_experts is not None:
+            # The table can be allocated in the memory saver's weights region: as a
+            # buffer it is restored in place when the weights resume without a backup.
+            layer.register_buffer(
+                "w4a16_sigmoid_table", self._w4a16_experts.sigmoid, persistent=False
+            )
         # The swizzled copies above own the data now; drop the loaded tensors.
         for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
             delattr(layer, name)
