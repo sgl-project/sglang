@@ -2318,6 +2318,23 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             self._init_forward_metadata_for_capture(forward_batch, shape_key)
 
         def run_once():
+            live = getattr(self, "_debug_replay_batch", None)
+            if live is not None:
+                live_kwargs = _build_layer_model_forward_kwargs(
+                    self.layer_model, live, None
+                )
+                if self.buffer_registry.has_slot("input_deepstack_embeds"):
+                    live_kwargs["input_deepstack_embeds"] = self.buffer_registry.get_slot(
+                        "input_deepstack_embeds"
+                    ).slice_for(1, num_tokens)
+                return self._pack_qwen_bcg_hc_output(
+                    self.layer_model.forward(
+                        live.input_ids,
+                        self._get_layer_model_positions(live),
+                        live,
+                        **live_kwargs,
+                    )
+                )
             if forward_batch.lora_ids is not None:
                 self.model_runner.lora_manager.reset_routing_cache()
             # Record LoRA kernels even when capture uses base-model requests.
@@ -2797,8 +2814,18 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     ).slice_for(1, static_num_tokens),
                     deepstack_embeds=layer_kwargs.get("input_deepstack_embeds"),
                 )
-            with prefill_attention_replay_scope(self._attention_breaks, shape_key):
-                hs = self.backend.replay(shape_key, static_forward_batch, **kwargs)
+            self.layer_model.forward = original_layer_forward
+            self._debug_replay_batch = static_forward_batch
+            try:
+                with prefill_attention_replay_scope(
+                    self._attention_breaks, shape_key
+                ):
+                    hs = self.backend.replay(
+                        shape_key, static_forward_batch, **kwargs
+                    )
+            finally:
+                self._debug_replay_batch = None
+                self.layer_model.forward = replay_layer_forward
             hs = self._restore_qwen_bcg_hc_output(hs)
             return _slice_output_rows(hs, raw_num_tokens) if full_path else hs
 
