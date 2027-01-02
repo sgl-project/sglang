@@ -47,3 +47,17 @@ def install_load_utils_stub() -> None:
 
     module._load_architecture_specific_ops = lambda *args, **kwargs: None
     module._preload_cuda_library = lambda *args, **kwargs: None
+
+    # Hybrid Mamba/GDN models bind these CPU ops at import time on CPU engines
+    # even though the simulator replaces model forward with a latency predictor.
+    try:
+        import sgl_kernel.mamba as _sgl_kernel_mamba
+    except ImportError:
+        return
+
+    def unavailable_mamba(*args, **kwargs):
+        raise RuntimeError("Unexpected CPU mamba activation in simulator forward")
+
+    for op in ("mamba_chunk_scan_combined_cpu", "selective_state_update_cpu"):
+        if not hasattr(_sgl_kernel_mamba, op):
+            setattr(_sgl_kernel_mamba, op, unavailable_mamba)
