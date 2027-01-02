@@ -14,8 +14,16 @@ pub(crate) fn tool_detector(
     tool_parser: &str,
     tools: &[Value],
 ) -> Result<Option<Box<dyn ToolDetector>>, String> {
+    tool_detector_with_prefix(tool_parser, tools, "")
+}
+
+pub(crate) fn tool_detector_with_prefix(
+    tool_parser: &str,
+    tools: &[Value],
+    prefix: &str,
+) -> Result<Option<Box<dyn ToolDetector>>, String> {
     Ok(Some(match tool_parser {
-        "beam" => Box::new(beam::BeamToolDetector::try_new(tools)?),
+        "beam" => Box::new(beam::BeamToolDetector::try_new_with_prefix(tools, prefix)?),
         // `KimiK3Detector` keeps calls to tools the request does not list.
         "kimi_k3" => Box::new(kimi_k3::KimiK3Detector::default()),
         // Typed argument values follow the tool schemas.

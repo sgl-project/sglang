@@ -184,7 +184,7 @@ async fn tokenize(
                 // Python's chat preprocessing skips the template for supplied IDs.
                 return Json(one(tokens)).into_response();
             }
-            let rendered = match render_chat_prompt(
+            let mut rendered = match render_chat_prompt(
                 &state,
                 chat,
                 body.add_generation_prompt,
@@ -195,6 +195,11 @@ async fn tokenize(
                     return error_body(StatusCode::BAD_REQUEST, error_type, message);
                 }
             };
+            sglang_processor::apply_continuation_opener(
+                state.server_args.reasoning_parser.as_deref(),
+                rendered.prompt.as_str(),
+                &mut rendered.continuation,
+            );
             return match state.core.tokenize_chat(rendered).await {
                 Ok(tokens) => Json(one(tokens)).into_response(),
                 Err(error) => core_error(error, "tokenization"),

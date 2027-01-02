@@ -15,7 +15,7 @@ use sglang_processor::DynamoTokenizer;
 use sglang_processor::dynamo_tokenizers::{DecodeResult, Tokenizer};
 use sglang_processor::openai::{
     ChatModel, ChatResponder, OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, ROUTING_KEY_HEADER,
-    Reply, TokenPieces, lower_chat_value,
+    Reply, TokenPieces, lower_chat_value_with_prompt,
 };
 
 use super::super::request_headers::apply_header_overrides;
@@ -126,14 +126,25 @@ impl OpenAiChat {
         request: &Value,
         defaults: &super::ChatTemplateKwargs,
         render_declined: &mut bool,
-    ) -> Option<Vec<u32>> {
-        match formatter.encode_chat_request_with(
+    ) -> Option<(Vec<u32>, Option<String>)> {
+        match formatter.prepare_chat_with(
             request,
             defaults,
-            &*self.tokenizer,
             super::template::STANDALONE_PREPARE_OPTIONS,
         ) {
-            Ok(ids) => Some(ids.into_iter().map(|id| id as u32).collect()),
+            Ok(mut chat) => {
+                let reasoning = self.settings.reasoning_parser.as_deref();
+                sglang_processor::apply_continuation_opener(
+                    reasoning,
+                    chat.prompt.as_str(),
+                    &mut chat.continuation,
+                );
+                let ids = chat.encode(&*self.tokenizer).ok()?;
+                let prompt = (reasoning.is_some_and(|name| name.eq_ignore_ascii_case("beam"))
+                    || self.settings.tool_call_parser.as_deref() == Some("beam"))
+                .then(|| chat.into_text());
+                Some((ids.into_iter().map(|id| id as u32).collect(), prompt))
+            }
             Err(sglang_processor::TemplateError::NeedsRenderFallback { .. }) => {
                 *render_declined = true;
                 None
@@ -333,7 +344,7 @@ fn lower_value(
         custom_labels: None,
         sglext_ids,
     };
-    lower_chat_value(
+    lower_chat_value_with_prompt(
         raw,
         &headers,
         &openai.settings,
