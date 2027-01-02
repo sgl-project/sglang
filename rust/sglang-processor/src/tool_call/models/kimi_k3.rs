@@ -12,15 +12,15 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::kimi_k3_format::{
-    CALL_CLOSE, CALL_OPEN, MESSAGE_CLOSE, RESPONSE_CLOSE, RESPONSE_OPEN, TOOLS_CLOSE, TOOLS_OPEN,
-    partial_suffix_len, strip_partial_marker_suffix, strip_response_wrappers,
+    ARGUMENT_CLOSE, CALL_CLOSE, CALL_OPEN, MESSAGE_CLOSE, RESPONSE_CLOSE, RESPONSE_OPEN,
+    TOOLS_CLOSE, TOOLS_OPEN, partial_suffix_len, strip_partial_marker_suffix,
+    strip_response_wrappers,
 };
 use crate::py::{python_dict, python_json, python_json_reencode};
 use crate::tool_call::{Parsed, ToolCallItem, ToolDetector};
 
 const SEP: &str = "<|sep|>";
 const ARGUMENT_OPEN: &str = "<|open|>argument";
-const ARGUMENT_CLOSE: &str = "<|close|>argument<|sep|>";
 
 /// `_ATTR_RE`.
 static ATTR_RE: LazyLock<Regex> =

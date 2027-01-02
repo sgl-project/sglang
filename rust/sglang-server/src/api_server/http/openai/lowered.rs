@@ -101,6 +101,12 @@ impl OpenAiChat {
                         .collect(),
                 ),
                 enable_cache_report: server_args.enable_cache_report,
+                grammar_backend: server_args
+                    .launch_server_info
+                    .0
+                    .get("grammar_backend")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
                 incremental_streaming_output: server_args.incremental_streaming_output,
                 reasoning_parser: server_args.reasoning_parser.clone(),
                 served_model_name: Some(server_args.served_model_name.clone()),
@@ -1440,5 +1446,25 @@ mod tests {
         override_body["chat_template_kwargs"] = json!({"thinking":true});
         let value = body_json(post_json(app, "/v1/chat/completions", override_body).await).await;
         assert_eq!(value["choices"][0]["message"]["reasoning_content"], "!");
+    }
+
+    #[test]
+    fn launch_server_info_plumbs_grammar_settings() {
+        let tok = tokenizer();
+        let dyn_tok = Arc::new(DynamoTokenizer::new(tok.clone(), tok));
+        let formatter = checkpoint_formatter(
+            &json!({"model_type": "llama"}),
+            "{% for m in messages %}{{ m.content }}{% endfor %}",
+        );
+        let default_chat = OpenAiChat::new(&ServerArgs::default(), &formatter, dyn_tok.clone());
+        assert_eq!(default_chat.settings.grammar_backend, None);
+        let args = ServerArgs {
+            launch_server_info: crate::message::config::JsonObject(Arc::new(
+                serde_json::from_value(json!({"grammar_backend": "outlines"})).unwrap(),
+            )),
+            ..Default::default()
+        };
+        let chat = OpenAiChat::new(&args, &formatter, dyn_tok);
+        assert_eq!(chat.settings.grammar_backend.as_deref(), Some("outlines"));
     }
 }

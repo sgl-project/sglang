@@ -6,7 +6,8 @@
 use serde_json::Value;
 
 use super::{
-    const_string, json_schema, sequence, structural_tag, tag, tags_with_separator, triggered_tags,
+    Calls, Function, const_string, has_root_structure_ref, json_schema, sequence, structural_tag,
+    tag, tags_with_separator, triggered_tags,
 };
 use crate::openai::Unsupported;
 
@@ -52,16 +53,6 @@ pub(in crate::openai) fn deepseek_dsml(
         _ => None,
     }
 }
-
-/// The calls a tag allows.
-pub(in crate::openai) enum Calls<'a> {
-    Required,
-    Named(&'a str),
-    Auto,
-}
-
-/// `(name, parameters, strict)` of a declared tool.
-pub(in crate::openai) type Function<'a> = (&'a str, &'a Value, Option<bool>);
 
 /// `None` when the tag adds no constraint: `auto` without strict tools.
 ///
@@ -140,25 +131,6 @@ fn invoke(
         json_schema(schema, dsml.style),
         dsml.invoke_close,
     ))
-}
-
-/// `is_root_structure_ref` anywhere in `schema`.
-fn has_root_structure_ref(schema: &Value) -> bool {
-    match schema {
-        Value::Object(map) => {
-            let root_ref = map
-                .get("$ref")
-                .and_then(Value::as_str)
-                .is_some_and(|reference| {
-                    (reference == "#" || reference.starts_with("#/"))
-                        && !reference.starts_with("#/$defs/")
-                        && !reference.starts_with("#/definitions/")
-                });
-            root_ref || map.values().any(has_root_structure_ref)
-        }
-        Value::Array(items) => items.iter().any(has_root_structure_ref),
-        _ => false,
-    }
 }
 
 #[cfg(test)]
