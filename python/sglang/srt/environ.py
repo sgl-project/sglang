@@ -1308,6 +1308,9 @@ class Envs:
     # The same routed MXFP8 gather for SUM_LEN (prefill / extend) steps on the variable-length
     # gatherv path (SGLANG_DP_USE_GATHERV); replaces SGLANG_ENABLE_DP_GATHER_FP8 for routed MoE layers.
     SGLANG_HIP_DP_ROUTED_MXFP8_GATHER_PREFILL = EnvBool(False)
+    # Experimental gfx950 DSV4.1 TP4 shared-expert/router horizontal fusion.
+    # Unsupported shapes and modes keep the ordinary model path.
+    SGLANG_DSV41_SHARED_ROUTER_FUSION = EnvBool(False)
     # gfx950 DeepSeek-V4.1 fused mHC boundary: run each sublayer seam (hc_post, the delayed
     # pre-collapse, the mixing stats + sinkhorn, the RMSNorm and its fp8 operand) as one
     # aiter FlyDSL Mega-mHC launch, for row counts up to MAX_ROWS.

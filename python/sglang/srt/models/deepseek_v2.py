@@ -1286,6 +1286,35 @@ class DeepseekV2MoE(nn.Module):
                 input_ids_global=input_ids_global,
             )
 
+        if _is_hip and _use_aiter and envs.SGLANG_DSV41_SHARED_ROUTER_FUSION.get():
+            from sglang.srt.models.deepseek_common.amd.shared_router import (
+                try_shared_router,
+            )
+
+            prepared = try_shared_router(
+                self, hidden_states, forward_batch, skip_shared_experts
+            )
+            if prepared is not None:
+                shared_output, topk_output = prepared
+                final_hidden_states = self.experts(hidden_states, topk_output)
+                # As in forward_normal, the layer boundary may own the TP sum
+                # and its fused mHC post.
+                if return_moe_output or leave_output_sum:
+                    return MoEOutput(
+                        routed=final_hidden_states,
+                        shared=shared_output,
+                        experts=self.experts,
+                        routed_scaling_factor=self.routed_scaling_factor,
+                        shared_is_replicated=self._shared_expert_tp1,
+                    )
+                final_hidden_states = maybe_fuse_routed_scale_and_shared_add(
+                    self.experts,
+                    final_hidden_states,
+                    shared_output,
+                    self.routed_scaling_factor,
+                )
+                return self._finalize_normal_output(final_hidden_states, shared_output)
+
         use_vision_topk = (
             self.gate.e_score_correction_bias_vl is not None and not self.is_hash
         )
