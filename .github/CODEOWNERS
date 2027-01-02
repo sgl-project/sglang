@@ -100,6 +100,9 @@
 /python/sglang/srt/function_call/gemma4_detector.py @CatherineSue @JustinTong0323 @kpham-sgl @pyc96
 /python/sglang/srt/models/gemma4_*.py @kpham-sgl @pyc96
 /python/sglang/srt/multimodal/processors/gemma4.py @kpham-sgl @pyc96
+/python/sglang/srt/models/mistral_large_* @vincentzed
+/python/sglang/srt/models/pixtral.py @vincentzed
+/python/sglang/srt/multimodal/processors/pixtral.py @mickqian @JustinTong0323 @yhyang201 @yuan-luo @HaiShaw @yctseng0211 @vincentzed
 /python/sglang/test/ascend @ping1jing2 @ssshinigami @e-martirosian
 /docs/cookbook/autoregressive/Google/Gemma4.mdx @wisclmy0611 @zijiexia @Richardczl98 @kpham-sgl @pyc96
 /docs/src/snippets/configs/google/gemma4.jsx @wisclmy0611 @zijiexia @Richardczl98 @kpham-sgl @pyc96
