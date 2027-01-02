@@ -176,13 +176,12 @@ jobs:
           # Versions mirror npu_ci_install_dependency.sh's defaults; keep them in sync.
           # triton: sglang.srt.utils.triton_utils imports it unconditionally and the CPU
           # wheel does not pull it in (the NPU image uses triton-ascend instead).
-          # unsafe-best-match: --index-url is the lowest-priority index, so the
-          # default strategy would resolve PyPI's CUDA torch, not the +cpu build.
+          # --index has higher priority than --default-index under uv's default
+          # first-index strategy, so PyTorch CPU wheels win over PyPI CUDA builds.
           uv pip install torch==2.13.0 torchvision==0.28.0 torchaudio==2.11.0 triton \
-            --index-url https://download.pytorch.org/whl/cpu \
-            --extra-index-url https://pypi.org/simple/ \
-            --index-strategy unsafe-best-match
-          uv pip install -e "python[dev_npu]" --index-strategy unsafe-best-match
+            --index https://download.pytorch.org/whl/cpu \
+            --default-index https://pypi.org/simple/
+          uv pip install -e "python[dev_npu]"
 
       - name: "Run test: NPU unit tests"
         timeout-minutes: 10
@@ -233,10 +232,9 @@ jobs:
           rm -f python/pyproject.toml
           mv python/pyproject_npu.toml python/pyproject.toml
           uv pip install torch==2.13.0 torchvision==0.28.0 torchaudio==2.11.0 triton \
-            --index-url https://download.pytorch.org/whl/cpu \
-            --extra-index-url https://pypi.org/simple/ \
-            --index-strategy unsafe-best-match
-          uv pip install -e "python[dev_npu]" --index-strategy unsafe-best-match
+            --index https://download.pytorch.org/whl/cpu \
+            --default-index https://pypi.org/simple/
+          uv pip install -e "python[dev_npu]"
           pip install coverage==7.8.*
 
       - name: "Run test: NPU coverage"
