@@ -1926,6 +1926,15 @@ class UnifiedRadixCache(BasePrefixCache):
         )
         key_len = max(0, effective_up_to - boundary_tokens)
         positions = self._interior_resume_points(req, up_to=key_len)
+        if positions and self.decoder_swa_bounded_replay and not req.finished():
+            # A point inside the window the next step reads stays out of the tree
+            # where the tree already holds its pages, like the insert at the end.
+            cache_len = positions[-1] + boundary_tokens
+            stop = self._stop_below_shared_window(
+                req, req.full_untruncated_fill_ids[:up_to], cache_len
+            )
+            if stop < cache_len:
+                positions = [p for p in positions if p <= stop]
         above_branch: list[int] = []
         if positions:
             branch = req.swa_branching_seqlen
@@ -2342,8 +2351,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 insert_params=insert_params,
             )
 
-        # Interior resume points lie a window or more below the request's end, out of
-        # the window its next step reads.
+        # `checkpoint` has already dropped the interior resume points this would cut.
         if not interior and not req.finished():
             effective_cache_len = self._stop_below_shared_window(
                 req, token_ids, effective_cache_len
@@ -2570,7 +2578,9 @@ class UnifiedRadixCache(BasePrefixCache):
         """
         if not self.decoder_swa_bounded_replay:
             return cache_len
-        tail = self.window_reprefill_tail_tokens(req)
+        # Without the request: a session's first turn owns its record, which waives
+        # the tail for a match, but its prompt goes into the shared tree all the same.
+        tail = self.window_reprefill_tail_tokens()
         if not tail:
             return cache_len
         protected = req.kv.cache_protected_len
