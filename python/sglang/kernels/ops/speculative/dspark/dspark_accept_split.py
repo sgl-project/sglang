@@ -176,18 +176,27 @@ def _residual_sample_kernel(
 ):  # fmt: skip
     """The chunk holding coin x total mass finds the first token whose cumulative
     mass exceeds it and writes it as request ``pid``'s final token; a target at or
-    past the total (an empty residual) falls back to vocab - 1 like the original."""
+    past the total (an empty residual) falls back to vocab - 1 like the original.
+
+    Every program sums the chunk masses in chunk order, one fp32 running sum, so
+    chunk s's range [prefix(s), prefix(s + 1)) ends where the next one starts, bit for
+    bit: the ranges tile [0, total) and exactly one chunk holds the target. A walk
+    whose own running sum falls short of the target ends on its chunk's last
+    positive weight."""
     pid = tl.program_id(0)
     s = tl.program_id(1)
-    offs_s = tl.arange(0, SPLITS)
-    parts = tl.load(part_ptr + pid * SPLITS + offs_s)
-    total = tl.sum(parts, axis=0)
-    prefix = tl.sum(tl.where(offs_s < s, parts, 0.0), axis=0)
-    mine = tl.load(part_ptr + pid * SPLITS + s)
+    total = 0.0
+    prefix = 0.0
+    end_s = 0.0
+    for t in tl.static_range(SPLITS):
+        if t == s:
+            prefix = total
+        total += tl.load(part_ptr + pid * SPLITS + t)
+        if t == s:
+            end_s = total
     target = tl.load(uni_final_ptr + pid) * total
     last = tl.load(last_idx_ptr + pid)
-    hit = (prefix <= target) & (target < prefix + mine)
-    if hit:
+    if (prefix <= target) & (target < end_s):
         cur_row = tl.load(sel_row_ptr + pid)
         all_accepted = (cur_row == NUM_SLOTS - 1).to(tl.int32)
         drow = tl.minimum(cur_row, NUM_SLOTS - 2)
@@ -198,19 +207,20 @@ def _residual_sample_kernel(
         start = s * chunk
         end = tl.minimum(start + chunk, vocab)
         cum = prefix
-        token = vocab - 1
-        found = 0
+        token = -1
+        last_live = start
         for v0 in range(start, end, BLOCK):
-            if found == 0:
+            if token < 0:
                 offs = v0 + tl.arange(0, BLOCK)
                 mask = offs < end
                 val = _residual_vals(logits_ptr, draft_ptr, offs, mask, row, drow, pid, temp, M, Z, all_accepted, logits_row_stride, stride_dp_b, stride_dp_s, stride_dp_v)  # fmt: skip
                 above = (cum + tl.cumsum(val, axis=0)) > target
                 if tl.max(above.to(tl.int32), axis=0) > 0:
                     token = v0 + tl.argmax(above.to(tl.int32), axis=0)
-                    found = 1
+                live = tl.max(tl.where(val > 0.0, offs, -1), axis=0)
+                last_live = tl.maximum(last_live, live)
                 cum += tl.sum(val, axis=0)
-        tl.store(predicts_ptr + last, token)
+        tl.store(predicts_ptr + last, tl.where(token >= 0, token, last_live))
     if (s == SPLITS - 1) & (target >= total):
         tl.store(predicts_ptr + last, vocab - 1)
 
