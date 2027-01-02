@@ -4,6 +4,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.ops.gemm import hc_mix
 from sglang.kernels.ops.gemm.hc_mix import (
     _FUSED_MIX_MAX_ROWS,
     fused_hc_mix,
@@ -78,6 +79,35 @@ def test_fused_hc_mix_no_less_accurate_than_eager():
 def test_fused_hc_mix_gate_rejects_prefill_rows():
     x, w_down, w_up = _make_inputs(_FUSED_MIX_MAX_ROWS + 1, torch.bfloat16)
     assert not fused_hc_mix_supported(x, w_down, w_up)
+
+
+def test_fused_hc_mix_gate_takes_prefill_rows_when_deterministic(monkeypatch):
+    monkeypatch.setattr(hc_mix, "_deterministic_inference", lambda: True)
+    x, w_down, w_up = _make_inputs(_FUSED_MIX_MAX_ROWS + 1, torch.bfloat16)
+    assert fused_hc_mix_supported(x, w_down, w_up)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 17, 64, 600])
+def test_deterministic_hc_mix_is_batch_invariant(num_tokens):
+    """A row has the same bits alone, in any batch and across runs.
+
+    The batches cover 16-, 32- and 64-row tiles and, at 600 rows, two launches.
+    """
+    x, w_down, w_up = _make_inputs(num_tokens, torch.bfloat16)
+    out = fused_hc_mix(x, w_down, w_up, HC_COUNT, HIDDEN_SIZE, deterministic=True)
+    ref = _reference_mix(x, w_down, w_up, HC_COUNT, HIDDEN_SIZE)
+    torch.testing.assert_close(
+        out.to(torch.float64), ref, **_TOLERANCES[torch.bfloat16]
+    )
+    for i in sorted({0, num_tokens // 2, num_tokens - 1}):
+        for lo in sorted({0, max(i - 20, 0)}):
+            part = fused_hc_mix(
+                x[lo : i + 1], w_down, w_up, HC_COUNT, HIDDEN_SIZE, deterministic=True
+            )
+            assert torch.equal(part[-1], out[i])
+    for _ in range(3):
+        again = fused_hc_mix(x, w_down, w_up, HC_COUNT, HIDDEN_SIZE, deterministic=True)
+        assert torch.equal(again, out)
 
 
 @pytest.mark.skipif(
