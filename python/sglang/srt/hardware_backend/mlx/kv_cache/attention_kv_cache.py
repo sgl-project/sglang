@@ -69,7 +69,14 @@ class ContiguousAttentionKVCache:
     instead of ``mx.concatenate``.  Lazy-allocated on first write.
     """
 
-    __slots__ = ("keys", "values", "offset", "max_seq_len")
+    __slots__ = (
+        "keys",
+        "values",
+        "offset",
+        "max_seq_len",
+        "_materialized_offset",
+        "_pool_ref",
+    )
 
     def __init__(
         self,
@@ -86,6 +93,10 @@ class ContiguousAttentionKVCache:
             self.values = None
         self.offset = 0
         self.max_seq_len = max_seq_len
+        self._materialized_offset = 0
+        self._pool_ref: (
+            tuple[MlxAttentionKVPool, int, int, int, mx.Dtype, list[int]] | None
+        ) = None
 
     def make_mask(self, N, return_array=False, window_size=None, **kwargs):
         return make_attention_mask(
@@ -117,17 +128,64 @@ class ContiguousAttentionKVCache:
         B, n_kv_heads, _, head_dim = self.keys.shape
         new_k = mx.zeros((B, n_kv_heads, new_max, head_dim), dtype=self.keys.dtype)
         new_v = mx.zeros((B, n_kv_heads, new_max, head_dim), dtype=self.values.dtype)
-        if self.offset > 0:
-            new_k[:, :, : self.offset, :] = self.keys[:, :, : self.offset, :]
-            new_v[:, :, : self.offset, :] = self.values[:, :, : self.offset, :]
+        valid = self._materialized_offset
+        if valid > 0:
+            new_k[:, :, :valid, :] = self.keys[:, :, :valid, :]
+            new_v[:, :, :valid, :] = self.values[:, :, :valid, :]
         self.keys = new_k
         self.values = new_v
         self.max_seq_len = new_max
+
+    def record_pooled_token(
+        self,
+        pool: MlxAttentionKVPool,
+        full_pool_idx: int,
+        slot: int,
+        n_kv_heads: int,
+        head_dim: int,
+        dtype: mx.Dtype,
+    ) -> None:
+        """Record a token written directly to the shared KV pool without copying."""
+        if self._pool_ref is None:
+            self._pool_ref = (pool, full_pool_idx, n_kv_heads, head_dim, dtype, [slot])
+        else:
+            self._pool_ref[5].append(slot)
+        self.offset += 1
+
+    def _materialize_pooled_tokens(self) -> None:
+        """Hydrate contiguous buffers from pending pooled decode slots if needed."""
+        if self._materialized_offset >= self.offset:
+            return
+        if self._pool_ref is None:
+            raise RuntimeError(
+                "ContiguousAttentionKVCache offset ahead of materialized tokens without pool ref"
+            )
+        pool, full_pool_idx, n_kv_heads, head_dim, dtype, pending_slots = self._pool_ref
+        if not pending_slots:
+            return
+        if self.keys is None:
+            self.max_seq_len = max(self.max_seq_len, self.offset)
+            self.keys = mx.zeros(
+                (1, n_kv_heads, self.max_seq_len, head_dim), dtype=dtype
+            )
+            self.values = mx.zeros(
+                (1, n_kv_heads, self.max_seq_len, head_dim), dtype=dtype
+            )
+        elif self.offset > self.max_seq_len:
+            self._grow(self.offset)
+        k_p, v_p = pool.get_kv(full_pool_idx, mx.array(pending_slots, dtype=mx.int32))
+        start = self._materialized_offset
+        end = start + len(pending_slots)
+        self.keys[:, :, start:end, :] = k_p.transpose(1, 0, 2)[None]
+        self.values[:, :, start:end, :] = v_p.transpose(1, 0, 2)[None]
+        pending_slots.clear()
+        self._materialized_offset = end
 
     def update_and_fetch(
         self, keys: mx.array, values: mx.array
     ) -> tuple[mx.array, mx.array]:
         """Append K/V and return all valid K/V up to current offset."""
+        self._materialize_pooled_tokens()
         if self.keys is None:
             self._allocate(keys)
         S = keys.shape[2]
@@ -137,16 +195,21 @@ class ContiguousAttentionKVCache:
         self.keys[:, :, self.offset : end, :] = keys
         self.values[:, :, self.offset : end, :] = values
         self.offset = end
+        self._materialized_offset = end
         return self.keys[:, :, :end, :], self.values[:, :, :end, :]
 
     def write_token(self, k: mx.array, v: mx.array) -> None:
         """Write one token. k, v shape: (1, n_kv_heads, 1, head_dim)."""
+        self._materialize_pooled_tokens()
+        if self.keys is None:
+            self._allocate(k)
         end = self.offset + 1
         if end > self.max_seq_len:
             self._grow(end)
         self.keys[:, :, self.offset : end, :] = k
         self.values[:, :, self.offset : end, :] = v
         self.offset = end
+        self._materialized_offset = end
 
     def get_kv(self, window: int | None = None) -> tuple[mx.array, mx.array]:
         """Return valid K/V: (1, n_kv_heads, min(offset, window), head_dim).
@@ -154,6 +217,7 @@ class ContiguousAttentionKVCache:
         ``window`` keeps only the trailing window a sliding-window layer can
         attend to; slicing it here costs one op instead of two.
         """
+        self._materialize_pooled_tokens()
         start = 0 if window is None else max(0, self.offset - window)
         return (
             self.keys[:, :, start : self.offset, :],
@@ -163,6 +227,8 @@ class ContiguousAttentionKVCache:
     def reset(self) -> None:
         """Reset for reuse, keeping allocated buffers."""
         self.offset = 0
+        self._materialized_offset = 0
+        self._pool_ref = None
 
 
 class WindowedAttentionKVCache:
