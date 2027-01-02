@@ -1,5 +1,6 @@
 """Byte-level parity with the existing norm/RoPE -> cast -> index_put path."""
 
+import os
 import sys
 
 import pytest
@@ -13,24 +14,33 @@ from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=40, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
+# Only test_negative_slots_are_skipped runs on CPU, under TRITON_INTERPRET=1.
+DEVICE = "cpu" if os.environ.get("TRITON_INTERPRET") == "1" else "cuda"
 
-def inputs(n, dtype=torch.bfloat16, strided=False, index_dtype=torch.int64):
+
+def inputs(
+    n, dtype=torch.bfloat16, strided=False, index_dtype=torch.int64, device="cuda"
+):
     torch.manual_seed(42)
     width = 1792 if strided else 512
-    x = torch.randn(n, width, device="cuda", dtype=dtype)[:, -512:]
-    weight = torch.randn(512, device="cuda", dtype=dtype) * 0.5 + 1
-    angles = torch.randn(1024, 32, device="cuda", dtype=torch.float32)
+    x = torch.randn(n, width, device=device, dtype=dtype)[:, -512:]
+    weight = torch.randn(512, device=device, dtype=dtype) * 0.5 + 1
+    angles = torch.randn(1024, 32, device=device, dtype=torch.float32)
     freq = torch.polar(torch.ones_like(angles), angles)
-    pos = torch.randint(0, 1024, (n,), device="cuda", dtype=index_dtype)
-    loc = torch.randperm(n + 17, device="cuda")[:n].to(index_dtype).contiguous()
-    cache = torch.zeros(n + 17, 512, device="cuda", dtype=torch.float8_e4m3fn)
+    pos = torch.randint(0, 1024, (n,), device=device, dtype=index_dtype)
+    loc = torch.randperm(n + 17, device=device)[:n].to(index_dtype).contiguous()
+    cache = torch.zeros(n + 17, 512, device=device, dtype=torch.float8_e4m3fn)
     return x, weight, freq, pos, loc, cache
 
 
 def reference(x, weight, freq, pos, loc, cache, eps=1e-6):
     y = x.clone()
     fused_norm_rope_inplace_triton(y, weight, eps, freq, positions=pos)
-    cache.view(torch.uint8)[loc.long()] = y.to(torch.float8_e4m3fn).view(torch.uint8)
+    # A row with a negative slot has no write target.
+    keep = loc >= 0
+    cache.view(torch.uint8)[loc[keep].long()] = (
+        y[keep].to(torch.float8_e4m3fn).view(torch.uint8)
+    )
 
 
 def check(x, weight, freq, pos, loc, cache, eps=1e-6):
@@ -61,6 +71,26 @@ def test_zero_and_negative_slots():
     x.zero_()
     loc[:10] -= cache.shape[0]
     check(x, weight, freq, pos, loc, cache)
+
+
+@pytest.mark.parametrize(
+    "index_dtype", [torch.int64, torch.int32], ids=["int64", "int32"]
+)
+def test_negative_slots_are_skipped(index_dtype):
+    """A row with a negative loc writes nothing; it never wraps to the last row."""
+    x, weight, freq, pos, _, cache = inputs(65, device=DEVICE)
+    # No valid row targets the last cache row, so only a wrapped -1 can write it.
+    loc = torch.randperm(cache.shape[0] - 1, device=DEVICE)[: x.shape[0]]
+    loc = loc.to(index_dtype)
+    loc[::4] = -1
+    keep = loc >= 0
+    expected = cache.clone()
+    fused_k_norm_rope_uniform_fp8(
+        x[keep], weight, 1e-6, freq, pos[keep], loc[keep], expected
+    )
+    fused_k_norm_rope_uniform_fp8(x, weight, 1e-6, freq, pos, loc, cache)
+    assert not cache.view(torch.uint8)[-1].any(), "a negative slot wrote the last row"
+    assert torch.equal(cache.view(torch.uint8), expected.view(torch.uint8))
 
 
 def test_fp8_overflow():
