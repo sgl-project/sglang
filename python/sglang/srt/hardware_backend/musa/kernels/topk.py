@@ -50,7 +50,7 @@ def topk_softmax_triton_kernel(
 ):
     curr_row_idx = tl.program_id(0)
 
-    FLOAT_MINIMUM = -10000.0
+    NEG_INF = float("-inf")
     LOG2E = 1.4426950408889634
 
     weights_local_final = tl.zeros((BLOCK_K,), dtype=tl.float32)
@@ -64,23 +64,25 @@ def topk_softmax_triton_kernel(
     row_offset = curr_row_idx * num_experts
 
     logits = tl.load(
-        gating_output_ptr + row_offset + offset, mask=mask_expert, other=FLOAT_MINIMUM
+        gating_output_ptr + row_offset + offset, mask=mask_expert, other=0.0
     )
     logits = tl.cast(logits, tl.float32)
+
+    if moe_softcapping > 0.0:
+        logits = moe_softcapping * tanh(logits / moe_softcapping)
 
     if has_correction_bias:
         bias = tl.load(correction_bias_ptr + offset, mask=mask_expert, other=0.0)
         logits = logits + bias
 
-    if moe_softcapping > 0.0:
-        logits = moe_softcapping * tanh(logits / moe_softcapping)
+    logits = tl.where(mask_expert, logits, NEG_INF)
 
     row_max = tl.max(logits, axis=0)
-    probs = tl.exp2((logits - row_max) * LOG2E)
+    probs = tl.where(mask_expert, tl.exp2((logits - row_max) * LOG2E), 0.0)
     row_sum = tl.sum(probs, axis=0)
     inv_row_sum = 1.0 / row_sum
     probs = probs * inv_row_sum
-    probs = tl.where(mask_expert, probs, FLOAT_MINIMUM)
+    probs = tl.where(mask_expert, probs, NEG_INF)
 
     weights_selected_sum = 0.0
     for k_idx in range(K):
@@ -96,7 +98,7 @@ def topk_softmax_triton_kernel(
         )
         weights_selected_sum += top_k_value
 
-        probs = tl.where(offset == top_k_index, FLOAT_MINIMUM, probs)
+        probs = tl.where(offset == top_k_index, NEG_INF, probs)
 
     if renormalize_flag:
         weights_local_final = weights_local_final / weights_selected_sum
@@ -192,7 +194,7 @@ def topk_sigmoid_triton_kernel(
 ):
     curr_row_idx = tl.program_id(0)
 
-    FLOAT_MINIMUM = -10000.0
+    NEG_INF = float("-inf")
     LOG2E = 1.4426950408889634
 
     weights_local_final = tl.zeros((BLOCK_K,), dtype=tl.float32)
@@ -206,7 +208,7 @@ def topk_sigmoid_triton_kernel(
     row_offset = curr_row_idx * num_experts
 
     x = tl.load(
-        gating_output_ptr + row_offset + offset, mask=mask_expert, other=FLOAT_MINIMUM
+        gating_output_ptr + row_offset + offset, mask=mask_expert, other=0.0
     )
     x = tl.cast(x, tl.float32)
 
@@ -226,7 +228,7 @@ def topk_sigmoid_triton_kernel(
     else:
         probs_for_choice = probs
 
-    probs_for_choice = tl.where(mask_expert, probs_for_choice, FLOAT_MINIMUM)
+    probs_for_choice = tl.where(mask_expert, probs_for_choice, NEG_INF)
 
     weights_selected_sum = 0.0
     for k_idx in range(K):
@@ -243,7 +245,7 @@ def topk_sigmoid_triton_kernel(
         weights_selected_sum += top_k_value
 
         probs_for_choice = tl.where(
-            offset == top_k_index, FLOAT_MINIMUM, probs_for_choice
+            offset == top_k_index, NEG_INF, probs_for_choice
         )
 
     if renormalize_flag:
