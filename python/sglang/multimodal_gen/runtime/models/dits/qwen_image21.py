@@ -99,7 +99,16 @@ logger = init_logger(__name__)
 # the affected site then runs its eager chain.
 _npu_silu_mul = None
 _npu_rmsnorm_cast_before_weight = None
+_apply_complex_rope_npu = None
+_can_use_complex_rope_npu = None
 if _is_npu:
+    from sglang.kernels.ops.diffusion import (
+        apply_complex_rope_npu as _apply_complex_rope_npu,
+    )
+    from sglang.kernels.ops.diffusion import (
+        can_use_complex_rope_npu as _can_use_complex_rope_npu,
+    )
+
     try:
         from sgl_kernel_npu.operators.diffusion import (
             rmsnorm_cast_before_weight as _npu_rmsnorm_cast_before_weight,
@@ -202,6 +211,20 @@ def apply_rope(x, rope):
     if _is_cuda and x.is_cuda:
         return _ROPE_FUSION.run(
             lambda: fused_complex_rope(x, rope),
+            lambda: _eager_rope(x, rope),
+            logger=logger,
+        )
+    if (
+        _is_npu
+        and _can_use_complex_rope_npu is not None
+        and _apply_complex_rope_npu is not None
+        and x.device.type == "npu"
+        and x.ndim == 4
+        and rope.ndim == 2
+        and _can_use_complex_rope_npu(x, rope)
+    ):
+        return _ROPE_FUSION.run(
+            lambda: _apply_complex_rope_npu(x, rope),
             lambda: _eager_rope(x, rope),
             logger=logger,
         )
