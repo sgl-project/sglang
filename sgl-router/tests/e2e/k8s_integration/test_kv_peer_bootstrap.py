@@ -57,6 +57,7 @@ from conftest import (  # type: ignore[import-not-found]
     _poll_until,
     _port_forward_start,
     _wait_for_deployment_ready,
+    _wait_for_pod_ready,
 )
 
 logger = logging.getLogger(__name__)
@@ -413,6 +414,66 @@ def _pod_clients(pods: list[str]) -> Iterator[list[_PodClient]]:
 # --------------------------------------------------------------------------
 # tests
 # --------------------------------------------------------------------------
+
+
+@pytest.mark.slow
+def test_dns_peer_bootstrap_without_api_token(worker_url):
+    """A static-worker router can join the warm fleet with DNS alone."""
+    warm_pods = _settled_fleet()
+    with _pod_clients(warm_pods) as clients:
+        target = _publish_and_quiesce(clients, worker_url, WARM_CHAINS)
+        warm_view = _assert_views_agree(clients)
+
+    # Match the worker URL in the snapshot without watching EndpointSlices.
+    (worker,) = [p for p in _pods("app=sglang-kv") if _is_live(p)]
+    worker_ip = worker["status"]["podIP"]
+    pod = "sgl-router-dns-joiner"
+    _apply_from_stdin(
+        f"""
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {pod}
+  namespace: {NAMESPACE}
+spec:
+  automountServiceAccountToken: false
+  containers:
+    - name: router
+      image: sgl-router:e2e
+      imagePullPolicy: Never
+      env:
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+      args:
+        - --host=0.0.0.0
+        - --port=8090
+        - --model-id=tiny
+        - --tokenizer-path=/etc/tokenizer/tiny.json
+        - --policy=cache_aware
+        - --worker-urls=http://{worker_ip}:8000
+        - --kv-peer-dns-host={ROUTER_DEPLOY}
+        - --kv-bootstrap-timeout-ms=20000
+      readinessProbe:
+        httpGet:
+          path: /readyz
+          port: 8090
+        periodSeconds: 2
+"""
+    )
+    try:
+        _wait_for_pod_ready(pod)
+        with _pod_clients([warm_pods[0], pod]) as clients:
+            # No events since the join: only a snapshot can supply these chains.
+            _await_quiesce(clients, target)
+            assert _assert_views_agree(clients) == warm_view
+            assert "sgl_router_kv_bootstrap_settled 1\n" in clients[1].metrics()
+            chain = [8_000_001, 8_000_002]
+            _publish_and_quiesce(clients, worker_url, [chain])
+            assert any(path == tuple(chain) for path, _ in _assert_views_agree(clients))
+    finally:
+        _kubectl("delete", "pod", pod, "-n", NAMESPACE, "--ignore-not-found")
 
 
 @pytest.mark.slow

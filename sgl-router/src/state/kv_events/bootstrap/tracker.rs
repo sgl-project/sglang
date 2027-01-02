@@ -719,14 +719,14 @@ mod tests {
     }
 
     /// The disabled case must stay distinguishable from the finished case, or a
-    /// router with no `--kv-peer-selector` would start holding batches.
+    /// router without peer discovery would start holding batches.
     #[test]
     fn disabled_tracker_is_not_enabled() {
         let t = BootstrapTracker::disabled();
         assert!(t.settled());
         assert!(
             !t.enabled(),
-            "no selector configured ⇒ never register ranks"
+            "no peer discovery configured ⇒ never register ranks"
         );
     }
 

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod k8s;
+pub mod peer_dns;
 pub mod static_urls;
 pub mod types;
 pub use types::*;

@@ -75,8 +75,8 @@ pub async fn metrics(State(ctx): State<Arc<AppContext>>) -> impl IntoResponse {
             ctx.block_size_oracle.get().unwrap_or(0),
         ));
     }
-    // A local tree alone does not mean peer bootstrap is on; the selector does.
-    if let (Some(index), Some(_)) = (ctx.kv_index.as_ref(), ctx.config.discovery.peer_selector()) {
+    // Both DNS and EndpointSlice discovery use the same bootstrap tracker.
+    if let Some(index) = ctx.kv_index.as_ref().filter(|i| i.bootstrap().enabled()) {
         body.push_str(&render_kv_peers(&index.peers()));
         body.push_str(&render_kv_bootstrap(
             &index.bootstrap(),
@@ -193,13 +193,12 @@ fn push_closed_counter(
     }
 }
 
-/// Render the peer-discovery series, emitted only with a peer selector and a
-/// local tree. `synced` separates "not told yet" from "told and alone".
+/// Render the peer-discovery series for routers with peer bootstrap enabled.
 fn render_kv_peers(peers: &PeerRegistry) -> String {
     let (len, synced) = peers.len_and_synced();
     let mut out = String::new();
     out.push_str(
-        "# HELP sgl_router_kv_bootstrap_peers Ready sibling router replicas this replica could pull a cache-aware tree snapshot from. 0 with sgl_router_kv_bootstrap_peers_synced=1 means the fleet genuinely has no other ready replica; 0 with synced=0 means peer discovery has not reported yet (check RBAC for endpointslices on the router's own Service).\n",
+        "# HELP sgl_router_kv_bootstrap_peers Sibling routers available for a KV snapshot. An empty set after sync can also mean repeated DNS lookup failures.\n",
     );
     out.push_str("# TYPE sgl_router_kv_bootstrap_peers gauge\n");
     out.push_str(&format!("sgl_router_kv_bootstrap_peers {len}\n"));
@@ -437,13 +436,12 @@ mod tests {
         assert!(warm.contains("sgl_router_kv_bootstrap_peers_synced 1\n"));
     }
 
-    /// A router that cannot peer-bootstrap — no local tree, or no selector —
-    /// emits no series rather than a confidently wrong 0. The live wiring is
-    /// part of the claim, hence the full scrape.
+    /// Only an enabled tracker emits peer series, regardless of how peers
+    /// were discovered.
     #[tokio::test]
-    async fn kv_peer_series_require_a_peer_selector() {
-        use crate::config::{DiscoveryBackend, K8sDiscoveryConfig, K8sDiscoveryMode};
-        use crate::state::kv_events::KvEventIndex;
+    async fn kv_peer_series_require_peer_bootstrap() {
+        use crate::state::kv_events::{BlockSizeOracle, KvEventIndex};
+        use std::time::Duration;
 
         let scrape = |ctx: Arc<AppContext>| async move {
             let res = crate::server::app::build_router(ctx)
@@ -458,41 +456,30 @@ mod tests {
             let body = res.into_body().collect().await.unwrap().to_bytes();
             String::from_utf8(body.to_vec()).unwrap()
         };
-        let with_selector = || {
-            DiscoveryBackend::K8s(K8sDiscoveryConfig {
-                namespace: "ns".into(),
-                mode: K8sDiscoveryMode::Plain {
-                    label_selector: "app=sglang".into(),
-                },
-                peer_selector: Some("kubernetes.io/service-name=sgl-router".into()),
-                version_group_label: None,
-            })
-        };
-
-        let mut ctx = AppContext::stub();
-        ctx.config.discovery = with_selector();
         assert!(
-            !scrape(Arc::new(ctx))
+            !scrape(Arc::new(AppContext::stub()))
                 .await
                 .contains("sgl_router_kv_bootstrap_peers"),
             "a router with no local tree emits no peer series at all",
         );
 
-        let index = KvEventIndex::new();
-        index.peers().replace(vec!["http://sibling:30000".into()]);
-
         let mut ctx = AppContext::stub();
-        ctx.kv_index = index.snapshot_source();
+        ctx.kv_index = KvEventIndex::new().snapshot_source();
         assert!(
             !scrape(Arc::new(ctx))
                 .await
                 .contains("sgl_router_kv_bootstrap_peers"),
-            "a router without --kv-peer-selector emits no peer series",
+            "a local tree with bootstrap disabled emits no peer series",
         );
 
+        let index = KvEventIndex::new_with_bootstrap(
+            reqwest::Client::new(),
+            BlockSizeOracle::new(),
+            Arc::new(BootstrapTracker::new(Duration::from_secs(60))),
+        );
+        index.peers().replace(vec!["http://sibling:30000".into()]);
         let mut ctx = AppContext::stub();
         ctx.kv_index = index.snapshot_source();
-        ctx.config.discovery = with_selector();
         let body = scrape(Arc::new(ctx)).await;
         assert!(body.contains("sgl_router_kv_bootstrap_peers 1\n"));
         assert!(body.contains("sgl_router_kv_bootstrap_peers_synced 1\n"));
