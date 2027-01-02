@@ -64,12 +64,17 @@ def _qk_norm_rope(rows, fused):
 @marker.parametrize("rows", [4097, 16385], ci_vals=[4097])
 @marker.benchmark("impl", ["eager", "jit"], unit="ms")
 def benchmark(operator: str, rows: int, impl: str):
+    from sglang.kernels.ops.diffusion.common.magi2_cuda import REFINER_CUDA_CAPS
+
     if (
         torch.version.cuda is None
+        or torch.version.hip is not None
         or not torch.cuda.is_available()
-        or torch.cuda.get_device_capability() != (9, 0)
+        or torch.cuda.get_device_capability() not in REFINER_CUDA_CAPS
     ):
-        return marker.skip("MAGI-2 BF16 refiner fusions require Hopper")
+        return marker.skip(
+            "MAGI-2 BF16 refiner fusions require Hopper or Blackwell (SM90+)"
+        )
 
     fused = impl == "jit"
     if operator == "swiglu7":
