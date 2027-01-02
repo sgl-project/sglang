@@ -149,6 +149,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils import (
     is_cuda,
     is_gfx95_supported,
+    is_hip,
     is_npu,
     logger,
 )
@@ -725,7 +726,7 @@ def _use_qwen4_varlen_prefill(
     dilation: int,
 ) -> bool:
     if (
-        not is_cuda()
+        not (is_cuda() or is_hip())
         or mode
         not in (
             ForwardMode.EXTEND,
