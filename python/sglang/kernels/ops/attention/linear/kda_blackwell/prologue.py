@@ -149,10 +149,26 @@ def kda_prologue_fused(
     tensors and reusing caller-supplied workspace buffers when provided.
     """
     T, Hv, K = q.shape
-    kR = torch.empty((T, Hv, K), dtype=torch.bfloat16, device=q.device) if out_kR is None else out_kR
-    kgw = torch.empty((T, Hv, K), dtype=torch.bfloat16, device=q.device) if out_kgw is None else out_kgw
-    qg = torch.empty((T, Hv, K), dtype=torch.bfloat16, device=q.device) if out_qg is None else out_qg
-    g_cu = torch.empty((T, Hv, K), dtype=torch.float32, device=q.device) if out_gcu is None else out_gcu
+    kR = (
+        torch.empty((T, Hv, K), dtype=torch.bfloat16, device=q.device)
+        if out_kR is None
+        else out_kR
+    )
+    kgw = (
+        torch.empty((T, Hv, K), dtype=torch.bfloat16, device=q.device)
+        if out_kgw is None
+        else out_kgw
+    )
+    qg = (
+        torch.empty((T, Hv, K), dtype=torch.bfloat16, device=q.device)
+        if out_qg is None
+        else out_qg
+    )
+    g_cu = (
+        torch.empty((T, Hv, K), dtype=torch.float32, device=q.device)
+        if out_gcu is None
+        else out_gcu
+    )
 
     can_use_jit = (
         K == 128
@@ -173,7 +189,11 @@ def kda_prologue_fused(
     )
     if can_use_jit:
         a_log_arg = A_log.contiguous() if A_log is not None else None
-        dt_bias_arg = dt_bias.contiguous() if (A_log is not None and dt_bias is not None) else None
+        dt_bias_arg = (
+            dt_bias.contiguous()
+            if (A_log is not None and dt_bias is not None)
+            else None
+        )
         _jit_kda_blackwell_prologue_module().run_prologue(
             q,
             k,
