@@ -523,6 +523,7 @@ __quickreduce_device_inline__ half2 scaled_bfloat162_to_half2(nv_bfloat162 value
 template <typename T, class Codec, bool cast_bf2half>
 struct AllReduceTwoshot {
   static_assert(sizeof(T) == 2);
+  static_assert(Codec::kTransmittedTileSize <= kTileSize, "a buffer slot holds one tile");
 
   static constexpr int kWorldSize = Codec::kWorldSize;
 

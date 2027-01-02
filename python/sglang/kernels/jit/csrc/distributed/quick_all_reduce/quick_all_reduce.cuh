@@ -1,5 +1,5 @@
 // Lower-latency JIT copy of sgl-kernel's kernels/aot/csrc/allreduce/quick_all_reduce.cuh, cut to the
-// INT4 and INT8 codecs at TP4 on bf16 data reduced in fp16; same buffer sizes, flags and arithmetic, so
+// INT4 and INT8 codecs at TP4 on bf16 data reduced in fp16; same flags and arithmetic, so
 // its outputs are bit-identical.
 #pragma once
 
