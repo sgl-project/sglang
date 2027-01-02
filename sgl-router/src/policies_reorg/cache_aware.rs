@@ -468,6 +468,56 @@ impl CacheAwarePolicy {
         candidates
     }
 
+    /// A replicated preamble can keep new engines out of every pick.
+    fn warm_up_cold_engine(
+        &self,
+        admitted: &[Candidate<'_>],
+        engines: &[Arc<Worker>],
+        owns_prefix: impl Fn(&str) -> bool,
+        input_tokens: u64,
+        load: &EngineReportedLoadSnapshot,
+    ) -> Result<Option<Pick>, PickError> {
+        // The candidates are sorted by uncached tokens before admission.
+        let [best, .., last] = admitted else {
+            return Ok(None);
+        };
+        if best.uncached_tokens != last.uncached_tokens
+            || best.uncached_tokens < input_tokens.div_ceil(2)
+        {
+            return Ok(None);
+        }
+        let mut cold = engines.iter().filter(|e| !owns_prefix(&e.url)).peekable();
+        if cold.peek().is_none() {
+            return Ok(None);
+        }
+        // Missing reports can change the load order when cold engines join the comparison.
+        let loads = CandidateLoads::new(Some(load), engines);
+        let mut target = None;
+        for engine in cold {
+            if target.is_none_or(|other| loads.compare_prefill_engines(engine, other).is_lt())
+                && self.check(engine, load)?.is_none()
+            {
+                target = Some(engine);
+            }
+        }
+        let Some(engine) = target else {
+            return Ok(None);
+        };
+        // A newly warmed owner may be idle too. Allow ties while another owner is busier.
+        let mut busier_owner = false;
+        for owner in admitted {
+            match loads.compare_prefill_engines(engine, owner.engine) {
+                Ordering::Greater => return Ok(None),
+                Ordering::Less => busier_owner = true,
+                Ordering::Equal => {}
+            }
+        }
+        Ok(busier_owner.then(|| Pick {
+            engine: Arc::clone(engine),
+            reason: "affinity_load",
+        }))
+    }
+
     /// `None` when admitted.
     fn check(
         &self,
@@ -557,6 +607,23 @@ impl Policy for CacheAwarePolicy {
                     )
                 })
             };
+            if self.config.mode == AffinityMode::Prefer
+                && self.config.cache_affinity_min_match_ratio.is_none()
+                && media_winners.is_empty()
+                && signal
+                    .as_ref()
+                    .is_some_and(|s| s.pending_winners.is_empty())
+            {
+                if let Some(pick) = self.warm_up_cold_engine(
+                    &admitted,
+                    engines,
+                    owns_prefix,
+                    request.input_tokens,
+                    &load,
+                )? {
+                    return Ok(pick);
+                }
+            }
             let affinity = admitted.first().map(|c| Pick {
                 engine: Arc::clone(c.engine),
                 reason: "cache_candidate",

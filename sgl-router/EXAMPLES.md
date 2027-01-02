@@ -126,12 +126,24 @@ its own. Keep client concurrency below `engines x --max-inflight-requests`.
 Both modes keep a request on the engine holding its prefix. They differ when that
 engine is busy.
 
-- **`--affinity-mode prefer`** (default): the owner wins until it fails admission. You
-  get the best cache reuse, but a hot prefix keeps its owner at the cap.
+- **`--affinity-mode prefer`** (default): the owner normally wins until it fails
+  admission. A shared prefix can let a cold engine warm up as described below.
 - **`--affinity-mode balanced`**: the router also samples a less-loaded alternative. It
   moves the request there when the owner's load is above both
   `alternative x --affinity-load-factor` and `alternative + --affinity-load-gap`. Some
   cache hits are given up to keep both engines below the cap.
+
+When scaling out with `cache_aware` and `prefer`, a shared system prompt can
+make every request a hit on the original engines. With no explicit match ratio,
+the router can warm up an engine without a qualifying hit if at least two
+admitted candidates all match the same length, at most half the prompt. The
+new choice must pass admission, be no busier than the best owner and be less
+busy than another owner. Pending and media placements keep their affinity.
+
+An explicit `--cache-affinity-min-match-ratio` disables this exception. For
+example, with a 2,000-token preamble in a 4,064-token request, the `0.2` in
+the example above still allows the preamble alone to win. Set the ratio to
+`0.6` to require a deeper match, or omit it for automatic warm-up.
 
 ```bash
   --affinity-mode balanced --affinity-balanced-by running-requests \
@@ -155,7 +167,7 @@ From most cache-sticky to most balanced:
 
 | Change | Effect |
 | --- | --- |
-| `--affinity-mode prefer` | The owner wins until it fails admission. |
+| `--affinity-mode prefer` | The owner wins subject to admission and the shared-prefix exception above. |
 | `--affinity-mode balanced` | Leave the owner when its pending prefill is more than 2x and 1024 tokens above the alternative's. |
 | `... --affinity-balanced-by running-requests --affinity-load-factor 1.5 --affinity-load-gap 4` | Leave the owner when it runs more than 1.5x and 4+ more requests. This reacts to decode load too. |
 | `--cache-affinity-min-matched-tokens 4096 --cache-affinity-min-match-ratio 0.5` | Only long hits get affinity. Short ones are load-balanced. |

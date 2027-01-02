@@ -99,7 +99,8 @@ prefill groups only; decode groups use load-aware (`power_of_two`) unless they s
 A and B are checked against the same group admission limits (for example
 `max_kv_usage` or `max_waiting_requests`; see [configuration examples](#2-configuration-examples)).
 
-- **`prefer` mode (default):** use A if it passes admission.
+- **`prefer` mode (default):** use A if it passes admission, subject to the
+  [shared-prefix warm-up rule](EXAMPLES.md#prefer-or-balanced) for `cache_aware`.
 - **`balanced` mode:** also pick a B engine and compare the loads of A and B.
   - Switch to B only when it is clearly less loaded:
     `load(A) > load_factor × load(B)` **and** `load(A) − load(B) > load_gap`
