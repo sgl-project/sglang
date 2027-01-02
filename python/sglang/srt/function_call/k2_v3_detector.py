@@ -152,8 +152,8 @@ class K2V3Detector(BaseFormatDetector):
         return self._drain_stream(tools, flush=True)
 
     def _drain_stream(self, tools: List[Tool], *, flush: bool) -> StreamingParseResult:
-        normal_parts: list[str] = []
-        calls: list[ToolCallItem] = []
+        output = StreamingParseResult()
+        calls = output.calls
 
         while self._buffer:
             if self._at_stream_start:
@@ -163,7 +163,7 @@ class K2V3Detector(BaseFormatDetector):
                 if state == "hold":
                     break
                 if state == "consumed":
-                    normal_parts.append(reasoning_prefix)
+                    output.append_text(reasoning_prefix)
                     continue
                 self._at_stream_start = False
 
@@ -186,7 +186,7 @@ class K2V3Detector(BaseFormatDetector):
             else:
                 group_start = self._buffer.find(self._TOOL_CALLS_START)
                 if group_start != -1 and (start == -1 or group_start < start):
-                    normal_parts.append(self._buffer[:group_start])
+                    output.append_text(self._buffer[:group_start])
                     self._buffer = self._buffer[
                         group_start + len(self._TOOL_CALLS_START) :
                     ]
@@ -197,33 +197,33 @@ class K2V3Detector(BaseFormatDetector):
                 visible, hold = self._split_visible_stream_text(
                     self._buffer, flush=flush
                 )
-                normal_parts.append(visible)
+                output.append_text(visible)
                 self._buffer = hold
                 break
 
             prefix = self._buffer[:start]
-            normal_parts.append(self._strip_group_tokens(prefix))
+            output.append_text(self._strip_group_tokens(prefix))
             self._buffer = self._buffer[start:]
 
             body_start = len(self._TOOL_CALL_START)
             end = self._buffer.find(self._TOOL_CALL_END, body_start)
             if end == -1:
                 if flush:
-                    normal_parts.append(self._buffer)
+                    output.append_text(self._buffer)
                     self._buffer = ""
                 break
 
             raw_block = self._buffer[: end + len(self._TOOL_CALL_END)]
             parsed = self._parse_block(self._buffer[body_start:end], tools)
             if parsed is None:
-                normal_parts.append(raw_block)
+                output.append_text(raw_block)
             else:
                 new_items = self._items_from_calls(parsed, tools, self._next_tool_index)
                 calls.extend(new_items)
                 self._next_tool_index += len(new_items)
             self._buffer = self._buffer[end + len(self._TOOL_CALL_END) :]
 
-        return StreamingParseResult(normal_text="".join(normal_parts), calls=calls)
+        return output
 
     def _parse_complete_region(
         self, text: str, tools: List[Tool]

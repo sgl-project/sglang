@@ -438,14 +438,16 @@ class ResponseParser:
         )
 
     def _can_grow(self, kind: str, field: ResponseTemplateField, m: Any) -> bool:
-        r"""Whether a *complete* match ending at the current buffer edge could still
-        change as more input arrives -- in which case we defer rather than commit. A
-        match ending before the edge has already seen its terminating byte and is
-        final. At the edge: zero-width matches (`$` / `\Z`) are only real at true
-        EOS; a fully-present literal that no other literal in its set extends cannot
-        grow (the fast path that keeps literal delimiters zero-latency); anything
-        else (regex delimiters, prefix-overlapping literal lists) might."""
         if m.end() != len(self._buffer):
+            # `$` can match just before a terminal newline. A multiline anchor
+            # remains valid there even when more input arrives.
+            if m.end() == len(self._buffer) - 1 and self._buffer.endswith("\n"):
+                extended = m.re.match(self._buffer + " ", m.start())
+                return (
+                    extended is None
+                    or extended.span() != m.span()
+                    or extended.groupdict() != m.groupdict()
+                )
             return False
         if m.start() == m.end():
             return True

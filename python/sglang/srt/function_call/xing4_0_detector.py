@@ -222,26 +222,26 @@ class Xing4_0Detector(BaseFormatDetector):
         self, new_text: str, tools: List[Tool]
     ) -> StreamingParseResult:
         self._buffer += new_text
-        content = ""
-        calls: List[ToolCallItem] = []
+        output = StreamingParseResult()
+        calls = output.calls
 
         while True:
             start_idx = self._buffer.find(self.bot_token)
             if start_idx == -1:
                 partial_len = _partial_suffix_len(self._buffer, self.bot_token)
                 if partial_len:
-                    content += self._buffer[:-partial_len]
+                    output.append_text(self._buffer[:-partial_len])
                     self._buffer = self._buffer[-partial_len:]
                 else:
-                    content += self._buffer
+                    output.append_text(self._buffer)
                     self._buffer = ""
-                return StreamingParseResult(normal_text=content, calls=calls)
+                return output
 
-            content += self._buffer[:start_idx]
+            output.append_text(self._buffer[:start_idx])
             self._buffer = self._buffer[start_idx:]
             end_idx = self._buffer.find(self.eot_token)
             if end_idx == -1:
-                return StreamingParseResult(normal_text=content, calls=calls)
+                return output
 
             end_pos = end_idx + len(self.eot_token)
             tool_text = self._buffer[:end_pos]

@@ -598,8 +598,8 @@ class HunyuanDetector(BaseFormatDetector):
             return StreamingParseResult()
 
     def _continue_streaming(self, tools: List[Tool]) -> StreamingParseResult:
-        calls: List[ToolCallItem] = []
-        normal = []
+        output = StreamingParseResult()
+        calls = output.calls
         while True:
             if self._streaming_tool_name is None:
                 marker = self._marker_regex.search(self._buffer)
@@ -610,17 +610,17 @@ class HunyuanDetector(BaseFormatDetector):
                     )
                     end = len(self._buffer) - partial
                     if not self._in_wrapper:
-                        normal.append(self._buffer[:end])
+                        output.append_text(self._buffer[:end])
                     self._buffer = self._buffer[end:]
                     break
 
                 if not self._in_wrapper:
-                    normal.append(self._buffer[: marker.start()])
+                    output.append_text(self._buffer[: marker.start()])
                 if marker[0] != self.tool_call_start_token:
                     if marker[0] == self.eot_token and not (
                         self._in_wrapper or self._after_bare_call
                     ):
-                        normal.append(self.eot_token)
+                        output.append_text(self.eot_token)
                     self._after_bare_call = False
                     self._in_wrapper = marker[0] == self.bot_token
                     self._buffer = self._buffer[marker.end() :]
@@ -680,7 +680,7 @@ class HunyuanDetector(BaseFormatDetector):
             if self._streaming_tool_name is not None:
                 break  # current tool still open; need more data.
 
-        return StreamingParseResult(normal_text="".join(normal), calls=calls)
+        return output
 
     def _stream_args(self, tools: List[Tool]) -> List[ToolCallItem]:
         """Emit argument-JSON deltas for the currently-open tool call."""
@@ -804,7 +804,7 @@ class HunyuanDetector(BaseFormatDetector):
             if not self._in_wrapper and not self._buffer.startswith(
                 self.tool_call_start_token
             ):
-                result.normal_text += self._buffer
+                result.append_text(self._buffer)
             self._buffer = ""
             self._in_wrapper = False
         return result

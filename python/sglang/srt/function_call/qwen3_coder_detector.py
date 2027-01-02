@@ -315,8 +315,8 @@ class Qwen3CoderDetector(BaseFormatDetector):
         if not self._buffer:
             return StreamingParseResult()
 
-        calls = []
-        normal_text_chunks = []
+        output = StreamingParseResult()
+        calls = output.calls
 
         while True:
             # Working text slice
@@ -512,7 +512,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
             if next_open_angle == -1:
                 # This entire segment is plain text
                 if not self.is_inside_tool_call:
-                    normal_text_chunks.append(current_slice)
+                    output.append_text(current_slice)
                 # [FIX] If inside tool call, discard this text (usually \n), don't append
                 self.parsed_pos += len(current_slice)
                 continue
@@ -540,7 +540,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
                 else:
                     # Just a plain '<' symbol
                     if not self.is_inside_tool_call:
-                        normal_text_chunks.append("<")
+                        output.append_text("<")
                     self.parsed_pos += 1
                     continue
 
@@ -548,7 +548,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
                 # '<' is in the middle
                 text_segment = current_slice[:next_open_angle]
                 if not self.is_inside_tool_call:
-                    normal_text_chunks.append(text_segment)
+                    output.append_text(text_segment)
                 # [FIX] If inside tool call, discard whitespace/text before Tag
                 self.parsed_pos += next_open_angle
                 continue
@@ -559,8 +559,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
             self._buffer = self._buffer[self.parsed_pos :]
             self.parsed_pos = 0
 
-        normal_text = "".join(normal_text_chunks) if normal_text_chunks else ""
-        return StreamingParseResult(calls=calls, normal_text=normal_text)
+        return output
 
     def supports_structural_tag(self) -> bool:
         return True

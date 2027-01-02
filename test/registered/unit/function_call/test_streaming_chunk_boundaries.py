@@ -628,6 +628,37 @@ class TestStreamingChunkBoundaries(CustomTestCase):
             set(SAMPLES) | set(NOT_COVERED), set(FunctionCallParser.ToolCallParserEnum)
         )
 
+    def test_text_around_batched_calls(self):
+        """A detector processing several calls in one step keeps trailing text last."""
+        for name in (
+            "dots",
+            "ernie55",
+            "gemma4",
+            "granite_toolcall_parser",
+            "hunyuan",
+            "inkling",
+            "iquest_q1",
+            "k2_horizon",
+            "kimi_k2",
+            "minimax-m2",
+            "minimax-m3",
+            "poolside_v1",
+            "qwen3_coder",
+            "spark25",
+            "xing4_0",
+        ):
+            with self.subTest(parser=name):
+                parser = FunctionCallParser(tools=TOOLS, tool_call_parser=name)
+                raw = "Before." + SAMPLES[name].text() + "After."
+                order = []
+                for text, calls in parser.parse_stream_segments(raw, finished=True):
+                    if text.strip():
+                        order.append(text.strip())
+                    order.extend(call.name for call in calls if call.name)
+                self.assertEqual(
+                    order, ["Before.", "get_weather", "get_time", "After."]
+                )
+
     def test_samples_parse_without_streaming(self):
         for name, sample in SAMPLES.items():
             with self.subTest(parser=name):

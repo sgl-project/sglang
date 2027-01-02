@@ -386,10 +386,12 @@ class BaseFormatDetector(ABC):
                 # error paths do. A detector that keeps its text outside
                 # _buffer must send it in one step.
                 break
-            if step.normal_text and results[-1].calls:
-                results.append(StreamingParseResult())
-            results[-1].normal_text += step.normal_text
-            results[-1].calls.extend(step.calls)
+            for segment in step.segments():
+                if segment.normal_text and results[-1].calls:
+                    results.append(segment)
+                else:
+                    results[-1].normal_text += segment.normal_text
+                    results[-1].calls.extend(segment.calls)
         else:
             logger.error(
                 "%s still makes progress after %d steps on one chunk; the rest "
@@ -410,7 +412,7 @@ class BaseFormatDetector(ABC):
         self, tools: List[Tool]
     ) -> List[StreamingParseResult]:
         """Flush buffered output in generation order."""
-        return [self.finish(tools)]
+        return self.finish(tools).segments()
 
     def finish(self, tools: List[Tool]) -> StreamingParseResult:
         """Called once when the stream ends; flush any buffered state.

@@ -130,8 +130,8 @@ class MinimaxM2Detector(InvokeFormatDetector):
         self, new_text: str, tools: List[Tool]
     ) -> StreamingParseResult:
         self._buf += new_text
-        normal = ""
-        calls: List[ToolCallItem] = []
+        output = StreamingParseResult()
+        calls = output.calls
 
         # Build tool indices for validation
         if not hasattr(self, "_tool_indices"):
@@ -140,7 +140,7 @@ class MinimaxM2Detector(InvokeFormatDetector):
         while True:
             # If we're not in a tool call and don't see a start token, return normal text
             if not self._in_tool_call and self.tool_call_start_token not in self._buf:
-                normal += self._buf
+                output.append_text(self._buf)
                 self._buf = ""
                 break
 
@@ -148,11 +148,11 @@ class MinimaxM2Detector(InvokeFormatDetector):
             if not self._in_tool_call:
                 s = self._buf.find(self.tool_call_start_token)
                 if s == -1:
-                    normal += self._buf
+                    output.append_text(self._buf)
                     self._buf = ""
                     break
 
-                normal += self._buf[:s]
+                output.append_text(self._buf[:s])
                 self._buf = self._buf[s:]
 
                 self._in_tool_call = True
@@ -267,7 +267,7 @@ class MinimaxM2Detector(InvokeFormatDetector):
                     # Tool call not complete yet, wait for more text
                     break
 
-        return StreamingParseResult(normal_text=normal, calls=calls)
+        return output
 
     def _parse_and_stream_parameters(
         self, text_to_parse: str, tools: List[Tool]

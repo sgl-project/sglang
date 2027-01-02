@@ -221,15 +221,15 @@ class KimiK2Detector(BaseFormatDetector):
             self._buffer = hold
             return StreamingParseResult(normal_text=_strip_special_tokens(emit))
 
-        normal_text_parts: list[str] = []
-        calls: list[ToolCallItem] = []
+        output = StreamingParseResult()
+        calls = output.calls
 
         try:
             while True:
                 buffer = self._buffer
 
                 # Locate next <|tool_call_begin|>, draining any prefix as text.
-                begin_idx = self._locate_tool_call_start(buffer, normal_text_parts)
+                begin_idx = self._locate_tool_call_start(buffer, output)
                 if begin_idx is None:
                     break
                 buffer = self._buffer
@@ -338,18 +338,14 @@ class KimiK2Detector(BaseFormatDetector):
                 self.current_tool_id += 1
                 self._reset_inflight_call_state()
 
-            return StreamingParseResult(
-                normal_text="".join(normal_text_parts), calls=calls
-            )
+            return output
 
         except Exception as e:
             logger.error("Error in parse_streaming_increment: %s", e, exc_info=True)
             # Drop the buffer to avoid leaking raw special tokens.
             self._buffer = ""
             self._reset_inflight_call_state()
-            return StreamingParseResult(
-                normal_text="".join(normal_text_parts), calls=calls
-            )
+            return output
 
     def _reset_inflight_call_state(self) -> None:
         """Reset per-section streaming state after finalize/discard."""
@@ -358,7 +354,7 @@ class KimiK2Detector(BaseFormatDetector):
         self._current_stream_function_name = None
 
     def _locate_tool_call_start(
-        self, buffer: str, normal_text_parts: list
+        self, buffer: str, output: StreamingParseResult
     ) -> int | None:
         """Find the next <|tool_call_begin|>; drain any prefix as normal text.
 
@@ -368,12 +364,12 @@ class KimiK2Detector(BaseFormatDetector):
         if begin_idx == -1:
             emit, hold = self._split_pending_start(buffer)
             if emit:
-                normal_text_parts.append(_strip_special_tokens(emit))
+                output.append_text(_strip_special_tokens(emit))
             self._buffer = hold
             return None
 
         if begin_idx > 0:
-            normal_text_parts.append(_strip_special_tokens(buffer[:begin_idx]))
+            output.append_text(_strip_special_tokens(buffer[:begin_idx]))
             self._buffer = buffer[begin_idx:]
         return 0
 

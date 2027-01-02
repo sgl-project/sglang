@@ -114,24 +114,22 @@ class MuseGlimmerDetector(BaseFormatDetector):
 
     def finish(self, tools: List[Tool]) -> StreamingParseResult:
         registered = self._registered_names(tools)
-        calls: List[ToolCallItem] = []
-        normal_parts: List[str] = []
+        output = StreamingParseResult()
 
         if self._buffer:
             if self._in_body:
                 self._consume_body(
                     self._buffer,
                     registered,
-                    calls,
-                    normal_parts,
+                    output,
                     final=True,
                 )
             else:
                 # Truncated header: no body ever arrived, keep it as text.
-                normal_parts.append(self._buffer)
+                output.append_text(self._buffer)
             self._buffer = ""
 
-        return StreamingParseResult(normal_text="".join(normal_parts), calls=calls)
+        return output
 
     def _held_back(self, text: str) -> int:
         markers = (MESSAGE, EOM, EOT, START, FUNCTION_CALLS_OPEN, INVOKE_OPEN)
@@ -142,8 +140,7 @@ class MuseGlimmerDetector(BaseFormatDetector):
     ) -> StreamingParseResult:
         self._buffer += new_text
         registered = self._registered_names(tools)
-        calls: List[ToolCallItem] = []
-        normal_parts: List[str] = []
+        output = StreamingParseResult()
 
         while self._buffer:
             if not self._in_body:
@@ -160,7 +157,7 @@ class MuseGlimmerDetector(BaseFormatDetector):
                         self._at_stream_start = False
                         continue
                     if ws:
-                        normal_parts.append(self._buffer[:ws])
+                        output.append_text(self._buffer[:ws])
                         self._buffer = self._buffer[ws:]
                     if len(head) < len(START):
                         break  # Partial "<|start|>", wait for the rest.
@@ -188,9 +185,7 @@ class MuseGlimmerDetector(BaseFormatDetector):
                 chunk = self._buffer[: len(self._buffer) - keep]
                 if not chunk:
                     break
-                consumed = self._consume_body(
-                    chunk, registered, calls, normal_parts, final=False
-                )
+                consumed = self._consume_body(chunk, registered, output, final=False)
                 if consumed == 0:
                     break
                 self._buffer = self._buffer[consumed:]
@@ -199,8 +194,7 @@ class MuseGlimmerDetector(BaseFormatDetector):
             self._consume_body(
                 self._buffer[:end_at],
                 registered,
-                calls,
-                normal_parts,
+                output,
                 final=True,
             )
             self._buffer = self._buffer[end_at + end_len :]
@@ -208,18 +202,17 @@ class MuseGlimmerDetector(BaseFormatDetector):
             self._recipient = None
             self._open_invoke = None
 
-        return StreamingParseResult(normal_text="".join(normal_parts), calls=calls)
+        return output
 
     def _consume_body(
         self,
         chunk: str,
         registered: Set[str],
-        calls: List[ToolCallItem],
-        normal_parts: List[str],
+        output: StreamingParseResult,
         final: bool,
     ) -> int:
         if not _is_tool_channel(self._recipient):
-            normal_parts.append(chunk)
+            output.append_text(chunk)
             return len(chunk)
 
         pos = 0
@@ -242,7 +235,7 @@ class MuseGlimmerDetector(BaseFormatDetector):
             }
             item = self._emit_call(self._open_invoke, args, registered)
             if item is not None:
-                calls.append(item)
+                output.calls.append(item)
             self._open_invoke = None
             pos = close_at + len(INVOKE_CLOSE)
 

@@ -475,16 +475,16 @@ class ResponseTemplateStreamAdapter:
         self,
         events: list[dict],
         *,
+        on_text: Callable[[str], None],
         on_tool_open: Callable[[str], bool] | None = None,
         on_tool_close: Callable[[Any], bool],
         on_tool_dropped: Callable[[], None] | None = None,
-    ) -> str:
-        """Route tool regions to the callbacks and return the passthrough text.
+    ) -> None:
+        """Route tool regions and passthrough text in generation order.
 
         A tool call is emitted only when it ends with its closer, parses, and is
         accepted by `on_tool_close`. Otherwise it is dropped, and a name that was
         already streamed stays an incomplete call."""
-        normal_parts: list[str] = []
         unusable_opens: set[int] = set()
         open_index = None
         for index, event in enumerate(events):
@@ -497,13 +497,13 @@ class ResponseTemplateStreamAdapter:
             field = event.get("field")
             etype = event["type"]
             if field == _PASSTHROUGH_FIELD and etype == "region_chunk":
-                normal_parts.append(event["text"])
+                on_text(event["text"])
             elif field == _CONTENT_FIELD and etype == "region_open":
                 # The answer's opener stays text, like the answer after it.
-                normal_parts.append(self._generated_text(event))
+                on_text(self._generated_text(event))
             elif field == _THINKING_FIELD:
                 # Unseparated output keeps its reasoning as it was written.
-                normal_parts.append(
+                on_text(
                     event["text"]
                     if etype == "region_chunk"
                     else self._output_text(event)
@@ -530,7 +530,6 @@ class ResponseTemplateStreamAdapter:
                 if not accepted and self._pending_tool_streamed and on_tool_dropped:
                     on_tool_dropped()
                 self._pending_tool_streamed = False
-        return "".join(normal_parts)
 
     def _transform_members(self, value: Any) -> Any:
         """Apply a `transform_each` template to each member of a tool region,
@@ -945,10 +944,11 @@ class ResponseTemplateToolDetector(BaseFormatDetector):
             calls.extend(items)
             return True
 
-        normal_text = adapter.route_tool_events(
-            adapter.parse(text, tools), on_tool_close=on_close
+        parts = []
+        adapter.route_tool_events(
+            adapter.parse(text, tools), on_text=parts.append, on_tool_close=on_close
         )
-        return ToolStreamingParseResult(normal_text=normal_text, calls=calls)
+        return ToolStreamingParseResult(normal_text="".join(parts), calls=calls)
 
     def parse_streaming_increment(
         self, new_text: str, tools: list[Tool]
@@ -964,7 +964,8 @@ class ResponseTemplateToolDetector(BaseFormatDetector):
         if self._tool_indices is None:
             self._tool_indices = self._get_tool_indices(tools)
         tool_indices = self._tool_indices
-        pending_calls: list[ToolCallItem] = []
+        output = ToolStreamingParseResult()
+        pending_calls = output.calls
 
         def on_open(name: str) -> bool:
             if name not in tool_indices and not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
@@ -982,13 +983,14 @@ class ResponseTemplateToolDetector(BaseFormatDetector):
                 self._emit_tool_call(item, pending_calls)
             return True
 
-        normal_text = self._adapter.route_tool_events(
+        self._adapter.route_tool_events(
             events,
+            on_text=output.append_text,
             on_tool_open=on_open,
             on_tool_close=on_close,
             on_tool_dropped=self._drop_streamed_tool_call,
         )
-        return ToolStreamingParseResult(normal_text=normal_text, calls=pending_calls)
+        return output
 
     def supports_structural_tag(self) -> bool:
         return False
