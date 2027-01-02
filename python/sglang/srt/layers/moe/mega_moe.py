@@ -27,6 +27,7 @@ from sglang.kernels.ops.moe.dsv4 import mega_moe_pre_dispatch
 from sglang.srt.configs.moe_model_registry import model_supports_deepep_v2
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
 from sglang.srt.layers.moe.mega_gate import run_mega_gate, should_use_mega_gate
@@ -446,7 +447,7 @@ def forward_mega_moe(
         hidden_states,
         forward_batch,
         input_ids_global,
-        _run_mega_routed,
+        moe.mega_routed_forward,
         _local_eplb_load_row,
     )
 
@@ -519,6 +520,7 @@ def _collect_mega_moe_buffers(model):
         if callable(getattr(module, "mega_moe_buffer", None)) and (
             is_mega_moe_experts_ready(module.experts)
         ):
+            module.mega_routed_forward = _run_mega_routed
             buf = module.mega_moe_buffer()
             buffers[id(buf)] = buf
         elif callable(getattr(module, "allocate_mega_moe_buffer", None)):
@@ -558,6 +560,14 @@ def allocate_mega_moe_buffers(model: torch.nn.Module, forward_stream=None) -> No
             f"{sum(b.buffer.nbytes for b in buffers.values()) / (1 << 30):.2f} GB"
         )
     hf_config = getattr(model, "config", None)
+    if buffers and not get_platform().is_sail:
+        metadata = get_global_expert_location_metadata()
+        if (
+            metadata is not None
+            and metadata.resident is not None
+            and hf_config.model_type == "deepseek_v41"
+        ):
+            metadata.resident.bind_split_routes(model, metadata)
     if getattr(model, "_derived_weight_cache_error", None) is None and (
         buffers or _config_has_routed_experts(hf_config)
     ):
@@ -628,6 +638,70 @@ def mega_moe_input_target(
         routed_sf,
         buf.shared_l1_acts_sf[:num_tokens],
         shared_block_m,
+    )
+
+
+def _run_split_routed(
+    moe, hidden_states, forward_batch, input_ids_global, num_tokens, eplb_load_row
+):
+    from sglang.srt.layers.dp_attention import note_dp_exchange_in_prefill_graph
+    from sglang.srt.runtime_context import get_flags
+
+    # Peer polling requires a shared bucket even when a rank has padded rows.
+    if num_tokens != 8192 or not (
+        get_flags().dp.capturing_prefill_graph
+        or get_dp_global_num_tokens() == [8192] * 8
+    ):
+        return _run_mega_routed(
+            moe,
+            hidden_states,
+            forward_batch,
+            input_ids_global,
+            num_tokens,
+            eplb_load_row,
+        )
+    note_dp_exchange_in_prefill_graph()
+    buf = _mega_moe_buffer(moe)
+    routing = None
+    if should_use_mega_gate(moe, hidden_states, forward_batch):
+        import deep_gemm
+
+        with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+            routing = run_mega_gate(
+                moe, hidden_states, input_ids_global, buf, forward_batch
+            )
+    physical = buf.topk_idx[:num_tokens]
+    if routing is not None and routing.in_buffer:
+        ids, weights = physical, None
+    else:
+        ids, weights, scale = _select_mega_moe_routes(
+            moe, hidden_states, forward_batch, input_ids_global, num_tokens, routing
+        )
+    # TopK and MegaGate already mapped to physical slots. Keep logical IDs
+    # private while the side stream writes the new routes into the same buffer.
+    ws = moe.split_dispatch
+    torch.take(moe.physical_to_logical, ids.long(), out=ws.private_ids)
+    padding = ids[:, 0] < 0
+    main = ws.dispatch(ws.private_ids, padding, moe.split_route_cfg, physical)
+    if weights is not None:
+        torch.mul(weights, scale, out=buf.topk_weights[:num_tokens])
+    main.wait_event(ws.done)
+    return run_mega_routed_experts(
+        moe.experts,
+        hidden_states,
+        None,
+        None,
+        hidden_size=buf.hidden,
+        intermediate_size=buf.intermediate_hidden,
+        top_k=buf.num_topk,
+        num_tokens=num_tokens,
+        activation_clamp=moe.experts.moe_runner_config.swiglu_limit,
+        num_shared_experts=buf.num_shared_experts,
+        shared_l1_weights=moe.mega_shared_l1_weights,
+        shared_l2_weights=moe.mega_shared_l2_weights,
+        routing_in_buffer=True,
+        buf=buf,
+        eplb_load_row=eplb_load_row,
     )
 
 
