@@ -273,6 +273,33 @@ _GFX942_W4A16_OPT_FLAGS = {
             16384: dict(block_m=64, block_n=128, block_k=64, num_warps=4),
         },
     },
+    # Qwen3-Coder-480B-A35B MXFP4 (160 experts, hidden 6144, top-8) at TP4, swept on MI300X.
+    (160, 6144, 640): {
+        "w13": {
+            1: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            8: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            32: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            128: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            512: dict(block_k=256),
+            1024: dict(block_n=128, num_warps=4),
+            2048: dict(block_n=128, num_warps=4),
+            4096: dict(block_m=128, block_n=128, block_k=64, num_warps=4, split_k=1),
+            8192: dict(block_m=128, block_n=128, block_k=64, num_warps=4),
+            16384: dict(block_m=128, block_n=128, block_k=64, num_warps=4, split_k=1),
+        },
+        "w2": {
+            1: dict(block_m=16, block_n=64, num_warps=4),
+            8: dict(block_m=16, block_n=128, num_warps=4, split_k=1),
+            32: dict(block_m=16, block_n=128, num_warps=4, split_k=1),
+            128: dict(block_m=16, block_n=128, num_warps=4, split_k=1),
+            512: {},
+            1024: {},
+            2048: dict(block_n=128, block_k=64, num_warps=4),
+            4096: dict(block_n=128, block_k=64, num_warps=4, split_k=1),
+            8192: dict(block_n=128, block_k=64, num_warps=4, split_k=1),
+            16384: dict(block_n=128, block_k=64, num_warps=4, split_k=1),
+        },
+    },
 }
 # (largest num_tokens in the bucket, bucket key); larger calls use the 16384 entry.
 _GFX942_W4A16_TOKEN_BUCKETS = (
