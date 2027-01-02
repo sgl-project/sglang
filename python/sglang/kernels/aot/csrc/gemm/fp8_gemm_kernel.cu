@@ -19,6 +19,7 @@ limitations under the License.
 // https://github.com/NVIDIA/TensorRT-LLM/blob/v0.16.0/cpp/tensorrt_llm/kernels/cutlass_kernels/fp8_rowwise_gemm/fp8_rowwise_gemm_kernel_template_sm90.h
 
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <cudaTypedefs.h>
 #include <cutlass/arch/arch.h>
 #include <cutlass/arch/memory.h>
@@ -1122,13 +1123,14 @@ void sm120_fp8_dispatch_shape(
 }
 #endif
 
-torch::Tensor fp8_scaled_mm(
+static torch::Tensor fp8_scaled_mm_impl(
     const torch::Tensor& mat_a,
     const torch::Tensor& mat_b,
     const torch::Tensor& scales_a,
     const torch::Tensor& scales_b,
     const torch::Dtype& out_dtype,
-    const c10::optional<torch::Tensor>& bias) {
+    const c10::optional<torch::Tensor>& bias,
+    torch::Tensor out) {
   TORCH_CHECK(mat_a.is_cuda(), "mat_a must be a CUDA tensor");
   TORCH_CHECK(mat_b.is_cuda(), "mat_b must be a CUDA tensor");
   TORCH_CHECK(mat_a.dim() == 2, "mat_a must be a 2D tensor");
@@ -1177,7 +1179,9 @@ torch::Tensor fp8_scaled_mm(
     TORCH_CHECK(bias->dtype() == out_dtype, "bias dtype must match output dtype");
   }
 
-  torch::Tensor out = torch::empty({mat_a.size(0), mat_b.size(1)}, mat_a.options().dtype(out_dtype));
+  if (!out.defined()) {
+    out = torch::empty({mat_a.size(0), mat_b.size(1)}, mat_a.options().dtype(out_dtype));
+  }
   TORCH_CHECK((out.size(1) * out.element_size()) % 16 == 0, "out must be multiple of 16 bytes for memory alignment");
 
 #if defined CUDA_VERSION && CUDA_VERSION >= 12080
@@ -1217,4 +1221,51 @@ torch::Tensor fp8_scaled_mm(
 #endif
 
   TORCH_CHECK_NOT_IMPLEMENTED(false, "No implemented fp8_scaled_mm for current compute capability: ", sm_version);
+}
+
+torch::Tensor fp8_scaled_mm(
+    const torch::Tensor& mat_a,
+    const torch::Tensor& mat_b,
+    const torch::Tensor& scales_a,
+    const torch::Tensor& scales_b,
+    const torch::Dtype& out_dtype,
+    const c10::optional<torch::Tensor>& bias) {
+  return fp8_scaled_mm_impl(mat_a, mat_b, scales_a, scales_b, out_dtype, bias, {});
+}
+
+void fp8_scaled_mm_out(
+    const torch::Tensor& mat_a,
+    const torch::Tensor& mat_b,
+    const torch::Tensor& scales_a,
+    const torch::Tensor& scales_b,
+    const c10::optional<torch::Tensor>& bias,
+    torch::Tensor& out) {
+  TORCH_CHECK(out.is_cuda(), "out must be on a CUDA device");
+  const c10::cuda::CUDAGuard device_guard(out.device());
+  TORCH_CHECK(
+      out.dim() == 2 && out.size(0) == mat_a.size(0) && out.size(1) == mat_b.size(1), "out must have shape [M, N]");
+  TORCH_CHECK(out.numel() > 0 && mat_a.size(1) > 0, "fp8_scaled_mm_out requires positive M, N and K");
+  TORCH_CHECK(out.is_contiguous(), "out must be contiguous");
+  TORCH_CHECK(mat_a.is_contiguous() && mat_b.stride(1) == mat_b.size(0), "fp8_scaled_mm_out requires packed inputs");
+
+  const auto dst = reinterpret_cast<uintptr_t>(out.data_ptr());
+  TORCH_CHECK(dst % 16 == 0, "out must be 16-byte aligned");
+  // DLPack aliases may use different storage objects. Compare the packed byte ranges.
+  auto check_input = [&](const torch::Tensor& input, bool vectorized) {
+    TORCH_CHECK(input.device() == out.device(), "out and all inputs must be on the same CUDA device");
+    const auto src = reinterpret_cast<uintptr_t>(input.data_ptr());
+    TORCH_CHECK(dst + out.nbytes() <= src || src + input.nbytes() <= dst, "out must not overlap any input");
+    TORCH_CHECK(!vectorized || src % 16 == 0, "vectorized inputs must be 16-byte aligned");
+  };
+  check_input(mat_a, true);
+  check_input(mat_b, true);
+  check_input(scales_a, scales_a.numel() > 1);
+  // SM100/120 load per-column scales and bias elementwise. Older paths can
+  // vectorize these loads, including the swapped SM90 epilogue.
+  const bool vectorized_columns = at::cuda::getCurrentDeviceProperties()->major < 10;
+  check_input(scales_b, vectorized_columns);
+  if (bias) {
+    check_input(*bias, vectorized_columns);
+  }
+  fp8_scaled_mm_impl(mat_a, mat_b, scales_a, scales_b, out.scalar_type(), bias, out);
 }
