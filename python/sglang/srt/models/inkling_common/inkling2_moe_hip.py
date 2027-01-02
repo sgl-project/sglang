@@ -84,7 +84,9 @@ def forward_experts(experts, x, weights, ids, combine, route=None, quantized=Non
     combine=False returns the all-reduced sums for the conv epilogue, which rounds
     them to BF16 and, for FP32 sums, keeps its own math in FP32: rows in token order,
     as Hopper's _forward_source (identity src2dst, top_k 1) here, and on AITER as
-    already combined rows (no src2dst, top_k 0)."""
+    already combined rows (no src2dst, top_k 0). For decode batches whose all-reduce
+    AITER runs with the short convolution, it returns the combined rows before their
+    all-reduce (inkling2_moe_aiter.PendingRows), which the epilogue runs."""
     if experts.aiter_moe is not None:
         from sglang.srt.models.inkling_common import inkling2_moe_aiter
 
