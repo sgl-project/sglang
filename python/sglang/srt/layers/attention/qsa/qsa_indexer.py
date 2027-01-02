@@ -60,6 +60,37 @@ def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
     return min(rows, max_padded_rows)
 
 
+# Grouped verify requires >=2 contiguous chain rows per request sharing a page-table
+# prefix with topk=1, tree_topk=1, and no ragged/extend layout.
+def _verify_rows_per_request(
+    forward_batch, indexer_metadata, num_valid_tokens: int
+) -> int:
+    spec_info = getattr(forward_batch, "spec_info", None)
+    draft_token_num = int(getattr(spec_info, "draft_token_num", 1) or 1)
+    if draft_token_num <= 1:
+        return 1
+    if getattr(forward_batch, "extend_seq_lens", None) is not None:
+        return 1
+    if (
+        getattr(forward_batch, "ragged_verify_layout", None) is not None
+        or getattr(spec_info, "ragged_verify_layout", None) is not None
+    ):
+        return 1
+    if int(getattr(spec_info, "topk", 1) or 1) != 1:
+        return 1
+    if int(getattr(spec_info, "tree_topk", 1) or 1) != 1:
+        return 1
+    if indexer_metadata.is_cuda_graph:
+        return draft_token_num
+    req_pool_indices = getattr(forward_batch, "req_pool_indices", None)
+    if (
+        req_pool_indices is None
+        or num_valid_tokens != int(req_pool_indices.numel()) * draft_token_num
+    ):
+        return 1
+    return draft_token_num
+
+
 class QSAIndexer(MultiPlatformOp):
     """Config-driven fused-QK, weight-free sparse-attention indexer."""
 
@@ -926,8 +957,10 @@ class QSAIndexer(MultiPlatformOp):
                 indexer_metadata.get_seqlens_int32(),
                 defer_expansion=q.is_cuda and indexer_metadata.defer_block_expansion,
                 rows_per_request=(
-                    int(forward_batch.spec_info.draft_token_num)
-                    if is_target_verify and indexer_metadata.is_cuda_graph
+                    _verify_rows_per_request(
+                        forward_batch, indexer_metadata, num_valid_tokens
+                    )
+                    if is_target_verify
                     else 1
                 ),
             )
