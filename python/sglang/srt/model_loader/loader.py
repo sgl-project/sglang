@@ -461,6 +461,26 @@ def _skipped_vision_weight_prefixes(
     return prefixes
 
 
+def _refresh_derived_weight_buffers(
+    model: nn.Module, *, skip_post_load_hooks: bool = False
+) -> None:
+    # Only post_load_weights runs the model and geometry hooks separately.
+    # Presharded restores need every refresh hook here, including aliases.
+    model_post_load = (
+        getattr(model, "post_load_weights", None) if skip_post_load_hooks else None
+    )
+    for module in model.modules():
+        refresh = getattr(module, "_refresh_after_direct_weight_update", None)
+        if refresh is None:
+            continue
+        if skip_post_load_hooks and (
+            refresh == model_post_load
+            or refresh == getattr(module, "clear_geometry_cache", None)
+        ):
+            continue
+        refresh()
+
+
 def post_load_weights(model: nn.Module) -> None:
     # Loaders that bypass `model.load_weights()` (dummy / sharded state / remote instance /
     # remote fs) must trigger the model's post-load fixup explicitly; `model.load_weights()`
@@ -468,6 +488,7 @@ def post_load_weights(model: nn.Module) -> None:
     # `is_nextn=True`, so the loader doesn't need to know.
     if hasattr(model, "post_load_weights"):
         model.post_load_weights()
+    _refresh_derived_weight_buffers(model, skip_post_load_hooks=True)
     clear_vision_geometry_caches(model)
 
 
@@ -3073,6 +3094,7 @@ class PreshardedModelLoader(DefaultModelLoader):
                 )
 
             self._rebind_parameter_aliases(model)
+            _refresh_derived_weight_buffers(model)
 
             if self._verify_on_load:
                 self._verify_rank_checksum(verify_hashes, plan, rank, presharded_dir)
