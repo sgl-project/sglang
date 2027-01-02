@@ -17,8 +17,6 @@ Gaps against that backend:
   generated token and decode steps mixed into an extend batch are not
   processed (``apply_custom_logit_processor`` requires logits rows to
   match the full ``sampling_info``).
-* Logprobs cover the sampled token, top-k, and requested token ids;
-  prompt/input logprobs (``logprob_start_len``) are not computed.
 * Seeded determinism is MLX-local: noise math runs in float32 (Metal has
   no float64) and tie order follows MLX's sort, so the same seed on a
   CUDA backend may pick a different token from the same distribution.
@@ -31,6 +29,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import mlx.core as mx
+import msgspec
 
 logger = logging.getLogger(__name__)
 
@@ -216,6 +215,114 @@ def compute_logprobs(
         top_idx=top_idx,
         token_ids_val=token_ids_val,
         spec=spec,
+    )
+
+
+class MlxPromptLogprobSpec(msgspec.Struct, frozen=True):
+    """Prompt logprobs one request reads from a prefill chunk.
+
+    Scores the chunk's last ``len(target_ids)`` positions: position j reports
+    ``target_ids[j]``, the prompt token after it (0 past the prompt, as on CUDA).
+    """
+
+    target_ids: tuple[int, ...]
+    top_k: int
+    token_ids: tuple[int, ...] | None
+
+    def split(
+        self, tail_len: int
+    ) -> tuple[MlxPromptLogprobSpec | None, MlxPromptLogprobSpec]:
+        """(spec for the positions before the last ``tail_len``, spec for those)."""
+        head_len = len(self.target_ids) - tail_len
+        if head_len <= 0:
+            return None, self
+        head = msgspec.structs.replace(self, target_ids=self.target_ids[:head_len])
+        tail = msgspec.structs.replace(self, target_ids=self.target_ids[head_len:])
+        return head, tail
+
+
+class MlxPromptLogprobRows(msgspec.Struct):
+    """Prompt logprobs of one request, one entry per scored position."""
+
+    target: list[float] = []
+    top_val: list[list[float]] = []
+    top_idx: list[list[int]] = []
+    token_ids_val: list[list[float]] = []
+
+
+# Rows of [n, vocab] logits scored per evaluation; keeps the float32 and top-k
+# scratch near 0.3 GB at a 150k vocabulary. Measured on an M4 Pro.
+_PROMPT_LOGPROB_BLOCK_ROWS = 128
+
+
+def score_prompt_logprobs(
+    logits: mx.array, spec: MlxPromptLogprobSpec
+) -> MlxPromptLogprobRows:
+    """Logprobs of prompt positions from their [n, vocab] logits, evaluated now.
+
+    As on the other backends, these come from the model's raw distribution,
+    with no temperature or logit edits. Blocks are evaluated one at a time: one
+    graph over all of them kept every block's top-k scratch alive at once
+    (9.5 GB peak instead of 2.4 GB for a 2000-token chunk).
+    """
+    top_k = min(spec.top_k, logits.shape[-1])
+    rows = MlxPromptLogprobRows()
+    for lo in range(0, logits.shape[0], _PROMPT_LOGPROB_BLOCK_ROWS):
+        block = _score_prompt_block(
+            logits=logits[lo : lo + _PROMPT_LOGPROB_BLOCK_ROWS],
+            target_ids=spec.target_ids[lo : lo + _PROMPT_LOGPROB_BLOCK_ROWS],
+            top_k=top_k,
+            token_ids=spec.token_ids,
+        )
+        for row in block.tolist():
+            rows.target.append(row[0])
+            if top_k > 0:
+                rows.top_val.append(row[1 : 1 + top_k])
+                rows.top_idx.append([int(i) for i in row[1 + top_k : 1 + 2 * top_k]])
+            if spec.token_ids:
+                rows.token_ids_val.append(row[1 + 2 * top_k :])
+    return rows
+
+
+def _score_prompt_block(
+    logits: mx.array,
+    target_ids: tuple[int, ...],
+    top_k: int,
+    token_ids: tuple[int, ...] | None,
+) -> mx.array:
+    """[rows, 1 + 2 * top_k + len(token_ids)] float32: the target's logprob,
+    top_k logprobs, top_k ids, then the requested token ids' logprobs."""
+    logits = logits.astype(mx.float32)
+    vocab_size = logits.shape[-1]
+    lse = mx.logsumexp(logits, axis=-1, keepdims=True)
+    targets = mx.array(target_ids, dtype=mx.int32)[:, None]
+    columns = [mx.take_along_axis(logits, targets, axis=-1) - lse]
+    if top_k > 0:
+        candidates = mx.argpartition(logits, kth=vocab_size - top_k, axis=-1)[
+            :, vocab_size - top_k :
+        ]
+        candidate_logits = mx.take_along_axis(logits, candidates, axis=-1)
+        order = mx.argsort(-candidate_logits, axis=-1)
+        columns.append(mx.take_along_axis(candidate_logits, order, axis=-1) - lse)
+        # Token ids are below 2**24, so float32 holds them exactly.
+        top_ids = mx.take_along_axis(candidates, order, axis=-1)
+        columns.append(top_ids.astype(mx.float32))
+    if token_ids:
+        columns.append(logits[:, mx.array(token_ids)] - lse)
+    return mx.concatenate(columns, axis=1)
+
+
+def join_prompt_logprob_rows(
+    head: MlxPromptLogprobRows | None, tail: MlxPromptLogprobRows | None
+) -> MlxPromptLogprobRows | None:
+    """Rows of consecutive positions scored in two forwards, in position order."""
+    if head is None or tail is None:
+        return head or tail
+    return MlxPromptLogprobRows(
+        target=head.target + tail.target,
+        top_val=head.top_val + tail.top_val,
+        top_idx=head.top_idx + tail.top_idx,
+        token_ids_val=head.token_ids_val + tail.token_ids_val,
     )
 
 
