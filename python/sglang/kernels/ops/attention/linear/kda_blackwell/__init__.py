@@ -12,7 +12,7 @@ from sglang.kernels.arch import current_arch
 from .kernel_h import kda_h_cutedsl
 from .kernel_kkt_inv_uw import kkt_inv_uw_cutedsl
 from .kernel_o import kda_o_cutedsl
-from .prologue import kda_prologue
+from .prologue import kda_pack_m_inj, kda_prologue_fused
 
 __all__ = ["chunk_kda_cutedsl", "prepare_metadata"]
 
@@ -77,6 +77,11 @@ def _kda_workspace(q, T, Hv, K, V, cu_seqlens):
             "kL": q.new_zeros(Tcap, Hv, K, dtype=_t.bfloat16),
             "qg2": q.new_zeros(Tcap, Hv, K, dtype=_t.bfloat16),
             "eye": q.new_zeros(Tcap, Hv, K, dtype=_t.bfloat16),
+            "KR": q.new_empty(Tcap, Hv, K, dtype=_t.bfloat16),
+            "KG": q.new_empty(Tcap, Hv, K, dtype=_t.bfloat16),
+            "qg": q.new_empty(Tcap, Hv, K, dtype=_t.bfloat16),
+            "g_cu": q.new_empty(Tcap, Hv, K, dtype=_t.float32),
+            "ones_beta": q.new_ones(1, Tcap, Hv, dtype=_t.float32),
             "U": q.new_empty(padcap, Hv, V, dtype=_t.bfloat16),
             "W": q.new_empty(padcap, Hv, K, dtype=_t.bfloat16),
             "Vn": q.new_empty(padcap, Hv, V, dtype=_t.bfloat16),
@@ -133,8 +138,6 @@ def chunk_kda_cutedsl(
     in place (fused state gather/scatter — no [N, Hv, V, K] intermediates), and
     the returned ``ht`` is the pool tensor itself.
     """
-    import torch.nn.functional as F
-
     T, Hv, K = q.shape
     V = v.shape[-1]
     if scale is None:
@@ -142,33 +145,34 @@ def chunk_kda_cutedsl(
     if num_sms is None:
         num_sms = current_arch().num_sms
 
-    # Gate activation (standard KDA gate). Fused into the prologue is a B2 TODO;
-    # for now a small PyTorch pass, matching chunk_kda's kda_gate_chunk_cumsum.
-    if A_log is not None:
-        if lower_bound is not None:
-            raise NotImplementedError(
-                "KDA cutedsl: safe_gate (lower_bound) not yet supported"
-            )
-        x = g.float()
-        if dt_bias is not None:
-            x = x + dt_bias.float().view(1, Hv, K)
-        g_act = -torch.exp(A_log.float()).view(1, Hv, 1) * F.softplus(x)
-    else:
-        g_act = g.float()
+    if A_log is not None and lower_bound is not None:
+        raise NotImplementedError(
+            "KDA cutedsl: safe_gate (lower_bound) not yet supported"
+        )
 
-    # Reusable scratch (eye/pack/U/W/V_new/h_chunks) + cached metadata; only the
-    # returned o/ht are freshly allocated. This removes the ~0.2-0.6ms/call host
-    # overhead (re-alloc + re-zero of ~200MB + metadata sync) that otherwise drags
-    # the (fast) cutedsl kernels below Triton.
+    # Reusable scratch (eye/pack/KR/KG/qg/g_cu/ones_beta/U/W/V_new/h_chunks) +
+    # cached metadata; only the returned o/ht are freshly allocated.
     ws, chunk_indices, chunk_offsets, total_chunks, total, pad_t = _kda_workspace(
         q, T, Hv, K, V, cu_seqlens
     )
 
-    # KL/qg2 from the prologue fold the decay with a chunk-global g_last reference
-    # (exp(g_cu - g_last)), which overflows fp32 for real per-channel gates. They
-    # are recomputed below; the prologue still gives the bounded KR/KG/qg/g_cu.
-    _, KR, KG, qg, _, g_cu = kda_prologue(
-        q, k, g_act, float(scale), cu_seqlens, chunk_indices, total
+    # Fused Blackwell prologue: fuses optional gate activation (-exp(A_log) *
+    # softplus(g + dt_bias)), per-chunk cumsum g_cu, and bounded (KR, KG, qg)
+    # directly into the reused workspace without allocating dead kL / qg2.
+    KR, KG, qg, g_cu = kda_prologue_fused(
+        q,
+        k,
+        g,
+        float(scale),
+        cu_seqlens,
+        chunk_indices,
+        total,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        out_kR=ws["KR"][:T],
+        out_kgw=ws["KG"][:T],
+        out_qg=ws["qg"][:T],
+        out_gcu=ws["g_cu"][:T],
     )
 
     # Sub-chunk-normalized intra-chunk gated KKT / QK from the FLA kernel (stable),
@@ -180,7 +184,7 @@ def chunk_kda_cutedsl(
         chunk_kda_scaled_dot_kkt_fwd,
     )
 
-    ones_beta = q.new_ones(1, T, Hv, dtype=torch.float32)
+    ones_beta = ws["ones_beta"][:, :T]
     # The FLA kkt kernels consume log2-space gate cumsums (exp2-based); g_cu must
     # stay natural-log for the cutedsl kernels below, so let the kernels apply
     # gk_scale=RCP_LN2 at load time instead of materializing a scaled copy.
@@ -199,8 +203,7 @@ def chunk_kda_cutedsl(
     # (never written since the one-time zeroed alloc), so the MxI injection is exact.
     kL_inj = ws["kL"][:T]
     qg2_inj = ws["qg2"][:T]
-    kL_inj[:, :, :64] = M_kk[0].to(torch.bfloat16)
-    qg2_inj[:, :, :64] = M_qk[0].to(torch.bfloat16)
+    kda_pack_m_inj(M_kk[0], M_qk[0], kL_inj, qg2_inj)
     eye = ws["eye"][:T]
 
     U = ws["U"][:pad_t]
