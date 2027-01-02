@@ -232,7 +232,9 @@ _EXPORTS: dict[str, str] = {
     "fused_rmsnorm_interleaved_rope_into_head_blocks": "rope.rmsnorm_interleaved_rope_cutedsl",
     "rmsnorm_interleaved_rope_block_cols": "rope.rmsnorm_interleaved_rope_cutedsl",
     "fused_qknorm_rope_pack_kv": "rope.qknorm_rope_jit",
+    "can_use_qwen_qkv_epilogue_npu": "rope.qwen_qkv_epilogue_npu_triton",
     "try_fused_qwen_qkv_epilogue": "rope.qwen_qkv_epilogue_jit",
+    "try_fused_qwen_qkv_epilogue_npu": "rope.qwen_qkv_epilogue_npu_triton",
     "can_use_fused_rope_rotate_half_fp32": "rope.rope_rotate_half_fp32",
     "fused_rope_rotate_half_fp32": "rope.rope_rotate_half_fp32",
     "prepare_rmsnorm_rope_rotate_half_fp32": "rope.rope_rotate_half_fp32",
@@ -613,6 +615,12 @@ _register(
     "try_fused_qwen_qkv_epilogue",
     KernelBackend.JIT,
     spec.CUDA_SM90_PLUS,
+    op="qwen_qkv_epilogue",
+)
+_register(
+    "try_fused_qwen_qkv_epilogue_npu",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.NPU}),
     op="qwen_qkv_epilogue",
 )
 _register(

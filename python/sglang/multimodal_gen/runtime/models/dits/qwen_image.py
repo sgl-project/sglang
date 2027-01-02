@@ -798,15 +798,24 @@ class QwenImageCrossAttention(nn.Module):
         self.defer_output_bias = _defer_modelopt_output_bias(quant_config)
         quant_name = _modelopt_quant_name(quant_config)
         capability = current_platform.get_device_capability()
-        self.use_fused_qkv_epilogue = quant_name in {
-            "modelopt_fp4",
-            "modelopt_fp8",
-        } or (
-            quant_config is None
-            and current_platform.is_cuda()
-            and capability is not None
-            and capability.major == 9
-            and envs.SGLANG_ENABLE_FUSED_QKNORM_ROPE
+        self.use_fused_qkv_epilogue = (
+            quant_name
+            in {
+                "modelopt_fp4",
+                "modelopt_fp8",
+            }
+            or (
+                quant_config is None
+                and current_platform.is_cuda()
+                and capability is not None
+                and capability.major == 9
+                and envs.SGLANG_ENABLE_FUSED_QKNORM_ROPE
+            )
+            or (
+                quant_config is None
+                and current_platform.is_npu()
+                and envs.SGLANG_ENABLE_FUSED_QKNORM_ROPE
+            )
         )
         self.use_fused_qkv = isinstance(quant_config, NunchakuConfig) or (
             quant_name in {"modelopt_fp8", "modelopt_fp4"}
@@ -978,6 +987,26 @@ class QwenImageCrossAttention(nn.Module):
                 AttentionBackendEnum.SAGE_ATTN_3,
                 AttentionBackendEnum.SPARGE_ATTN,
             },
+        )
+
+    def _npu_epilogue_norms_compatible(self) -> bool:
+        from sglang.multimodal_gen.runtime.managers.forward_context import (
+            request_allows_lossless,
+        )
+
+        if not request_allows_lossless():
+            return False
+        norms = (self.norm_q, self.norm_k, self.norm_added_q, self.norm_added_k)
+        if not all(
+            isinstance(norm, RMSNorm)
+            and not norm.cast_x_before_out_mul
+            and norm.variance_size_override is None
+            for norm in norms
+        ):
+            return False
+        return (
+            self.norm_q.variance_epsilon == self.norm_k.variance_epsilon
+            and self.norm_added_q.variance_epsilon == self.norm_added_k.variance_epsilon
         )
 
     def can_use_sm90_tail_attn(self) -> bool:
@@ -1234,6 +1263,13 @@ class QwenImageCrossAttention(nn.Module):
             # Its prefix tensors must go through the ordinary normalization.
             and attn_mask is None
             and encoder_hidden_states_mask is None
+            and (
+                not current_platform.is_npu()
+                or (
+                    not envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE
+                    and self._npu_epilogue_norms_compatible()
+                )
+            )
         ):
             joint_qkv = try_fused_qwen_qkv_epilogue(
                 img_query,
