@@ -65,6 +65,8 @@ pub(super) fn server_info(info: ServerInfo) -> Result<api::GetServerInfoResponse
         skip_tokenizer_init,
         deployment_info,
         dp_listeners: _,
+        has_python_chat_template: _,
+        prompt_text_round_trip_is_lossy: _,
     } = info;
     let max_context_length = u32::try_from(max_context_length)
         .map_err(|_| format!("max_context_length {max_context_length} exceeds uint32"))?;
@@ -172,6 +174,8 @@ mod tests {
             skip_tokenizer_init: false,
             deployment_info,
             dp_listeners: Vec::new(),
+            has_python_chat_template: false,
+            prompt_text_round_trip_is_lossy: false,
         };
         server_info(info).unwrap().deployment_info.unwrap()
     }

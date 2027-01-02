@@ -567,6 +567,8 @@ pub struct ModelConfig {
     pub sampling_overrides: SamplingOverrides,
     /// Worker `--default-chat-template-kwargs`, applied when rendering.
     pub default_chat_template_kwargs: crate::tokenizer::chat_formatter::ChatTemplateKwargs,
+    /// Worker `--hf-chat-template-name`, selecting a named checkpoint template.
+    pub hf_chat_template_name: Option<String>,
 }
 
 impl ModelConfig {

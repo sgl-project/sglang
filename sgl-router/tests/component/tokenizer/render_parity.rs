@@ -146,6 +146,7 @@ fn registry_with_defaults(
             eligibility: None,
             sampling_overrides: Default::default(),
             default_chat_template_kwargs,
+            hf_chat_template_name: None,
         },
         discovery: DiscoveryBackend::StaticUrls(StaticUrlsDiscoveryConfig {
             urls: vec!["http://placeholder:0".into()],

@@ -71,6 +71,7 @@ async fn errors_with_one_dead_worker(max_attempts: u32) -> usize {
             eligibility: None,
             sampling_overrides: Default::default(),
             default_chat_template_kwargs: Default::default(),
+            hf_chat_template_name: None,
         },
         discovery: DiscoveryBackend::StaticUrls(StaticUrlsDiscoveryConfig {
             urls: vec![w1.url.clone(), w2.url.clone(), w3.url.clone()],

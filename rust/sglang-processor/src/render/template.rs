@@ -166,6 +166,115 @@ pub(in crate::render) fn template_reasoning_args(
     Ok((kwargs, effort))
 }
 
+/// Standard top-level HF chat-template variables and MiniJinja built-in
+/// globals reproduced faithfully by [`JinjaTemplate::render`]. Excludes
+/// `strftime_now` (clock/timezone and format-specifier drift across hosts)
+/// and any unknown custom variables or functions.
+const STRICT_ALL_TEXT_ALLOWED_VARS: &[&str] = &[
+    // Core `apply_chat_template` inputs.
+    "messages",
+    "tools",
+    "add_generation_prompt",
+    "documents",
+    // Special tokens supplied from `tokenizer_config.json` / `special_tokens_map.json`.
+    "bos_token",
+    "eos_token",
+    "unk_token",
+    "pad_token",
+    "cls_token",
+    "sep_token",
+    "mask_token",
+    // `additional_special_tokens` is omitted because Transformers v5's
+    // `special_tokens_map` excludes it (templates reading it stay `Guarded`).
+    // Standard HF / SGLang reasoning and multimodal controls.
+    "enable_thinking",
+    "thinking",
+    "reasoning_effort",
+    "low_effort",
+    "truncate_history_thinking",
+    "preserve_thinking",
+    "add_vision_id",
+    // Safe to admit because `reads_response_format` declines non-null `response_format`.
+    "response_format",
+    // Built-in Jinja/HF globals reported by `Template::undeclared_variables`.
+    "namespace",
+    "range",
+    "dict",
+    "raise_exception",
+];
+
+/// Stock MiniMax-M2 generation block rewritten by `dynamo-renderer` to honor
+/// thinking toggles that upstream HF `apply_chat_template` ignores.
+const DYNAMO_MINIMAX_M2_GENERATION_BLOCK: &str = r"{%- if add_generation_prompt -%}
+{{- ']~b]ai' ~ '\n' ~ '<think>' ~ '\n' }}
+{%- endif -%}";
+
+const DYNAMO_GPT_OSS_EFFORT_LINE: &str = r#"{{- "Reasoning: " + reasoning_effort + "\n\n" }}"#;
+const DYNAMO_BEAM_EFFORT_LINE: &str =
+    r#"{{- "\n\nReasoning effort: " + (reasoning_effort | string) }}"#;
+const DYNAMO_GLM52_EFFORT_DEFAULT: &str = "{%- set effective_reasoning_effort = 'high' if reasoning_effort is defined and reasoning_effort == 'high' else 'max' -%}";
+const DYNAMO_GLM53_EFFORT_DEFAULT: &str = "{%- set effective_reasoning_effort = reasoning_effort if reasoning_effort is defined and reasoning_effort in ['low', 'high'] else 'max' -%}";
+
+/// Whether `dynamo-renderer::normalize_chat_template` mutates `source` in ways
+/// that diverge from stock Python HF `apply_chat_template`.
+fn dynamo_rewrites_template(source: &str) -> bool {
+    let minimax_m2 = source.contains("<minimax:tool_call>")
+        && source
+            .trim_end()
+            .ends_with(DYNAMO_MINIMAX_M2_GENERATION_BLOCK);
+    let gemma4_reasoning = source.contains("<|channel>thought")
+        && source.contains("<|tool_call>call:")
+        && (source.contains("message.get('reasoning')")
+            || source.contains("message.get(\"reasoning\")"))
+        && !source.contains("reasoning_content");
+    let effort_template = (source.contains("{%- macro build_system_message() -%}")
+        && source.contains(r#"{%- set reasoning_effort = "medium" %}"#)
+        && source.contains(DYNAMO_GPT_OSS_EFFORT_LINE))
+        || (source.starts_with("[gMASK]<sop>")
+            && source.contains(
+                "<|system|>Reasoning Effort: {{ effective_reasoning_effort | capitalize }}",
+            )
+            && [DYNAMO_GLM52_EFFORT_DEFAULT, DYNAMO_GLM53_EFFORT_DEFAULT]
+                .iter()
+                .any(|tag| source.contains(tag)))
+        || (source.contains("{%- macro build_system_message(builtin_tool_definitions) -%}")
+            && source.contains("{%- set reasoning_effort = 512 %}")
+            && source.contains(DYNAMO_BEAM_EFFORT_LINE))
+        || (source.contains("{%- macro render_reasoning() -%}")
+            && source.contains(
+                "set rs = reasoning_strength if reasoning_strength is defined and reasoning_strength else 'high'",
+            )
+            && source.contains("{{- render_reasoning() -}}"));
+    minimax_m2 || gemma4_reasoning || effort_template
+}
+
+/// Precomputed strict Jinja template flags evaluated before
+/// `preserve_jinja_context` rewrites `config["chat_template"]`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct StrictTemplateAnalysis {
+    reads_response_format: bool,
+    eligible_for_all_text: bool,
+}
+
+impl StrictTemplateAnalysis {
+    pub(super) fn analyze(raw_template: Option<&str>, content_parts: Option<bool>) -> Self {
+        let summary = raw_template.and_then(|source| {
+            super::thinking::summarize_undeclared(source, STRICT_ALL_TEXT_ALLOWED_VARS)
+        });
+        let reads_response_format = match summary {
+            Some(summary) => summary.reads_response_format,
+            None => raw_template.is_some_and(|template| template.contains("response_format")),
+        };
+        let eligible_for_all_text = content_parts.is_some()
+            && raw_template.is_some_and(|source| !dynamo_rewrites_template(source))
+            && summary.is_some_and(|summary| summary.all_in_allowlist);
+        Self {
+            reads_response_format,
+            eligible_for_all_text,
+        }
+    }
+}
+
 /// SGLang's content format and prepared message context for actual HF templates.
 #[derive(Clone)]
 pub struct JinjaTemplate {
@@ -173,10 +282,16 @@ pub struct JinjaTemplate {
     special_tokens: HashMap<String, Value>,
     content_parts: Option<bool>,
     reads_response_format: bool,
+    eligible_for_all_text: bool,
 }
 
 impl JinjaTemplate {
-    pub(super) fn new(config: &Value, context: String, content_parts: Option<bool>) -> Self {
+    pub(super) fn new(
+        config: &Value,
+        context: String,
+        content_parts: Option<bool>,
+        analysis: StrictTemplateAnalysis,
+    ) -> Self {
         Self {
             context,
             special_tokens: [
@@ -198,10 +313,13 @@ impl JinjaTemplate {
             })
             .collect(),
             content_parts,
-            reads_response_format: config["chat_template"]
-                .as_str()
-                .is_some_and(|template| template.contains("response_format")),
+            reads_response_format: analysis.reads_response_format,
+            eligible_for_all_text: analysis.eligible_for_all_text,
         }
+    }
+
+    pub(super) fn is_eligible_for_all_text(&self) -> bool {
+        self.eligible_for_all_text
     }
 
     pub(super) fn render(
@@ -1298,5 +1416,127 @@ mod tests {
             always_fails.render_request(with_tool, &none),
             Err(TemplateError::Renderer { ref message }) if message.contains("late system")
         ));
+    }
+
+    #[test]
+    fn strict_jinja_all_text_eligibility_and_response_format_detection() {
+        use super::super::ChatForwardingScope;
+        let qwen35: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/parity/qwen3.5-9b.json"))
+                .unwrap();
+        let qwen3vl: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/parity/qwen3-vl-2b-instruct.json"
+        ))
+        .unwrap();
+        for template in [
+            "{% for m in messages %}{{ m.content }}{% endfor %}{% if add_generation_prompt %}A{% endif %}",
+            "{% set x = 'a' %}{% set x = x ~ 'b' %}{{ x }}{{ messages[0].content }}",
+            "{% if messages %}{% set loop_messages = messages %}{% else %}{% set loop_messages = [] %}{% endif %}{% for m in loop_messages %}{{ m.content }}{% endfor %}",
+            "{% if response_format is defined %}{{ response_format.type }}{% endif %}{{ messages[0].content }}",
+            qwen35["chat_template"].as_str().unwrap(),
+            qwen3vl["chat_template"].as_str().unwrap(),
+        ] {
+            let fmt = jinja(template);
+            assert_eq!(
+                fmt.forwarding_scope(),
+                ChatForwardingScope::AllText,
+                "{template}"
+            );
+            assert!(fmt.requires_worker_jinja_capabilities());
+        }
+        for template in [
+            "{{ strftime_now('%Y-%m-%d') }}{{ messages[0].content }}",
+            "{{ custom_system_prompt }}{{ messages[0].content }}",
+            "{{ additional_special_tokens }}{{ messages[0].content }}",
+            "{{ custom_var[:5] }}{{ messages[0].content }}",
+            "{% set custom_var = custom_var | default('x') %}{{ custom_var }}{{ messages[0].content }}",
+            "{% set custom_ns.x = 1 %}{{ messages[0].content }}",
+            "{% if messages %}{% set loop_messages = messages %}{% endif %}{% for m in loop_messages %}{{ m.content }}{% endfor %}",
+            "{% for m in messages if loop %}{{ m.content }}{% endfor %}",
+            "{% include 'default' %}{{ messages[0].content }}",
+            "{% with a = 1, b = a %}{{ a }}{{ b }}{{ messages[0].content }}{% endwith %}",
+            "{% set custom_var %}{{ custom_var | default('x') }}{% endset %}{{ custom_var }}{{ messages[0].content }}",
+            "{% set x | default(custom_var) %}a{% endset %}{{ x }}{{ messages[0].content }}",
+            "{% macro f(a=a) %}{{ a }}{% endmacro %}{{ f() }}{{ messages[0].content }}",
+            "{% generation %}{{ messages[0].content }}{% endgeneration %}",
+            "<minimax:tool_call>{{ messages[0].content }}{%- if add_generation_prompt -%}\n{{- ']~b]ai' ~ '\\n' ~ '<think>' ~ '\\n' }}\n{%- endif -%}",
+            "<|channel>thought<|tool_call>call:{% for message in messages %}{{ message.get('reasoning') }}{{ message.content }}{% endfor %}",
+            "{# emit_default_thinking_effort #}{%- macro build_system_message() -%}{%- set reasoning_effort = \"medium\" %}{{- \"Reasoning: \" + reasoning_effort + \"\\n\\n\" }}{%- endmacro -%}{{ messages[0].content }}",
+            "[gMASK]<sop>{%- set effective_reasoning_effort = 'high' if reasoning_effort is defined and reasoning_effort == 'high' else 'max' -%}<|system|>Reasoning Effort: {{ effective_reasoning_effort | capitalize }}{{ messages[0].content }}",
+        ] {
+            assert_eq!(
+                jinja(template).forwarding_scope(),
+                ChatForwardingScope::Guarded,
+                "{template}"
+            );
+        }
+        let req = json!({"messages": [{"role": "user", "content": "hi"}], "response_format": {"type": "json_object"}});
+        let none = HashMap::new();
+        let comment_only =
+            jinja("{# response_format #}{{ 'response_format' }}{{ messages[0].content }}");
+        assert_eq!(
+            comment_only
+                .render_request(req.clone(), &none)
+                .unwrap()
+                .0
+                .as_str(),
+            "response_formathi"
+        );
+        let reads_rf = jinja(
+            "{% if response_format is defined %}{{ response_format.type }}{% endif %}{{ messages[0].content }}",
+        );
+        assert!(matches!(
+            reads_rf.render_request(req, &none),
+            Err(TemplateError::NeedsRenderFallback { ref message })
+                if message == "response_format template injection"
+        ));
+    }
+
+    #[test]
+    fn special_tokens_map_merges_only_without_added_tokens_decoder() {
+        use super::super::{ChatFormatterOptions, select_chat_formatter};
+        let template =
+            "{{ bos_token | default('') }}|{{ pad_token | default('') }}|{{ messages[0].content }}";
+        let req = json!({"messages": [{"role": "user", "content": "hi"}]});
+        let none = HashMap::new();
+        let make_dir = |tag: &str, tok_cfg: Option<Value>, stm: Value| {
+            let dir = std::env::temp_dir().join(format!("sglang-stm-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("chat_template.jinja"), template).unwrap();
+            if let Some(cfg) = tok_cfg {
+                std::fs::write(dir.join("tokenizer_config.json"), cfg.to_string()).unwrap();
+            }
+            std::fs::write(dir.join("special_tokens_map.json"), stm.to_string()).unwrap();
+            let fmt = select_chat_formatter(&ChatFormatterOptions {
+                tokenizer_path: dir.to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .0
+            .unwrap();
+            let out = fmt
+                .render_request(req.clone(), &none)
+                .unwrap()
+                .0
+                .into_text();
+            let _ = std::fs::remove_dir_all(&dir);
+            out
+        };
+        let stm = json!({"bos_token": {"content": "<s>", "special": true}, "pad_token": "<pad>"});
+        assert_eq!(make_dir("no-cfg", None, stm.clone()), "<s>|<pad>|hi");
+        assert_eq!(
+            make_dir("no-decoder", Some(json!({})), stm.clone()),
+            "<s>|<pad>|hi"
+        );
+        assert_eq!(
+            make_dir(
+                "with-decoder",
+                Some(
+                    json!({"added_tokens_decoder": {"1": {"content": "<s>", "special": true, "lstrip": false, "rstrip": false, "normalized": false, "single_word": false}}})
+                ),
+                stm
+            ),
+            "||hi"
+        );
     }
 }

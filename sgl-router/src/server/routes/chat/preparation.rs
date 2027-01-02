@@ -26,8 +26,8 @@ use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::{json, Number, Value};
 use sglang_processor::openai::{
-    has_reasoning_alias, lower_chat, lower_completion, GenerateRequest, OpenAiHeaders,
-    OpenAiSettings, Responder, ROUTING_KEY_HEADER,
+    has_reasoning_alias, lower_chat, lower_chat_value, lower_completion, GenerateRequest,
+    OpenAiHeaders, OpenAiSettings, Responder, ROUTING_KEY_HEADER,
 };
 use std::sync::Arc;
 
@@ -37,6 +37,7 @@ pub struct Preprocessor {
     tokenizers: Arc<TokenizerRegistry>,
     sampling_overrides: SamplingOverrides,
     default_chat_template_kwargs: ChatTemplateKwargs,
+    hf_chat_template_name: Option<String>,
     disable_input_ids_forwarding: bool,
     metrics: Arc<MetricsRegistry>,
 }
@@ -51,6 +52,11 @@ impl Preprocessor {
             tokenizers,
             sampling_overrides: model.sampling_overrides.clone(),
             default_chat_template_kwargs: model.default_chat_template_kwargs.clone(),
+            hf_chat_template_name: model
+                .hf_chat_template_name
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned),
             disable_input_ids_forwarding: model.disable_input_ids_forwarding,
             metrics,
         }
@@ -67,20 +73,27 @@ impl Preprocessor {
         settings: Result<&OpenAiSettings, &'static str>,
     ) -> Result<ForwardingScope, &'static str> {
         let settings = settings?;
-        if !self.tokenizers.has_chat_formatter(&model.0) {
+        let Some(info) = self.tokenizers.chat_forwarding_info(&model.0, settings) else {
             return Ok(ForwardingScope::Never);
-        }
-        if !self.tokenizers.compatible(&model.0, settings) {
+        };
+        if !info.compatible {
             return Err("worker_chat_encoder_differs");
         }
+        if info.requires_worker_jinja_capabilities
+            && (settings.has_python_chat_template == Some(true)
+                || settings.prompt_text_round_trip_is_lossy == Some(true))
+        {
+            return Err("worker_chat_encoder_differs");
+        }
+        let worker_template_name = settings
+            .hf_chat_template_name
+            .as_deref()
+            .filter(|s| !s.is_empty());
         if settings
             .chat_template
             .as_deref()
             .is_some_and(|s| !s.is_empty())
-            || settings
-                .hf_chat_template_name
-                .as_deref()
-                .is_some_and(|s| !s.is_empty())
+            || worker_template_name != self.hf_chat_template_name.as_deref()
         {
             return Err("worker_chat_template_override");
         }
@@ -99,7 +112,14 @@ impl Preprocessor {
         if self.disable_input_ids_forwarding {
             return Ok(ForwardingScope::Never);
         }
-        Ok(self.tokenizers.forwarding_scope(&model.0))
+        if info.requires_worker_jinja_capabilities
+            && info.scope == ForwardingScope::AllText
+            && (settings.has_python_chat_template != Some(false)
+                || settings.prompt_text_round_trip_is_lossy != Some(false))
+        {
+            return Ok(ForwardingScope::Guarded);
+        }
+        Ok(info.scope)
     }
 
     /// The `/generate` body and response builder SGLang's OpenAI layer would use,
@@ -111,7 +131,7 @@ impl Preprocessor {
         path: &str,
         render: impl FnOnce(&Value) -> Option<Vec<u32>>,
         headers: &HeaderMap,
-        body: &[u8],
+        body: LowerBody<'_>,
     ) -> Result<(GenerateRequest, Responder), &'static str> {
         let settings = settings?;
         let messages_stream = header_str(headers, super::MESSAGES_STREAM_HEADER) == Some("1");
@@ -128,7 +148,10 @@ impl Preprocessor {
         };
         let tokenizer = self.tokenizers.openai();
         if path == COMPLETIONS_PATH {
-            return lower_completion(body, &headers, settings, tokenizer)
+            let raw = match body {
+                LowerBody::Raw(bytes) | LowerBody::Reusable { raw: bytes, .. } => bytes,
+            };
+            return lower_completion(raw, &headers, settings, tokenizer)
                 .map(|(body, responder)| (body, Responder::Completion(Box::new(responder))))
                 .map_err(|unsupported| unsupported.0);
         }
@@ -137,7 +160,22 @@ impl Preprocessor {
             return Err("chat_rendering_unverified");
         }
         let chat_model = self.tokenizers.chat_model();
-        lower_chat(body, &headers, settings, chat_model, render, tokenizer)
+        let lowered = match body {
+            LowerBody::Reusable { raw, parsed } => {
+                let value = match parsed {
+                    Some(value) => value,
+                    None => {
+                        let value = serde_json::from_slice(raw).map_err(|_| "unparsed_request")?;
+                        parsed.insert(value)
+                    }
+                };
+                lower_chat_value(value, &headers, settings, chat_model, render, tokenizer)
+            }
+            LowerBody::Raw(bytes) => {
+                lower_chat(bytes, &headers, settings, chat_model, render, tokenizer)
+            }
+        };
+        lowered
             .map(|(body, mut responder)| {
                 if messages_stream && chat_model.chat_encoding_spec.as_deref() == Some("kimi_k3") {
                     responder.use_kimi_messages_stream();
@@ -328,6 +366,17 @@ struct EngineBody {
     policy: MediaUrlPolicy,
 }
 
+/// Request body handed to [`Preprocessor::lower_openai`]: either rewritten with
+/// sampling defaults (must parse separately from the original body) or matching
+/// the original body so a parsed `Value` can be reused if lowering declines.
+enum LowerBody<'a> {
+    Raw(&'a [u8]),
+    Reusable {
+        raw: &'a [u8],
+        parsed: &'a mut Option<Value>,
+    },
+}
+
 impl Preprocessor {
     /// OpenAI chat and completions go to the engine's `/generate` when SGLang's
     /// OpenAI layer is reproduced for them, else to its own route as sent.
@@ -345,11 +394,13 @@ impl Preprocessor {
     ) -> Result<PreparedRequest, ApiError> {
         // MiniMax-M3.1's thinking contract, before anything renders or forwards the
         // body, so the engine and the router's render see the same request.
+        let mut cached_body = None;
         if path == CHAT_PATH && self.tokenizers.is_minimax_m31(&model.0) {
             if let Ok(mut value) = serde_json::from_slice::<Value>(&body) {
                 if enforce_minimax_m31_thinking(&mut value)? {
                     body = Bytes::from(serde_json::to_vec(&value).map_err(|_| invalid_request())?);
                 }
+                cached_body = Some(value);
             }
         }
         // The fleet's sampling contract applies to the client's body on both routes.
@@ -359,11 +410,17 @@ impl Preprocessor {
             .iter()
             .map(|(field, value)| (field.wire_name(), value.to_string()))
             .collect();
-        let with_defaults = append_fields(&body, &defaults).unwrap_or_else(|| body.clone());
+        let with_defaults = (!defaults.is_empty())
+            .then(|| append_fields(&body, &defaults))
+            .flatten();
         let settings = openai_settings
             .map_err(|_| "engine_settings_differ")
             .and_then(|s| s.ok_or("engine_settings_unknown"));
-        let scope = self.forwarding_scope(&model, settings);
+        let scope = if path == CHAT_PATH {
+            self.forwarding_scope(&model, settings)
+        } else {
+            Ok(ForwardingScope::Never)
+        };
         let mistral_common = settings.is_ok_and(|s| s.supports_mistral_common_thinking);
         let mut lowered_fallback = false;
         let render = |request: &Value| match self.tokenizers.chat_tokens_outcome(
@@ -379,8 +436,15 @@ impl Preprocessor {
             }
             ChatTokenOutcome::Failed => None,
         };
+        let lower_body = match &with_defaults {
+            Some(bytes) => LowerBody::Raw(bytes),
+            None => LowerBody::Reusable {
+                raw: &body,
+                parsed: &mut cached_body,
+            },
+        };
         let lowered = self
-            .lower_openai(settings, scope, path, render, headers, &with_defaults)
+            .lower_openai(settings, scope, path, render, headers, lower_body)
             .and_then(|(generate, responder)| {
                 let generate =
                     serde_json::to_value(generate).map_err(|_| "generate_serialization")?;
@@ -420,7 +484,11 @@ impl Preprocessor {
         let needs_tokens = should_tokenize_request(can_forward_input_ids, needs_request_tokens);
         // Parse the full body only when rendering or routing needs tokens.
         let parsed_body = needs_tokens
-            .then(|| serde_json::from_slice(&body))
+            .then(|| {
+                cached_body
+                    .map(Ok)
+                    .unwrap_or_else(|| serde_json::from_slice(&body))
+            })
             .transpose()
             .map_err(|_| invalid_request())?;
         let (tokens, render_fallback) = match parsed_body.as_ref() {
@@ -1532,7 +1600,9 @@ fn input_ids_forwarding(
             && v.get("web_search_options").is_none_or(Value::is_null)
             && match scope {
                 ForwardingScope::AllText => {
-                    !has_caller_input_ids(v) && !request_has_reasoning_alias_or_thinking_parts(v)
+                    !has_caller_input_ids(v)
+                        && !request_has_reasoning_alias_or_thinking_parts(v)
+                        && !continues_non_string_assistant_message(v)
                 }
                 _ => can_forward_chat_tokens(v),
             }
@@ -1544,6 +1614,26 @@ fn input_ids_forwarding(
     } else {
         InputIdsForwarding::TokenizeFailed
     }
+}
+
+/// Whether the request continues a trailing assistant message whose `content` is
+/// not a plain string (e.g. text-part arrays or null). On the `input_ids` path,
+/// Python's `protocol.py` only recovers `_continuation_prefix` from string
+/// content, so forwarding `input_ids` drops the prefix and misroutes reasoning.
+fn continues_non_string_assistant_message(value: &Value) -> bool {
+    match sglang_processor::continues_final_message(value) {
+        Ok(false) => return false,
+        Ok(true) => {}
+        Err(_) => return true,
+    }
+    value
+        .get("messages")
+        .and_then(Value::as_array)
+        .and_then(|msgs| msgs.last())
+        .is_some_and(|last| {
+            role_eq_ascii_ignore_case(last, "assistant")
+                && !last.get("content").is_some_and(Value::is_string)
+        })
 }
 
 fn role_eq_ascii_ignore_case(message: &Value, expected: &str) -> bool {
@@ -2605,6 +2695,11 @@ mod tests {
             {"type":"thinking","thinking":"r"},
             {"type":"text","text":"a"}
         ]}));
+        let cont_str = json!({"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"Hel"}], "continue_final_message": true});
+        let cont_parts = json!({"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"text","text":"Hel"}]}], "continue_final_message": true});
+        let prefix_parts = json!({"messages":[{"role":"user","content":"hi"},{"role":"assistant","prefix":true,"content":[{"type":"text","text":"Hel"}]}]});
+        let bad_cont =
+            json!({"messages":[{"role":"user","content":"hi"}], "continue_final_message": "maybe"});
         let (never, guarded, all) = (
             ForwardingScope::Never,
             ForwardingScope::Guarded,
@@ -2638,6 +2733,10 @@ mod tests {
             (all, Some(&reasoning_content), Some(true), Forwarded),
             (all, Some(&reasoning_alias), Some(true), Ineligible),
             (all, Some(&thinking_part), Some(true), Ineligible),
+            (all, Some(&cont_str), Some(true), Forwarded),
+            (all, Some(&cont_parts), Some(true), Ineligible),
+            (all, Some(&prefix_parts), Some(true), Ineligible),
+            (all, Some(&bad_cont), Some(true), Ineligible),
         ] {
             let tokens = rendered.map(|rendered_from_chat| RequestTokens {
                 ids: vec![1, 2, 3],
@@ -2684,6 +2783,7 @@ mod tests {
             tokenizers,
             sampling_overrides: SamplingOverrides::default(),
             default_chat_template_kwargs: ChatTemplateKwargs::new(),
+            hf_chat_template_name: None,
             disable_input_ids_forwarding: false,
             metrics: Arc::new(MetricsRegistry::default()),
         };
@@ -2741,6 +2841,62 @@ mod tests {
         ] {
             assert_eq!(prep.forwarding_scope(&model, Ok(&settings)), expected);
         }
+    }
+
+    #[test]
+    fn forwarding_scope_enforces_worker_jinja_capabilities_and_template_name() {
+        let affixes = sglang_processor::PromptAffixes::default();
+        let make_prep = |template: &str, name: Option<&str>| {
+            let tokenizers = Arc::new(TokenizerRegistry::default());
+            let formatter = crate::tokenizer::chat_formatter::ChatFormatter::from_tokenizer_config(
+                json!({"chat_template": template}),
+                None,
+            )
+            .unwrap()
+            .unwrap()
+            .with_prompt_affixes(Some(&affixes));
+            tokenizers.attach_chat_formatter_for_test("m", formatter);
+            Preprocessor {
+                tokenizers,
+                sampling_overrides: SamplingOverrides::default(),
+                default_chat_template_kwargs: ChatTemplateKwargs::new(),
+                hf_chat_template_name: name.map(str::to_owned),
+                disable_input_ids_forwarding: false,
+                metrics: Arc::new(MetricsRegistry::default()),
+            }
+        };
+        let model = ModelId("m".into());
+        let strict = make_prep("{{ messages[0].content }}", Some("tool_use"));
+        let guarded = make_prep("{{ strftime_now('%Y') }}{{ messages[0].content }}", None);
+        let glm53 = make_prep(
+            "[gMASK]<sop>Reasoning Effort: <tool_call><arg_key><arg_value>{{ messages[0].content }}",
+            None,
+        );
+        let check = |prep: &Preprocessor, py, lossy, name: Option<&str>, want| {
+            let s = OpenAiSettings {
+                has_python_chat_template: py,
+                prompt_text_round_trip_is_lossy: lossy,
+                hf_chat_template_name: name.map(str::to_owned),
+                ..Default::default()
+            };
+            assert_eq!(prep.forwarding_scope(&model, Ok(&s)), want);
+        };
+        let (ok_all, ok_grd) = (Ok(ForwardingScope::AllText), Ok(ForwardingScope::Guarded));
+        let (diff, ovr) = (
+            Err("worker_chat_encoder_differs"),
+            Err("worker_chat_template_override"),
+        );
+        check(&strict, Some(false), Some(false), Some("tool_use"), ok_all);
+        check(&strict, None, Some(false), Some("tool_use"), ok_grd);
+        check(&strict, Some(false), None, Some("tool_use"), ok_grd);
+        check(&strict, Some(true), Some(false), Some("tool_use"), diff);
+        check(&strict, Some(false), Some(true), Some("tool_use"), diff);
+        check(&guarded, Some(true), Some(false), None, diff);
+        check(&guarded, Some(false), Some(true), None, diff);
+        check(&strict, Some(false), Some(false), None, ovr);
+        check(&strict, Some(false), Some(false), Some(""), ovr);
+        check(&strict, Some(false), Some(false), Some("default"), ovr);
+        check(&glm53, Some(true), Some(false), None, ok_all);
     }
 
     #[test]

@@ -29,6 +29,13 @@ pub enum InputIdsForwarding {
     TokenizeFailed,
 }
 
+/// Formatter forwarding properties fetched under a single registry lookup.
+pub(crate) struct ChatForwardingInfo {
+    pub(crate) compatible: bool,
+    pub(crate) requires_worker_jinja_capabilities: bool,
+    pub(crate) scope: ForwardingScope,
+}
+
 /// Result of rendering and tokenizing a chat request for routing/forwarding.
 pub(crate) enum ChatTokenOutcome {
     Encoded(prompt::RequestTokens),
@@ -265,7 +272,11 @@ impl TokenizerRegistry {
                      /v1/classify forward text")
             })
             .ok();
-        match ChatFormatter::load_from(&m.id, &files) {
+        match ChatFormatter::load_from_with_template_name(
+            &m.id,
+            &files,
+            m.hf_chat_template_name.as_deref(),
+        ) {
             Ok(Some(formatter)) => {
                 let mut formatter = formatter
                     .with_defaults(&m.default_chat_template_kwargs)
@@ -299,17 +310,33 @@ impl TokenizerRegistry {
                 "router-generated input_ids forwarding disabled; workers tokenize messages; \
                  routing tokenization remains available");
         } else {
-            match me.forwarding_scope(&m.id) {
+            let (scope, requires_jinja_caps) =
+                me.formatters
+                    .get(&m.id)
+                    .map_or((ForwardingScope::Never, false), |entry| {
+                        (
+                            entry.formatter.forwarding_scope(),
+                            entry.formatter.requires_worker_jinja_capabilities(),
+                        )
+                    });
+            match scope {
+                ForwardingScope::AllText if requires_jinja_caps => {
+                    tracing::info!(model = %m.id,
+                        "router-generated input_ids forwarding enabled for strict HuggingFace Jinja \
+                         text chats when workers report no Python chat template and lossless prompt \
+                         round-trip (older workers downgrade to guarded shapes); requires matching \
+                         model files, --hf-chat-template-name, and --default-chat-template-kwargs");
+                }
                 ForwardingScope::AllText => tracing::info!(model = %m.id,
                     "router-generated input_ids forwarding enabled for all text chats; requires the \
                      workers' model files, --default-chat-template-kwargs, SGLANG_DEFAULT_THINKING, \
                      and SGLANG_DSV4_REASONING_EFFORT or SGLANG_DSV41_REASONING_EFFORT"),
                 ForwardingScope::Guarded => tracing::warn!(model = %m.id,
-                    "UNVERIFIED input_ids forwarding: router rendering is verified against SGLang only \
-                     for DeepSeek-V4, V4.1, GLM-5.3, Kimi-K3, MiniMax-M3, Qwen3.8 and StepFun, so this \
-                     model forwards only guarded shapes (plain text chat). Requires the workers' \
-                     model files and --default-chat-template-kwargs. Pass \
-                     --disable-input-ids-forwarding unless you have verified parity for this model"),
+                    "GUARDED input_ids forwarding: this template uses non-standard variables, \
+                     time-dependent globals, or an unparsed content format, so only guarded plain \
+                     text chats forward input_ids. Requires the workers' model files, \
+                     --hf-chat-template-name, and --default-chat-template-kwargs. Pass \
+                     --disable-input-ids-forwarding to disable forwarding"),
                 ForwardingScope::Never => {}
             }
         }
@@ -400,14 +427,18 @@ impl TokenizerRegistry {
             })
     }
 
-    pub(crate) fn compatible(
+    pub(crate) fn chat_forwarding_info(
         &self,
         model_id: &str,
         settings: &sglang_processor::openai::OpenAiSettings,
-    ) -> bool {
-        self.formatters
-            .get(model_id)
-            .is_some_and(|entry| entry.formatter.compatible(settings))
+    ) -> Option<ChatForwardingInfo> {
+        let entry = self.formatters.get(model_id)?;
+        let formatter = &entry.formatter;
+        Some(ChatForwardingInfo {
+            compatible: formatter.compatible(settings),
+            requires_worker_jinja_capabilities: formatter.requires_worker_jinja_capabilities(),
+            scope: formatter.forwarding_scope(),
+        })
     }
 
     /// Render with the shared chat formatter and tokenize; return `None` when unavailable or unsuccessful.
@@ -601,6 +632,7 @@ mod tests {
                 eligibility: None,
                 sampling_overrides: Default::default(),
                 default_chat_template_kwargs: Default::default(),
+                hf_chat_template_name: None,
             },
             discovery: crate::config::DiscoveryBackend::StaticUrls(
                 crate::config::StaticUrlsDiscoveryConfig {

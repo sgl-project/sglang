@@ -242,6 +242,7 @@ impl AppContext {
                 eligibility: None,
                 sampling_overrides: Default::default(),
                 default_chat_template_kwargs: Default::default(),
+                hf_chat_template_name: None,
             },
             discovery: crate::config::DiscoveryBackend::StaticUrls(
                 crate::config::StaticUrlsDiscoveryConfig {

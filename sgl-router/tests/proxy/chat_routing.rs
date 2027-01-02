@@ -59,6 +59,7 @@ fn config_for(_worker_url: &str) -> Config {
             eligibility: None,
             sampling_overrides: Default::default(),
             default_chat_template_kwargs: Default::default(),
+            hf_chat_template_name: None,
         },
         discovery: DiscoveryBackend::StaticUrls(StaticUrlsDiscoveryConfig {
             urls: vec!["http://placeholder:0".into()],

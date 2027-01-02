@@ -957,9 +957,15 @@ impl ChatFormatter {
             | Self::DeepSeekV4(None)
             | Self::DeepSeekV41(None) => ChatForwardingScope::Never,
             Self::HuggingFace {
-                mode: HuggingFaceMode::Strict(_),
+                mode: HuggingFaceMode::Strict(jinja),
                 ..
-            } => ChatForwardingScope::Guarded,
+            } => {
+                if jinja.is_eligible_for_all_text() {
+                    ChatForwardingScope::AllText
+                } else {
+                    ChatForwardingScope::Guarded
+                }
+            }
             Self::DeepSeekV4(Some(_))
             | Self::DeepSeekV41(Some(_))
             | Self::Glm53 { .. }
@@ -969,6 +975,22 @@ impl ChatFormatter {
             | Self::Qwen38 { .. }
             | Self::Step3p5 { .. } => ChatForwardingScope::AllText,
         }
+    }
+
+    /// Whether router forwarding for this formatter depends on worker
+    /// `/server_info` Jinja capability flags (`has_python_chat_template` and
+    /// `prompt_text_round_trip_is_lossy`). True for generic strict HF Jinja
+    /// templates; dedicated/native formatters are verified directly against
+    /// their Python serving path (including GLM-5.3 and MiniMax-M3.1's built-in
+    /// Python chat templates).
+    pub fn requires_worker_jinja_capabilities(&self) -> bool {
+        matches!(
+            self,
+            Self::HuggingFace {
+                mode: HuggingFaceMode::Strict(_),
+                ..
+            }
+        )
     }
 
     /// Whether this formatter's prompt encoding is compatible with a worker's
@@ -993,38 +1015,52 @@ impl ChatFormatter {
         }
         let is_kimi_k3 = matches!(self, Self::KimiK3 | Self::KimiK31);
         let is_native_family = is_kimi_k3 || self.owns_tokenizer();
-        let reasoning = reasoning_parser.map(str::to_ascii_lowercase);
-        if matches!(self, Self::Legacy(_)) && reasoning.is_some() {
+        if matches!(self, Self::Legacy(_)) && reasoning_parser.is_some() {
             return false;
         }
-        let reasoning_ok = match reasoning.as_deref() {
+        const GENERIC_REASONING: &[&str] = &[
+            "deepseek-r1",
+            "deepseek-v3",
+            "glm45",
+            "qwen3",
+            "qwen3-thinking",
+            "step3",
+            "step3p5",
+            "step5",
+        ];
+        const GENERIC_TOOLS: &[&str] = &[
+            "qwen",
+            "qwen3_coder",
+            "deepseekv3",
+            "deepseekv31",
+            "glm",
+            "glm47",
+            "hermes",
+            "llama3",
+            "mistral",
+            "pythonic",
+            "step3",
+            "step3p5",
+            "step5",
+            "minimax-m2",
+        ];
+        let parser_ok = |parser: Option<&str>, v4, v41, generic: &[&str]| match parser {
             None => true,
-            Some("deepseek-v4") => matches!(self, Self::DeepSeekV4(Some(_))),
-            Some("deepseek-v41") => matches!(self, Self::DeepSeekV41(Some(_))),
-            Some("kimi_k3") => is_kimi_k3,
-            Some("minimax-m3") => matches!(self, Self::MiniMaxM3 { .. }),
-            Some(
-                "deepseek-r1" | "deepseek-v3" | "glm45" | "qwen3" | "qwen3-thinking" | "step3"
-                | "step3p5" | "step5",
-            ) => !is_native_family,
+            Some(p) if p.eq_ignore_ascii_case(v4) => matches!(self, Self::DeepSeekV4(Some(_))),
+            Some(p) if p.eq_ignore_ascii_case(v41) => matches!(self, Self::DeepSeekV41(Some(_))),
+            Some(p) if p.eq_ignore_ascii_case("kimi_k3") => is_kimi_k3,
+            Some(p) if p.eq_ignore_ascii_case("minimax-m3") => {
+                matches!(self, Self::MiniMaxM3 { .. })
+            }
+            Some(p) if generic.iter().any(|n| p.eq_ignore_ascii_case(n)) => !is_native_family,
             Some(_) => false,
         };
-        if !reasoning_ok {
-            return false;
-        }
-        let tool_parser = tool_call_parser.map(str::to_ascii_lowercase);
-        match tool_parser.as_deref() {
-            None => true,
-            Some("deepseekv4") => matches!(self, Self::DeepSeekV4(Some(_))),
-            Some("deepseekv41") => matches!(self, Self::DeepSeekV41(Some(_))),
-            Some("kimi_k3") => is_kimi_k3,
-            Some("minimax-m3") => matches!(self, Self::MiniMaxM3 { .. }),
-            Some(
-                "qwen" | "qwen3_coder" | "deepseekv3" | "deepseekv31" | "glm" | "glm47" | "hermes"
-                | "llama3" | "mistral" | "pythonic" | "step3" | "step3p5" | "step5" | "minimax-m2",
-            ) => !is_native_family,
-            Some(_) => false,
-        }
+        parser_ok(
+            reasoning_parser,
+            "deepseek-v4",
+            "deepseek-v41",
+            GENERIC_REASONING,
+        ) && parser_ok(tool_call_parser, "deepseekv4", "deepseekv41", GENERIC_TOOLS)
     }
 
     /// Render and encode the request through one set of SGLang prompt rules.
@@ -1928,7 +1964,17 @@ mod tests {
             "chat_template": "{% for m in messages %}{{ m.content }}{% endfor %}"
         }))
         .unwrap();
-        assert_eq!(jinja.forwarding_scope(), ChatForwardingScope::Guarded);
+        assert_eq!(jinja.forwarding_scope(), ChatForwardingScope::AllText);
+        assert!(jinja.requires_worker_jinja_capabilities());
+        let guarded_jinja = ChatFormatter::from_tokenizer_config(&json!({
+            "chat_template": "{{ strftime_now('%Y-%m-%d') }}{{ messages[0].content }}"
+        }))
+        .unwrap();
+        assert_eq!(
+            guarded_jinja.forwarding_scope(),
+            ChatForwardingScope::Guarded
+        );
+        assert!(guarded_jinja.requires_worker_jinja_capabilities());
         assert!(jinja.compatible_with_parsers(Some("qwen3"), Some("qwen"), true));
         assert!(jinja.compatible_with_parsers(Some("glm45"), Some("glm"), true));
         assert!(jinja.compatible_with_parsers(Some("step5"), Some("step5"), true));
@@ -1955,6 +2001,8 @@ mod tests {
             Some("minimax_m3_vl"),
         )
         .unwrap();
+        assert!(!legacy.requires_worker_jinja_capabilities());
+        assert!(!m3.requires_worker_jinja_capabilities());
         assert_eq!(
             (
                 m3.forwarding_scope(),

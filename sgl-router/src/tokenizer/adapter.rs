@@ -263,6 +263,7 @@ where
     };
     for name in [
         "tokenizer_config.json",
+        "special_tokens_map.json",
         "config.json",
         "chat_template.json",
         "tokenizer.json",
@@ -649,6 +650,7 @@ mod cache_tests {
         // With repo listing (`Some`), downloads only known assets + root/additional `.jinja`.
         let repo_files: HashSet<String> = [
             "tokenizer_config.json",
+            "special_tokens_map.json",
             "config.json",
             "custom.jinja",
             "additional_chat_templates/tool_use.jinja",
@@ -677,6 +679,7 @@ mod cache_tests {
                 "additional_chat_templates/tool_use.jinja".to_owned(),
                 "config.json".to_owned(),
                 "custom.jinja".to_owned(),
+                "special_tokens_map.json".to_owned(),
                 "tokenizer_config.json".to_owned(),
             ])
         );
