@@ -1,6 +1,5 @@
 import json
 import logging
-import re
 from json.decoder import WHITESPACE
 from typing import List
 
@@ -194,29 +193,128 @@ class Llama32Detector(BaseFormatDetector):
             normal_text=normal_text + trailing_text, calls=calls
         )
 
+    @staticmethod
+    def _convert_python_dict_streaming(text: str, start_idx: int = 0) -> str:
+        """Convert complete single-quoted strings in one dict object starting at start_idx."""
+        n = len(text)
+        if start_idx >= n or text[start_idx] != "{":
+            return text
+
+        out = [text[:start_idx]]
+        i = start_idx
+        brace_depth = 0
+        in_double = False
+        escaped = False
+
+        while i < n:
+            ch = text[i]
+            if in_double:
+                out.append(ch)
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_double = False
+                i += 1
+                continue
+
+            if ch == '"':
+                in_double = True
+                out.append(ch)
+                i += 1
+                continue
+
+            if ch == "'":
+                j = i + 1
+                sq_escaped = False
+                inner: list[str] = []
+                closed = False
+                while j < n:
+                    c = text[j]
+                    if sq_escaped:
+                        if c == "'":
+                            inner.append("'")
+                        else:
+                            inner.append("\\" + c)
+                        sq_escaped = False
+                    elif c == "\\":
+                        sq_escaped = True
+                    elif c == "'":
+                        closed = True
+                        break
+                    elif c == '"':
+                        inner.append('\\"')
+                    else:
+                        inner.append(c)
+                    j += 1
+
+                if not closed:
+                    out.append(text[i:])
+                    return "".join(out)
+
+                out.append('"' + "".join(inner) + '"')
+                i = j + 1
+                continue
+
+            out.append(ch)
+            if ch == "{":
+                brace_depth += 1
+            elif ch == "}":
+                brace_depth -= 1
+                if brace_depth == 0:
+                    out.append(text[i + 1 :])
+                    return "".join(out)
+            i += 1
+
+        return "".join(out)
+
+    def _find_conversion_start(self, text: str) -> int | None:
+        if self.current_tool_id > 0 and text.startswith(self.tool_call_separator):
+            pos = len(self.tool_call_separator)
+            while pos < len(text) and text[pos].isspace():
+                pos += 1
+            if pos < len(text) and text[pos] == "{":
+                return pos
+            bot_pos = text.find(self.bot_token, pos)
+            if bot_pos != -1:
+                pos = bot_pos + len(self.bot_token)
+                while pos < len(text) and text[pos].isspace():
+                    pos += 1
+                if pos < len(text) and text[pos] == "{":
+                    return pos
+            return None
+
+        bot_pos = text.find(self.bot_token)
+        if bot_pos != -1:
+            pos = bot_pos + len(self.bot_token)
+            while pos < len(text) and text[pos].isspace():
+                pos += 1
+            if pos < len(text) and text[pos] == "{":
+                return pos
+            return None
+
+        if text.startswith("{"):
+            return 0
+        return None
+
     def parse_streaming_increment(
         self, new_text: str, tools: List[Tool]
     ) -> StreamingParseResult:
         """Override to handle Python dict format in streaming."""
-        # First try with converted Python dict
         self._buffer += new_text
-        converted_buffer = self._buffer
-
-        # Convert Python dict syntax to JSON
-        converted_buffer = re.sub(r"'([^']*)':", r'"\1":', converted_buffer)
-        converted_buffer = re.sub(r":\s*'([^']*)'", r': "\1"', converted_buffer)
-
-        # Temporarily replace buffer for parsing
         original_buffer = self._buffer
-        self._buffer = converted_buffer
+
+        start_idx = self._find_conversion_start(self._buffer)
+        if start_idx is not None:
+            self._buffer = self._convert_python_dict_streaming(self._buffer, start_idx)
 
         try:
-            result = super().parse_streaming_increment("", tools)
-            return result
+            return super().parse_streaming_increment("", tools)
         except Exception:
             # Fall back to original buffer
             self._buffer = original_buffer
-            return super().parse_streaming_increment(new_text, tools)
+            return super().parse_streaming_increment("", tools)
 
     def structure_info(self) -> _GetInfoFunc:
         return lambda name: StructureInfo(
