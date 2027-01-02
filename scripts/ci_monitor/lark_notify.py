@@ -304,9 +304,14 @@ def render_ci_status(run: dict, jobs: list, prev_failed: Optional[dict]) -> dict
     if conclusion == "cancelled":
         title = f"{rerun_prefix}{name}: CANCELLED"
         color = "grey"
-    elif failed:
-        title = f"{rerun_prefix}{name}: FAILED ({len(failed)} of {plural(len(counted), 'job')})"
+    elif failed or conclusion in FAILED_CONCLUSIONS:
+        title = f"{rerun_prefix}{name}: FAILED"
+        if failed:
+            title += f" ({len(failed)} of {plural(len(counted), 'job')})"
         color = "red"
+    elif conclusion != "success":
+        title = f"{rerun_prefix}{name}: {conclusion.upper()}"
+        color = "grey"
     else:
         title = f"{rerun_prefix}{name}: PASSED ({plural(len(counted), 'job')})"
         color = "green"
