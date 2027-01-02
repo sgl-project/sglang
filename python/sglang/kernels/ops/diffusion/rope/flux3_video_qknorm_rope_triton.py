@@ -141,6 +141,12 @@ def flux3_video_qknorm_rope(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if torch.is_grad_enabled() and any(t.requires_grad for t in (qkv, cos, sin)):
         raise ValueError("FLUX 3 video QK-norm + RoPE has no backward")
+    if qkv.device.type == "npu" and not torch.compiler.is_compiling():
+        from sglang.kernels.ops.diffusion.rope.flux3_video_qknorm_rope_npu_triton import (
+            flux3_video_qknorm_rope_npu,
+        )
+
+        return flux3_video_qknorm_rope_npu(qkv, cos, sin, eps=eps)
     return _launch(qkv, cos, sin, eps)
 
 
