@@ -46,6 +46,8 @@ from sglang.multimodal_gen.runtime.pipelines_core.preview import LatentPreviewer
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
     DenoisingStage,
+    LatentEdit,
+    apply_latent_edit,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.constants import (
     MINIMAX_H3_ADALN_PREWARM_SIGMAS_EXTRA_KEY,
@@ -785,6 +787,8 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                     )
             plan = minimax_h3_plan_from_batch(batch)
             if plan is not None and plan.output_modality == "image":
+                if self.latent_edit_factory is not None:
+                    raise ValueError("H3 image sampling does not support latent edits")
                 self._run_image_loop(batch, plan, server_args)
             else:
                 self._run_full_loop(batch, server_args)
@@ -837,6 +841,11 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
             len(sigmas_video) - 1,
             batch,
         )
+        edits = self._prepare_latent_edits(batch, server_args, len(sigmas_video) - 1)
+        if edits and self.dwd_output:
+            raise ValueError(
+                "H3 DWD decodes DiT features, not the edited video latents"
+            )
 
         _assemble_condition_rows(ctx)
 
@@ -1015,8 +1024,14 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                 ) as progress_bar,
             ):
 
-                def on_step(_step, _video_rows, _audio_rows):
+                def on_step(step, video_rows, _audio_rows):
                     self.check_cancelled(batch)
+                    if edits and step + 1 in edits:
+                        _edit_video_target(
+                            ctx,
+                            video_rows[positive.video_target_slice],
+                            edits[step + 1],
+                        )
                     progress_bar.update()
                     if not batch.is_warmup:
                         self.step_profile()
@@ -1820,6 +1835,18 @@ def _target_rows_to_latents(
         latent_shape=[ctx.latent_t, ctx.latent_h // 2, ctx.latent_w // 2, 24],
         patch_size=[1, 2, 2],
     )
+
+
+def _edit_video_target(
+    ctx: _FullLoopContext, target_rows: torch.Tensor, edit: LatentEdit
+) -> None:
+    """Edit the video grid without repacking reference tokens or audio."""
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.packed_tokens import (
+        minimax_h3_patchify_video_latent,
+    )
+
+    edited = apply_latent_edit(_target_rows_to_latents(ctx, target_rows), edit)
+    target_rows.copy_(minimax_h3_patchify_video_latent(edited, patch_size=(1, 2, 2)))
 
 
 def _publish_full_loop_outputs(
