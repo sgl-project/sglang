@@ -57,7 +57,7 @@ struct tinygemm_kernel_nn2<at::BFloat16, BLOCK_M, BLOCK_N> {
     static_assert(COLS % 2 == 0);
 
     // prefetch distance
-    constexpr int PREFETCH_SIZE_K = 0;
+    constexpr int PREFETCH_SIZE_K = 32;
 
     __m512bh va;
     __m512bh vb0[COLS];
@@ -205,7 +205,7 @@ struct tinygemm_kernel_nn<at::BFloat16, BLOCK_M, BLOCK_N> {
     static_assert(COLS % 2 == 0);
 
     // prefetch distance
-    constexpr int PREFETCH_SIZE_K = 0;
+    constexpr int PREFETCH_SIZE_K = 32;
 
     __m512bh va;
     __m512bh vb[COLS];
@@ -339,8 +339,10 @@ void fused_experts_kernel_impl(
   const int64_t stride_e = (is_relu2 ? N : 2 * N) * K;
   const int64_t stride_n = K;
 
+  // use brgemm for all experts when they get many tokens on average, else only for
+  // the experts that do: decode batches spread few tokens over many experts
   int64_t avg_M = std::max(int64_t(1), M * topk / E);
-  const bool use_brgemm = can_use_brgemm<scalar_t>(avg_M);
+  const bool use_brgemm_avg = can_use_brgemm<scalar_t>(avg_M);
 
   // here we only parallel on half of 2N to fuse silu_and_mul with gemm
   parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
@@ -349,6 +351,7 @@ void fused_experts_kernel_impl(
     scalar_t* __restrict__ A = A_tmp + tid * BLOCK_M * K;
     alignas(64) float C0[BLOCK_M * BLOCK_N];
     alignas(64) float C1[BLOCK_M * BLOCK_N];
+    bool is_brgemm_used = false;
 
     loop_2d<scalar_t>(
         mb0, mb1, nb0, nb1, BLOCK_N * K * (is_relu2 ? 1 : 2), [&](int64_t mb, int64_t nb, int64_t nb_offset) {
@@ -367,6 +370,8 @@ void fused_experts_kernel_impl(
               (with_bias && !is_relu2) ? (w1_bias + expert_id * 2 * N + nb_lower * BLOCK_N) : nullptr;
 
           int64_t m_size = offsets[mb + 1] - offsets[mb];
+          const bool use_brgemm = use_brgemm_avg || can_use_brgemm<scalar_t>(m_size);
+          is_brgemm_used = is_brgemm_used || use_brgemm;
 
           if (nb_offset == 0) {
             // 1.a load A
@@ -463,7 +468,7 @@ void fused_experts_kernel_impl(
           }
         });
 
-    if (use_brgemm) {
+    if (is_brgemm_used) {
       at::native::cpublas::brgemm_release();
     }
   });
@@ -480,9 +485,12 @@ void fused_experts_kernel_impl(
   // parallel on [MB2, NB2]
   parallel_2d(MB2, NB2, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
     alignas(64) float C[BLOCK_M * BLOCK_N];
+    bool is_brgemm_used = false;
 
     loop_2d<scalar_t>(mb0, mb1, nb0, nb1, BLOCK_N * IC, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
       int64_t m_size = offsets[mb + 1] - offsets[mb];
+      const bool use_brgemm = use_brgemm_avg || can_use_brgemm<scalar_t>(m_size);
+      is_brgemm_used = is_brgemm_used || use_brgemm;
       int64_t n_size = std::min(OC - nb * BLOCK_N, BLOCK_N);
 
       // A ptr from ic1 of [M * topk, N] in sorted order
@@ -535,7 +543,7 @@ void fused_experts_kernel_impl(
       }
     });
 
-    if (use_brgemm) {
+    if (is_brgemm_used) {
       at::native::cpublas::brgemm_release();
     }
   });

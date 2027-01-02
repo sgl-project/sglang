@@ -162,7 +162,7 @@ class TestFusedExperts:
                 activation="relu",
             )
 
-    @pytest.mark.parametrize("m", [2, 114])
+    @pytest.mark.parametrize("m", [2, 8, 114])
     @pytest.mark.parametrize("n", [32])
     @pytest.mark.parametrize("k", [32])
     @pytest.mark.parametrize("e", [4])
@@ -315,7 +315,7 @@ class TestFusedExperts:
         atol = rtol = precision[torch_output.dtype]
         torch.testing.assert_close(torch_output, fused_output, atol=atol, rtol=rtol)
 
-    @pytest.mark.parametrize("M", [1, 39])
+    @pytest.mark.parametrize("M", [1, 10, 39])
     @pytest.mark.parametrize("N", [128])
     @pytest.mark.parametrize("K", [256])
     @pytest.mark.parametrize("E", [8])
@@ -367,7 +367,7 @@ class TestFusedExperts:
             atol = rtol = 0.02
         torch.testing.assert_close(ref_out, out, atol=atol, rtol=rtol)
 
-    @pytest.mark.parametrize("M", [2, 121])
+    @pytest.mark.parametrize("M", [2, 9, 121])
     @pytest.mark.parametrize("N", [352, 512])
     @pytest.mark.parametrize("K", [256, 320])
     @pytest.mark.parametrize("E", [8])
