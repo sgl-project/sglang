@@ -5,7 +5,11 @@ import unittest
 import torch
 import torch.nn as nn
 
-from sglang.srt.models.minicpmv import Resampler4_5
+from sglang.srt.models.minicpmv import (
+    Resampler2_5,
+    Resampler4_5,
+    get_2d_sincos_pos_embed,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
@@ -60,10 +64,13 @@ class TestMiniCPMV45Resampler(unittest.TestCase):
         resampler.forward(x, tgt_sizes)
 
         expected_v = x.permute(1, 0, 2)  # (L, B, D)
-        pos0 = resampler.pos_embed[:2, :3, :].reshape(6, embed_dim)
+        dense_pos = torch.from_numpy(
+            get_2d_sincos_pos_embed(embed_dim, (2, 3), version=(2, 5))
+        ).float()
+        pos0 = dense_pos.reshape(6, embed_dim)
         pos1 = torch.cat(
             [
-                resampler.pos_embed[:2, :2, :].reshape(4, embed_dim),
+                dense_pos[:2, :2, :].reshape(4, embed_dim),
                 torch.zeros(2, embed_dim),
             ],
             dim=0,
@@ -78,6 +85,52 @@ class TestMiniCPMV45Resampler(unittest.TestCase):
             (spy_attn.captured["key"] - spy_attn.captured["value"]).abs().max().item(),
             0.5,
         )
+
+
+class TestMiniCPMVResamplerPosCache(unittest.TestCase):
+    def _make_resampler(self, cls, embed_dim=16):
+        resampler = object.__new__(cls)
+        nn.Module.__init__(resampler)
+        resampler.embed_dim = embed_dim
+        resampler.max_size = (8, 8)
+        resampler._set_2d_pos_cache(resampler.max_size, device="cpu")
+        return resampler
+
+    def test_pos_embed_matches_dense_formula(self):
+        for cls in (Resampler2_5, Resampler4_5):
+            with self.subTest(cls=cls.__name__):
+                resampler = self._make_resampler(cls)
+                for tgt_h, tgt_w in ((1, 1317), (1448, 1), (32, 21), (70, 70)):
+                    resampler._adjust_pos_cache(
+                        torch.tensor([[tgt_h, tgt_w]]), device="cpu"
+                    )
+                    expected = torch.from_numpy(
+                        get_2d_sincos_pos_embed(
+                            resampler.embed_dim,
+                            (tgt_h, tgt_w),
+                            version=(2, 5),
+                        )
+                    ).float()
+                    actual = resampler._get_2d_pos_embed(
+                        tgt_h, tgt_w, torch.float32
+                    )
+                    torch.testing.assert_close(
+                        actual, expected.reshape(tgt_h * tgt_w, -1)
+                    )
+
+    def test_cache_is_bounded_by_longest_axis(self):
+        for cls in (Resampler2_5, Resampler4_5):
+            for sizes in (((1, 1317), (1448, 1)), ((1448, 1), (1, 1317))):
+                with self.subTest(cls=cls.__name__, sizes=sizes):
+                    resampler = self._make_resampler(cls, embed_dim=64)
+                    for tgt_h, tgt_w in sizes:
+                        resampler._adjust_pos_cache(
+                            torch.tensor([[tgt_h, tgt_w]]), device="cpu"
+                        )
+                    self.assertEqual(
+                        tuple(resampler.pos_embed_1d.shape),
+                        (1448, resampler.embed_dim // 2),
+                    )
 
 
 if __name__ == "__main__":
