@@ -458,6 +458,7 @@ def reject_unsupported_io_backend(pool_name: str, io_backend: str) -> None:
 class HostKVCache(abc.ABC):
     dcp_size = 1
     dcp_rank = 0
+    page_unified_layout: Optional[PageUnifiedLayout] = None
     shared_allocation_domain = None
     stores_page_envelope = False
     # Names this pool's page byte format in storage keys when it has one of its

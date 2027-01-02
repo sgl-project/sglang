@@ -235,8 +235,7 @@ class TestNixlReplicatedState(CustomTestCase):
         dst_bytes=8,
         missing_dims=False,
     ):
-        mgr = object.__new__(NixlKVManager)
-        mgr.is_mla_backend = mgr.is_hybrid_mla_backend = False
+        mgr = _make_nixl_manager(room=1)
         mgr.enable_unified_memory = False
         mgr.pp_size = 1
         mgr.attn_tp_size = mgr.state_tp_size = src_tp
@@ -307,8 +306,7 @@ class TestNixlReplicatedState(CustomTestCase):
                     transfer.assert_not_called()
 
     def test_reject_heterogeneous_qsa_staging(self):
-        mgr = object.__new__(NixlKVManager)
-        mgr.is_mla_backend = mgr.is_hybrid_mla_backend = False
+        mgr = _make_nixl_manager(room=1)
         mgr.enable_unified_memory = False
         mgr.enable_staging = True
         mgr.attn_tp_size = 2

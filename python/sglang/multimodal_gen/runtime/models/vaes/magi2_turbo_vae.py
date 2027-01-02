@@ -29,6 +29,7 @@ from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
 from sglang.multimodal_gen.runtime.models.vaes.wanvae import WanUpsample, unpatchify
 from sglang.multimodal_gen.runtime.models.vaes.weight_fold import (
     can_fold_upsample_conv,
+    clear_weight_fold,
     folded_upsample_weight,
     register_weight_fold,
 )
@@ -699,6 +700,10 @@ class Magi2TurboUpsample(nn.Module):
                 in_channels=dim, out_channels=dim * 2, kernel_size=(3, 1, 1)
             )
 
+    def _apply(self, fn, recurse: bool = True):
+        clear_weight_fold(self)
+        return super()._apply(fn, recurse=recurse)
+
     def forward(self, x: torch.Tensor, *, is_first_chunk: bool) -> torch.Tensor:
         batch = x.shape[0]
         use_nhwc = (
@@ -731,20 +736,42 @@ class Magi2TurboUpsample(nn.Module):
             x4 = x_perm.reshape(b * t, hh, ww, c).permute(0, 3, 1, 2)
             conv2d = self.resample[1]
             if (
-                current_platform.is_rocm()
-                and _gpu_turbo_fast_enabled()
+                _gpu_turbo_fast_enabled()
                 and x4.is_cuda
                 and c >= 128
                 and hh * ww >= 256
                 and not torch.is_grad_enabled()
                 and not torch.compiler.is_compiling()
+                and conv2d.weight.is_cuda
+                and conv2d.weight.device == x4.device
+                and conv2d.weight.dtype == x4.dtype
+                and (conv2d.bias is None or conv2d.bias.dtype == x4.dtype)
                 and can_fold_upsample_conv(conv2d)
             ):
                 # Fold nearest-2x + Conv2d(k3,p1) into ConvTranspose2d(k4,s2,p1) to
-                # avoid the 4x upsampled tensor; c>=128 and hh*ww>=256 keep MIOpen on
-                # its deterministic CK NHWC solver rather than small-spatial atomics.
+                # avoid the 4x upsampled tensor; c>=128 and hh*ww>=256 keep GPU
+                # NHWC solvers deterministic and avoid small-spatial overhead.
                 wt = folded_upsample_weight(self, conv2d, channels_last=True)
-                x4 = F.conv_transpose2d(x4, wt, conv2d.bias, stride=2, padding=1)
+                if not current_platform.is_rocm() and conv2d.bias is not None:
+                    # On NVIDIA CUDA, passing bias directly to conv_transpose2d triggers
+                    # a slow NHWC broadcast add_; fuse bias via the bit-exact Triton epilogue.
+                    from sglang.kernels.ops.diffusion import (
+                        can_use_conv_bias_epilogue,
+                        conv_bias_epilogue,
+                    )
+
+                    x4 = F.conv_transpose2d(x4, wt, None, stride=2, padding=1)
+                    if x4.is_contiguous(memory_format=torch.channels_last):
+                        _, co, ho, wo = x4.shape
+                        canonical = (ho * wo * co, 1, wo * co, co)
+                        if x4.stride() != canonical:
+                            x4 = x4.as_strided(x4.shape, canonical)
+                    if can_use_conv_bias_epilogue(x4, conv2d.bias):
+                        x4 = conv_bias_epilogue(x4, conv2d.bias, inplace=True)
+                    else:
+                        x4 = x4.add_(conv2d.bias.view(1, -1, 1, 1))
+                else:
+                    x4 = F.conv_transpose2d(x4, wt, conv2d.bias, stride=2, padding=1)
             elif (
                 _gpu_turbo_fast_enabled()
                 and x4.is_cuda

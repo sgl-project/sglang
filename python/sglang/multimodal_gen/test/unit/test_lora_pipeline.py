@@ -1111,16 +1111,105 @@ def test_set_lora_all_updates_every_module_that_differs():
     assert pipeline.cur_adapter_name["transformer_2"] == "adapter"
 
 
+def test_set_lora_reused_nickname_with_new_file_reapplies_stale_stage(
+    file_lora_pipeline, tmp_path
+):
+    """Reusing one nickname across stages with a new file must update the stale stage on target='all'."""
+    path_a = str(tmp_path / "adapter_a.safetensors")
+    path_b = str(tmp_path / "adapter_b.safetensors")
+    save_file(
+        {
+            "linear.lora_A.weight": torch.ones((1, 2)),
+            "linear.lora_B.weight": torch.full((2, 1), 2.0),
+        },
+        path_a,
+    )
+    save_file(
+        {
+            "linear.lora_A.weight": torch.ones((1, 2)),
+            "linear.lora_B.weight": torch.full((2, 1), 5.0),
+        },
+        path_b,
+    )
+    layer1 = wrap_with_lora_layer(torch.nn.Linear(2, 2, bias=False))
+    layer2 = wrap_with_lora_layer(torch.nn.Linear(2, 2, bias=False))
+    file_lora_pipeline.lora_layers = {"linear": layer1}
+    file_lora_pipeline.modules["transformer_2"] = torch.nn.Module()
+    file_lora_pipeline.lora_layers_transformer_2 = {"linear": layer2}
+    file_lora_pipeline.lora_adapters.clear()
+    file_lora_pipeline.loaded_adapter_paths.clear()
+    file_lora_pipeline.loaded_adapter_alphas.clear()
+
+    base1 = layer1.base_layer.weight.detach().clone()
+    base2 = layer2.base_layer.weight.detach().clone()
+    x = torch.tensor([[1.0, 1.0]])
+
+    with (
+        patch(_RANK_PATCH, return_value=0),
+        torch.compiler.set_stance("force_eager"),
+        torch.no_grad(),
+    ):
+        file_lora_pipeline.set_lora(
+            "x", path_a, target="transformer", strength=1.0, merge_mode="dynamic"
+        )
+        file_lora_pipeline.set_lora(
+            "x", path_b, target="transformer_2", strength=0.5, merge_mode="dynamic"
+        )
+        file_lora_pipeline.set_lora(
+            "x", path_b, target="all", strength=1.0, merge_mode="dynamic"
+        )
+
+        expected_delta_b = x @ torch.ones((1, 2)).T @ torch.full((2, 1), 5.0).T
+        torch.testing.assert_close(layer1(x), x @ base1.T + expected_delta_b)
+        torch.testing.assert_close(layer2(x), x @ base2.T + expected_delta_b)
+        assert file_lora_pipeline.cur_adapter_path["transformer"] == path_b
+        assert file_lora_pipeline.cur_adapter_path["transformer_2"] == path_b
+
+        # Same path with a new alpha loaded on transformer_2 must also update transformer.
+        file_lora_pipeline.set_lora(
+            "x",
+            path_b,
+            target="transformer_2",
+            strength=0.5,
+            lora_alpha=2,
+            merge_mode="dynamic",
+        )
+        file_lora_pipeline.set_lora(
+            "x", path_b, target="all", strength=1.0, merge_mode="dynamic"
+        )
+        torch.testing.assert_close(layer1(x), x @ base1.T + 2.0 * expected_delta_b)
+        torch.testing.assert_close(layer2(x), x @ base2.T + 2.0 * expected_delta_b)
+
+
 def test_critic_offload_lookup_uses_fake_score_transformer():
     pipeline = _make_pipeline(_make_layer())
     critic = torch.nn.Module()
     pipeline.modules["fake_score_transformer"] = critic
+    pipeline.modules["transformer_2"] = torch.nn.Module()
+    pipeline.lora_layers_transformer_2 = {"linear": _make_layer()}
+    disable_calls: list[list[str]] = []
+
+    @contextmanager
+    def record_disable(*, target_modules=None, **_kwargs):
+        disable_calls.append([name for name, _ in (target_modules or ())])
+        yield []
+
+    pipeline._temporarily_disable_offload = record_disable
     with patch(
         "sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline."
         "is_layerwise_offloaded_module",
         side_effect=lambda module: module is critic,
     ):
-        assert pipeline._has_layerwise_offload([("critic", {})])
+        with pipeline._weight_update_context([("critic", {})]):
+            pass
+        assert disable_calls == []
+        assert not pipeline._needs_lora_weight_update_context(
+            [("critic", {}), ("transformer_2", pipeline.lora_layers_transformer_2)],
+            {"critic": False, "transformer_2": False},
+        )
+        with pipeline._weight_update_context([("transformer", pipeline.lora_layers)]):
+            pass
+        assert disable_calls == [["transformer"]]
 
 
 def test_merge_cache_key_uses_the_fingerprint_taken_at_load(tmp_path, monkeypatch):
