@@ -4,7 +4,10 @@ Prefill TP2 -> decode TP1: two prefill ranks write disjoint KV heads per SWA pag
 Prefill TP1 -> decode TP2: each decode rank takes a head slice of every SWA page.
 """
 
+import time
 import unittest
+
+import requests
 
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.eval_accuracy_kit import GSM8KMixin
@@ -17,7 +20,7 @@ from sglang.test.test_utils import (
     try_cached_model,
 )
 
-register_cuda_ci(est_time=316, stage="extra-b", runner_config="4-gpu-h100")
+register_cuda_ci(est_time=474, stage="extra-b", runner_config="4-gpu-h100")
 
 SWA_SERVER_ARGS = ["--page-size", "64", "--attention-backend", "triton"]
 
@@ -62,6 +65,34 @@ class TestDisaggregationSWADecodeLargerTP(PDDisaggregationServerBase, GSM8KMixin
         cls.model = try_cached_model(DEFAULT_MODEL_NAME_FOR_TEST_MXFP4_WITH_MOE)
         cls.transfer_backend = ["--disaggregation-transfer-backend", "mooncake"]
         cls.launch_all()
+
+
+class TestDisaggregationSWADecodeLargerTPDirectKV(TestDisaggregationSWADecodeLargerTP):
+    extra_prefill_env = {"SGLANG_ENABLE_MOONCAKE_TP_UP_DIRECT_WRITE": "1"}
+    capture_per_side_logs = True
+
+    def test_kv_written_directly(self):
+        """Prefill must send full-attention KV through the direct gather."""
+        response = requests.post(
+            self.lb_url + "/generate",
+            json={
+                "text": "The capital of France is",
+                "sampling_params": {"temperature": 0, "max_new_tokens": 4},
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        # The fixture's log reader threads run behind the response.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            log = (
+                self._prefill_stdout_buf.getvalue()
+                + self._prefill_stderr_buf.getvalue()
+            )
+            if "Direct TP-up KV write: attention TP 1 -> 2" in log:
+                break
+            time.sleep(0.5)
+        self.assertIn("Direct TP-up KV write: attention TP 1 -> 2", log)
+        self.assertNotIn("Direct TP-up KV write skipped", log)
 
 
 if __name__ == "__main__":

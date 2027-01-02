@@ -522,7 +522,7 @@ class TestTpUpHeadSliceGather(CustomTestCase):
             lane=torch.int64, tokens_per_item=16, heads=8, head_bytes=64, start=4, n=2
         )
 
-    def test_send_writes_bit_exact_slices_to_scattered_decode_items(self):
+    def test_batched_send_writes_bit_exact_slices_to_scattered_decode_items(self):
         geometry = dict(tokens_per_item=4, heads=4, head_bytes=64)
         start, n, dst_rows = 2, 2, 10
         src = self._pools(entries=2, num_items=12, **geometry)
@@ -559,11 +559,14 @@ class TestTpUpHeadSliceGather(CustomTestCase):
             src_head_start=start,
             num_heads=n,
             dst_item=dst_item,
+            lane_bytes=8,
+            # 2 entries x 512 B per item; 2 KiB holds 2 items, so 5 items take 3 sends.
+            batch_bytes=2048,
         )
         torch.cuda.synchronize()
 
         self.assertEqual(ret, 0)
-        self.assertEqual(pool.sends, 1)
+        self.assertEqual(pool.sends, 3)
         written = torch.zeros(dst_rows, dtype=torch.bool, device="cuda")
         written[torch.from_numpy(dst_items).cuda()] = True
         for s, d in zip(src, dst):
