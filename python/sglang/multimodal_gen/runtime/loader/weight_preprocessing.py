@@ -27,7 +27,8 @@ class Rehearsal(NamedTuple):
     in `changed`, and drops the rest. `peak_bytes` is the most memory that the changed
     tensors and their results take, and `freed_bytes` how much less the results take
     than the tensors they are made of. `tensors` holds all of them without data, in the
-    order in which the readers return them.
+    order in which the readers return them. `computed` has the storage of each result
+    that is no view of a checkpoint tensor, and its size.
     """
 
     tensors: list[tuple[str, torch.Tensor]]
@@ -35,6 +36,7 @@ class Rehearsal(NamedTuple):
     changed: set[str]
     peak_bytes: int
     freed_bytes: int
+    computed: dict[str, tuple[int, int]]
 
     def is_needed(self, name: str) -> bool:
         return name in self.changed or name in self.passed_on
@@ -149,6 +151,7 @@ def rehearse_preprocessing(
     """Run preprocess on tensors without data. None if it needs more than their shapes."""
     recorder = _UseRecorder()
     passed_on: dict[str, str] = {}
+    computed: dict[str, tuple[int, int]] = {}
     results = []
 
     def without_data() -> Iterator[tuple[str, torch.Tensor]]:
@@ -174,6 +177,10 @@ def rehearse_preprocessing(
         with recorder:
             for name, tensor in preprocess(without_data()):
                 source = recorder.source_of(tensor)
+                if source is None:
+                    storage = tensor.untyped_storage()
+                    size = min(storage.nbytes(), tensor.nbytes)
+                    computed[name] = storage._cdata, size
                 if source is None or source in recorder.read or source in passed_on:
                     recorder.read.add(source)
                     results.append(tensor)
@@ -194,4 +201,5 @@ def rehearse_preprocessing(
             if name in changed and name not in passed_on
         )
         - sum(tensor.nbytes for tensor in results),
+        computed,
     )

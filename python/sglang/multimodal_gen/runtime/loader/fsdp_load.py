@@ -494,6 +494,40 @@ def _reason_for_default_reader(
     return reason
 
 
+def _host_copy_bytes(
+    model: nn.Module,
+    files: list[str],
+    key_filter: Callable[[str], bool],
+    param_names_mapping: Callable[[str], tuple[str, Any, Any]],
+    rehearsal: Rehearsal | None,
+) -> int:
+    # The default reader merges and computes weights in host memory, on every rank. All
+    # the results exist once the last file has been read.
+    targets = model.state_dict().keys()
+    copies: dict[Any, int] = {}
+    if rehearsal is None:
+        weights = [
+            (name, entry["data_offsets"][1] - entry["data_offsets"][0])
+            for path in files
+            for name, entry in read_safetensors_header(path)[1].items()
+            if key_filter(name)
+        ]
+    else:
+        weights = [
+            (rehearsal.passed_on[name], tensor.nbytes)
+            for name, tensor in rehearsal.tensors
+            if name in rehearsal.passed_on
+        ]
+        for name, (storage, size) in rehearsal.computed.items():
+            if param_names_mapping(name)[0] in targets:
+                copies[storage] = size
+    for name, size in weights:
+        target, merge_index, _ = param_names_mapping(name)
+        if merge_index is not None and target in targets:
+            copies[target, merge_index] = size
+    return sum(copies.values())
+
+
 def _reserve_device_memory(model: nn.Module, device: torch.device) -> None:
     # Tensors with a segment each leave gaps that merged tensors do not fit into. The
     # allocator carves the model out of the one block that is freed here.
@@ -800,7 +834,17 @@ def maybe_load_fsdp_model(
             reason = "its preprocessing needs more than the shapes of the weights"
         if reason is None:
             reads_in_parallel = True
-            weight_load_plan = weight_load_plan.reading_in_parallel()
+            with checkpoint_metadata_check(
+                weight_load_plan.checkpoint_load_device, replicated_group
+            ):
+                host_copy_bytes = _host_copy_bytes(
+                    model,
+                    weight_dir_list,
+                    loaded_keys_filter,
+                    param_names_mapping_fn,
+                    rehearsal,
+                )
+            weight_load_plan = weight_load_plan.reading_in_parallel(host_copy_bytes)
         else:
             logger.info(
                 "Reading %s through host memory: %s", model_cls.__name__, reason

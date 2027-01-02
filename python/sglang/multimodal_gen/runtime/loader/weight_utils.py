@@ -291,6 +291,9 @@ def safetensors_weights_iterator(
     backend = select_weight_reader(
         requested=requested, needs_key_filter=key_filter is not None
     )
+    reader_options = {}
+    if isinstance(backend, ParallelSafetensorsReader) and weight_load_plan is not None:
+        reader_options["host_copy_bytes"] = weight_load_plan.host_copy_bytes
 
     with (
         checkpoint_metadata_check(torch.device(device), load_group)
@@ -308,6 +311,7 @@ def safetensors_weights_iterator(
         show_progress=enable_tqdm,
         load_group=load_group,
         target_dtype=target_dtype,
+        **reader_options,
     )
 
 

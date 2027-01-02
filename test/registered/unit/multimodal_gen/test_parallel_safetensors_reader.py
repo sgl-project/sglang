@@ -1070,7 +1070,7 @@ class TestParallelSafetensorsParity(CustomTestCase):
                         safetensors_weights_iterator(
                             self.files,
                             weight_load_plan=(
-                                plan if switch else plan.reading_in_parallel()
+                                plan if switch else plan.reading_in_parallel(0)
                             ),
                             key_filter=key_filter,
                         )

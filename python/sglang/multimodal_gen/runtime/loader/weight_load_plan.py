@@ -32,6 +32,8 @@ class WeightLoadPlan:
     may_read_in_parallel: bool = False
     # The reader to use, None for the one that the environment prefers.
     weight_reader: str | None = None
+    # Host memory that the default reader would take on every rank for copies of weights.
+    host_copy_bytes: int = 0
 
     @classmethod
     def for_component(
@@ -71,9 +73,10 @@ class WeightLoadPlan:
             may_read_in_parallel=may_read_in_parallel,
         )
 
-    def reading_in_parallel(self) -> "WeightLoadPlan":
+    def reading_in_parallel(self, host_copy_bytes: int) -> "WeightLoadPlan":
         return replace(
             self,
             load_full_state_dict_on_device=True,
             weight_reader=ParallelSafetensorsReader.name,
+            host_copy_bytes=host_copy_bytes,
         )

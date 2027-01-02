@@ -30,6 +30,7 @@ from sglang.multimodal_gen.runtime.loader.checkpoints import (
     rank_local as rank_local_checkpoint,
 )
 from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
+from sglang.multimodal_gen.runtime.loader.weight_readers import parallel_safetensors
 from sglang.srt.layers.quantization.fp8 import Fp8Config
 
 
@@ -62,11 +63,25 @@ class _PreprocessedModel(_ReplicatedLinearModel):
 
 
 class _FirstStageModel(_PreprocessedModel):
-    """Keeps block 0 and has no use for `unused` tensors of the checkpoint."""
+    """Keeps block 0 and has no use for `unused` tensors of the checkpoint. It merges
+    two weights and computes another one."""
 
-    param_names_mapping = {r"^unused\..*$": "", r"^layers\.(.*)$": r"blocks.\1"}
+    param_names_mapping = {
+        r"^unused\..*$": "",
+        r"^layers\.(.*)$": r"blocks.\1",
+        r"^first\.weight$": ("proj.weight", 0, 2),
+        r"^second\.weight$": ("proj.weight", 1, 2),
+    }
     _pp_layers = "blocks"
     _pp_owned = range(1)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.doubled = ReplicatedLinear(1 << 14, 1 << 14, bias=False)
+
+    def preprocess_loaded_state_dict(self, weights):
+        for name, tensor in weights:
+            yield name, tensor * 2 if name == "doubled.weight" else tensor
 
 
 class _DoublingModel(_PreprocessedModel):
@@ -326,16 +341,44 @@ class TestOrdinaryWeightLoading(unittest.TestCase):
             _ReplicatedLinearModel, reserved=False, fsdp_inference=True
         )
 
+    def _pinned_pool(self, call) -> parallel_safetensors.PinnedPool:
+        with (
+            patch.object(
+                parallel_safetensors.ParallelSafetensorsReader,
+                "is_available",
+                return_value=True,
+            ),
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(parallel_safetensors, "load_conversions"),
+            patch.object(
+                parallel_safetensors, "StreamReader", side_effect=InterruptedError
+            ) as reader,
+            self.assertRaises(InterruptedError),
+        ):
+            list(fsdp_load.safetensors_weights_iterator(*call.args, **call.kwargs))
+        return reader.call_args.args[1]
+
     def test_a_load_reads_in_parallel_only_when_that_costs_no_memory(self):
         load_plan = WeightLoadPlan(
             checkpoint_load_device=torch.device("cuda:0"), may_read_in_parallel=True
         )
-        names = ("proj.weight", "layers.0.weight", "not.in.the.model")
+        computed = ("doubled.weight",)
+        names = ("first.weight", "second.weight", "layers.0.weight", "not.in.the.model")
         skipped = ("unused.weight", "layers.1.weight")
+        weights = {
+            name: torch.ones(size, dtype=torch.bfloat16)
+            for name, size in zip(
+                computed + names + skipped, (2 << 20, 1 << 19, 1 << 19, 1, 1, 1, 1)
+            )
+        }
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         file = str(Path(folder.name) / "model.safetensors")
-        save_file({name: torch.ones(4, 4) for name in names + skipped}, file)
+        save_file(weights, file)
+
+        def read(files, key_filter=None, **kwargs):
+            return iter([(n, weights[n]) for n in filter(key_filter, weights)])
+
         for model_cls, reason, in_parallel in (
             (_FirstStageModel, None, True),
             (_FirstStageModel, "it is too small", False),
@@ -358,7 +401,7 @@ class TestOrdinaryWeightLoading(unittest.TestCase):
                     return_value=None,
                 ),
                 patch.object(
-                    fsdp_load, "safetensors_weights_iterator", return_value=iter(())
+                    fsdp_load, "safetensors_weights_iterator", side_effect=read
                 ) as weight_iterator,
                 patch.object(fsdp_load, "_reserve_device_memory") as reserve,
                 patch.object(
@@ -392,7 +435,46 @@ class TestOrdinaryWeightLoading(unittest.TestCase):
             key_filter = weight_iterator.call_args.kwargs["key_filter"]
             self.assertEqual(key_filter is not None, in_parallel)
             if in_parallel:
-                self.assertEqual(tuple(filter(key_filter, names + skipped)), names)
+                calls = weight_iterator.call_args_list
+                self.assertEqual(
+                    [
+                        tuple(filter(call.kwargs["key_filter"], weights))
+                        for call in calls
+                    ],
+                    [computed, names],
+                )
+                # The default reader copies 6 MiB, so each pass may pin all that it reads.
+                self.assertEqual(
+                    [self._pinned_pool(call) for call in calls],
+                    [(4, 1 << 20), (2, 1 << 20)],
+                )
+        with torch.device("meta"):
+            model = _FirstStageModel()
+        host_copy_bytes = fsdp_load._host_copy_bytes(
+            model,
+            [file],
+            lambda name: name != "second.weight",
+            fsdp_load.get_param_names_mapping(model.param_names_mapping),
+            None,
+        )
+        self.assertEqual(host_copy_bytes, 1 << 20)
+
+    def test_copied_weights_allow_the_pinned_memory_that_a_rank_can_use(self):
+        """A load without copies keeps what its page tables allow."""
+        for size, ranks, host_copy_bytes, chunk_bytes in (
+            (32 << 30, 1, 32 << 30, 8 << 20),
+            (32 << 30, 4, 32 << 30, 4 << 20),
+            (160 << 30, 4, 0, 8 << 20),
+        ):
+            room = parallel_safetensors.pinned_bytes_to_spare(
+                [parallel_safetensors.StreamTensor("a", torch.uint8, [size], 0, size)],
+                [parallel_safetensors.FileRange(0, 0, 0, size)],
+                ranks,
+                host_copy_bytes,
+            )
+            self.assertEqual(
+                parallel_safetensors.plan_pinned_pool(room), (8, chunk_bytes)
+            )
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
     def test_reserved_memory_holds_every_tensor_of_the_model(self):

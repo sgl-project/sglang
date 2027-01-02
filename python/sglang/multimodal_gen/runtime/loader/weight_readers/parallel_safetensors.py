@@ -264,17 +264,32 @@ def bytes_to_spare(mapped_bytes: int, copied_bytes: int, count: int) -> int:
 
 
 def pinned_bytes_to_spare(
-    tensors: list[StreamTensor], ranges: list[FileRange], ranks: int
+    tensors: list[StreamTensor],
+    ranges: list[FileRange],
+    ranks: int,
+    host_copy_bytes: int = 0,
 ) -> int:
     """`bytes_to_spare` for a caller that keeps every tensor, and with them the mapping
-    of every file. `ranks` share the pages and convert on the GPU."""
+    of every file. `ranks` share the pages and convert on the GPU. Each of them holds
+    `host_copy_bytes` of copied weights before it touches the other pages."""
     converted_bytes = 0
     if ranks == 1:
         converted_bytes = max(
             (t.end - t.begin for t in tensors if t.is_cast), default=0
         )
     mapped_bytes = sum(item.length for item in ranges) // ranks
-    return bytes_to_spare(mapped_bytes, converted_bytes, len(tensors))
+    room = bytes_to_spare(mapped_bytes, converted_bytes, len(tensors))
+    # Chunks for more than this would stay empty. Those that go through the windows
+    # would wait until one is free.
+    bytes_at_once = mapped_bytes
+    if ranks > 1:
+        bytes_at_once = min(mapped_bytes, WINDOW_COUNT * WINDOW_BYTES // ranks)
+    num_threads = min(bytes_at_once // MIN_CHUNK_BYTES, MAX_THREADS)
+    room_for_copies = min(
+        bytes_to_spare(0, host_copy_bytes, len(tensors)),
+        bytes_at_once + num_threads * THREAD_BYTES,
+    )
+    return max(room, room_for_copies)
 
 
 def pinned_bytes_for_parts(parts: dict[str, list[WeightPart]]) -> int:
@@ -294,8 +309,9 @@ def pinned_bytes_for_parts(parts: dict[str, list[WeightPart]]) -> int:
 
 
 def plan_pinned_pool(room: int) -> PinnedPool:
-    """Divide the pinned memory among as many threads as it allows."""
-    num_threads = room // (MIN_CHUNK_BYTES + THREAD_BYTES)
+    """Divide the pinned memory among threads that can have more than the least chunk.
+    The cost of each read and copy outweighs that of a thread less."""
+    num_threads = room // (2 * MIN_CHUNK_BYTES + THREAD_BYTES)
     num_threads = min(max(num_threads, MIN_THREADS), MAX_THREADS)
     chunk_bytes = MIN_CHUNK_BYTES
     while (
@@ -1209,6 +1225,7 @@ def stage_safetensors_on_gpu(
     key_filter: Callable[[str], bool] | None = None,
     target_dtype: Callable[[str], torch.dtype | None] | None = None,
     direct_io: DirectIoMode = "auto",
+    host_copy_bytes: int = 0,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Yield (name, GPU tensor) for every kept tensor, in the default reader's order.
 
@@ -1254,7 +1271,9 @@ def stage_safetensors_on_gpu(
                 group = None
         with checkpoint_metadata_check(device, group):
             load_conversions({(r.file_dtype, r.dtype) for r in ranges}, device)
-            pool = plan_pinned_pool(pinned_bytes_to_spare(tensors, ranges, ranks))
+            pool = plan_pinned_pool(
+                pinned_bytes_to_spare(tensors, ranges, ranks, host_copy_bytes)
+            )
             reader = StreamReader(device, pool, files)
         cached_ranges = [item for item in ranges if not files[item.file_index][1]]
         with filling_page_cache(
@@ -1309,6 +1328,7 @@ class ParallelSafetensorsReader:
         show_progress: bool = True,
         load_group: dist.ProcessGroup | None = None,
         target_dtype: Callable[[str], torch.dtype | None] | None = None,
+        host_copy_bytes: int = 0,
     ) -> Iterator[tuple[str, torch.Tensor]]:
         if to_cpu or torch.device(device).type != "cuda":
             raise ValueError(f"{self.name} stages on the GPU; got device {device}")
@@ -1322,4 +1342,5 @@ class ParallelSafetensorsReader:
             direct_io=(
                 "auto" if envs.SGLANG_DIFFUSION_PARALLEL_SAFETENSORS else "never"
             ),
+            host_copy_bytes=host_copy_bytes,
         )
