@@ -764,11 +764,10 @@ class ShmLoadSnapshotWriter:
         offset = slot_offset(self.dp_rank, self.slot_size)
         payload_start = offset + SLOT_LEN_STRUCT.size
         payload_end = payload_start + len(payload)
-        slot_end = offset + self.slot_size
 
+        # Both readers consume only the committed length, never the slot tail.
         SLOT_LEN_STRUCT.pack_into(self.mmap, offset, 0)
         self.mmap[payload_start:payload_end] = payload
-        self.mmap[payload_end:slot_end] = b"\0" * (slot_end - payload_end)
         SLOT_LEN_STRUCT.pack_into(self.mmap, offset, len(payload))
 
     def close(self) -> None:
