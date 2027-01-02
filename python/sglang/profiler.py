@@ -30,6 +30,7 @@ def run_profile(
     profile_prefix: Optional[str] = None,
     start_step: Optional[int] = None,
     admin_api_key: Optional[str] = None,
+    detailed_annotations: bool = False,
 ) -> str:
     if output_dir is None:
         output_dir = PROFILER_DIR
@@ -64,6 +65,8 @@ def run_profile(
     }
     if start_step is not None:
         json_data["start_step"] = str(start_step)
+    if detailed_annotations:
+        json_data["detailed_annotations"] = True
 
     response = requests.post(
         url=url + "/start_profile",
