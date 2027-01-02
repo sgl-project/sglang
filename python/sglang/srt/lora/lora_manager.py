@@ -376,7 +376,12 @@ class LoRAManager:
                 "pass --no-dcp-replicate-q-proj to use the local-head Q path."
             )
 
-    def validate_new_adapter(self, lora_config: LoRAConfig, lora_ref: LoRARef):
+    def validate_new_adapter(
+        self,
+        lora_config: LoRAConfig,
+        lora_ref: LoRARef,
+        tensor_names: Iterable[str] = (),
+    ):
         """
         Validate if an adapter can be loaded into the current LoRA memory pool and generate error if it is incompatible.
         """
@@ -391,6 +396,19 @@ class LoRAManager:
         if lora_config.use_dora:
             raise ValueError(
                 f"Failed to load {lora_ref.lora_name} because LoRA serving currently doesn't support DoRA adapters"
+            )
+
+        trained_modules = set(lora_config.modules_to_save or ())
+        trained_modules.update(
+            name.split(".modules_to_save.")[0].rsplit(".", 1)[-1]
+            for name in tensor_names
+            if ".modules_to_save." in name
+        )
+        # PEFT lists the classification heads in every sequence classification adapter.
+        trained_modules -= {"classifier", "pre_classifier", "score"}
+        if trained_modules:
+            raise ValueError(
+                f"Failed to load {lora_ref.lora_name} because LoRA serving currently doesn't support fully trained modules (modules_to_save={sorted(trained_modules)})"
             )
 
         for existing_lora_ref in self.lora_refs.values():
@@ -1106,7 +1124,7 @@ class LoRAManager:
                 added_tokens_config,
                 base_vocab_size=self.base_hf_config.vocab_size,
             )
-            self.validate_new_adapter(new_adapter, lora_ref)
+            self.validate_new_adapter(new_adapter, lora_ref, tensors)
             self.configs[lora_ref.lora_id] = new_adapter
 
             self.load_lora_weights_from_tensors(lora_ref, tensors)
