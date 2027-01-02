@@ -29,6 +29,9 @@ class C_UnifiedRadixCacheHook(BaseHook):
             # Unified allocates host pages while draining its scheduler-side
             # control queues. Process those newly admitted reads immediately.
             handle_pending_operations(controller)
+            sink = getattr(self, "_sim_cache_event_sink", None)
+            if sink is not None:
+                sink(self)
             return result
 
         target.check_hicache_events = wrapped_check_hicache_events
