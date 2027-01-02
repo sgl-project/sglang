@@ -49,6 +49,8 @@ if TYPE_CHECKING:
     SGLANG_TEST_NUM_INFERENCE_STEPS: int | None
     SGLANG_DIFFUSION_CI_DIAGNOSTICS: bool
     SGLANG_DIFFUSION_STAGE_LOGGING: bool
+    SGLANG_DIFFUSION_MAX_VERTEX_INSTANCES: int
+    SGLANG_DIFFUSION_VERTEX_MAX_CONCURRENCY: int
     SGLANG_DIFFUSION_SYNC_STAGE_PROFILING: bool
     SGLANG_PERF_LOG_DIR: str | None
     SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY: bool
@@ -373,6 +375,16 @@ _register_number("SGLANG_TEST_NUM_INFERENCE_STEPS", int)
 # taken for each stage
 _register_bool("SGLANG_DIFFUSION_CI_DIAGNOSTICS")
 _register_bool("SGLANG_DIFFUSION_STAGE_LOGGING")
+# Maximum number of `instances` a single POST /vertex_generate request
+# may carry. Each instance fans out to its own scheduler forward, which
+# holds a ZMQ REQ socket open until the reply arrives, so an unbounded
+# list exhausts the HTTP process's file descriptors ("Too many open
+# files"). Oversized requests are rejected with HTTP 413.
+_register_number("SGLANG_DIFFUSION_MAX_VERTEX_INSTANCES", int, 64)
+# Maximum number of /vertex_generate scheduler forwards in flight at
+# once, across all requests. Bounds the ZMQ REQ sockets the HTTP process
+# holds open even for batches within the instance limit.
+_register_number("SGLANG_DIFFUSION_VERTEX_MAX_CONCURRENCY", int, 32)
 # Synchronize the device at stage/step profiler boundaries so queued GPU work
 # is attributed to the stage that launched it.
 environment_variables["SGLANG_DIFFUSION_SYNC_STAGE_PROFILING"] = lambda: (
