@@ -6,6 +6,7 @@ import os
 import threading
 import unittest
 import unittest.mock
+import weakref
 from functools import partial
 from types import SimpleNamespace
 
@@ -84,7 +85,6 @@ class TestHostKVCache(CustomTestCase):
     def test_info_host_does_not_retain_owner_or_rebuild_pointer_tables(self):
         """Host construction preserves physical allocations without retaining pools."""
         import gc
-        import weakref
 
         pool = MHATokenToKVPool(
             size=16,
@@ -236,8 +236,7 @@ class TestHostKVCache(CustomTestCase):
                     torch.testing.assert_close(buffer[destination], expected)
                     self.assertEqual(torch.count_nonzero(buffer[:4]).item(), 0)
 
-    def test_index_k_host_pool_joins_a_host_pool_group(self):
-        """Grouping a main KV pool with a K-only index pool raised AttributeError."""
+    def _make_index_k_pools(self, layout, **kwargs):
         index_pool = MHATokenToKOnlyPool(
             size=self.page_size * 2,
             page_size=self.page_size,
@@ -248,12 +247,41 @@ class TestHostKVCache(CustomTestCase):
             device="cpu",
             enable_memory_saver=False,
         )
-        index_host = MHATokenToKOnlyPoolHost(
+        host = MHATokenToKOnlyPoolHost(
             buffer_info=index_pool.get_device_pool_infos()[0].buffer_info,
             anchor_host=self.host_pool,
-            layout="layer_first",
+            layout=layout,
             pin_memory=False,
+            **kwargs,
         )
+        return index_pool, host
+
+    def test_index_k_host_pool_joins_a_host_pool_group(self):
+        """A rebuilt index pool must expose the new views and join the free list."""
+        for layout in ("layer_first", "page_first", "page_first_direct"):
+            with self.subTest(layout=layout):
+                _, host = self._make_index_k_pools(layout)
+                self.addCleanup(host.destroy)
+                host._allocate_host_buffer()
+                self.assertEqual(host.size, self.host_pool.size)
+                self.assertIs(host.k_buffer, host.kv_buffer)
+                expected_layers = 0 if layout == "page_first_direct" else host.layer_num
+                self.assertEqual(len(host.k_data_refs), expected_layers)
+                self.assertEqual(
+                    host.k_data_ptrs.tolist(),
+                    [view.data_ptr() for view in host.k_data_refs],
+                )
+                for layer, view in enumerate(host.k_data_refs):
+                    view.fill_(layer + 1)
+                    row = (
+                        host.k_buffer[layer]
+                        if layout == "layer_first"
+                        else host.k_buffer[:, layer]
+                    )
+                    self.assertTrue(torch.all(row == layer + 1))
+
+        index_pool, host = self._make_index_k_pools("layer_first")
+        self.addCleanup(host.destroy)
         group = HostPoolGroup(
             [
                 PoolEntry(
@@ -265,13 +293,164 @@ class TestHostKVCache(CustomTestCase):
                 ),
                 PoolEntry(
                     name=PoolName.INDEXER,
-                    host_pool=index_host,
+                    host_pool=host,
                     device_pool=index_pool,
                     layer_mapper=lambda layer_id: layer_id,
                 ),
             ]
         )
         self.assertFalse(group.can_use_write_back_jit)
+        self.assertEqual(host.pool_label, "index_k")
+        capacity = host.available_size()
+        indices = group.alloc(self.page_size, pool=PoolName.INDEXER)
+        self.assertIsNotNone(indices)
+        self.assertEqual(host.available_size(), capacity - self.page_size)
+        group.free(indices, pool=PoolName.INDEXER)
+        self.assertEqual(host.available_size(), capacity)
+
+    def test_index_k_registered_backing_reallocation_and_retry(self):
+        """A failed unregister must keep the old backing available for retry."""
+        from sglang.srt.mem_cache.pool_host import mha
+
+        _, host = self._make_index_k_pools("layer_first")
+        self.addCleanup(host.destroy)
+        host.pin_memory = True
+        registered = {host.k_buffer.data_ptr()}
+
+        def allocate(shape, *, dtype, **kwargs):
+            buffer = torch.empty(shape, dtype=dtype)
+            registered.add(buffer.data_ptr())
+            return buffer
+
+        def unregister(pointer):
+            registered.remove(pointer)  # Fails on a duplicate unregister.
+            return 0
+
+        runtime = SimpleNamespace(
+            cudaHostUnregister=lambda pointer: 1,
+            cudaGetErrorString=lambda error: "injected failure",
+        )
+        with (
+            unittest.mock.patch.object(mha, "_is_cuda", True),
+            unittest.mock.patch.dict(mha.ALLOC_MEMORY_FUNCS, {"cpu": allocate}),
+            unittest.mock.patch.object(torch.cuda, "cudart", return_value=runtime),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "unregister"):
+                host._allocate_host_buffer()
+            with self.assertLogs(level="WARNING"):
+                host.destroy()
+            self.assertEqual(registered, {host.k_buffer.data_ptr()})
+            runtime.cudaHostUnregister = unregister
+            host._allocate_host_buffer()
+            self.assertEqual(registered, {host.k_buffer.data_ptr()})
+            for failure, replacement in (
+                (
+                    MemoryError("backing"),
+                    unittest.mock.patch.dict(
+                        mha.ALLOC_MEMORY_FUNCS,
+                        {"cpu": unittest.mock.Mock(side_effect=MemoryError("backing"))},
+                    ),
+                ),
+                (
+                    RuntimeError("pointer table"),
+                    unittest.mock.patch.object(
+                        mha,
+                        "make_kernel_ptr_table",
+                        side_effect=RuntimeError("pointer table"),
+                    ),
+                ),
+            ):
+                with self.subTest(failure=str(failure)):
+                    with (
+                        replacement,
+                        self.assertRaisesRegex(type(failure), str(failure)),
+                    ):
+                        host._allocate_host_buffer()
+                    self.assertFalse(registered)
+                    self.assertIsNone(host.k_buffer)
+                    self.assertIsNone(host.k_data_ptrs)
+                    self.assertEqual(host.k_data_refs, [])
+                    host._allocate_host_buffer()
+                    self.assertEqual(registered, {host.k_buffer.data_ptr()})
+            host.destroy()
+            host._allocate_host_buffer()
+            self.assertEqual(registered, {host.k_buffer.data_ptr()})
+            host.destroy()
+            host.destroy()
+            self.assertFalse(registered)
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "requires Linux FD inspection")
+    def test_index_k_shm_reallocation_failure_retry_and_destroy(self):
+        """An exported page must outlive replacement without leaking its mapping."""
+        from sglang.srt.mem_cache.pool_host import mha
+
+        def shm_fd_count():
+            count = 0
+            for fd in os.listdir("/proc/self/fd"):
+                try:
+                    count += "sglang_host_pool_" in os.readlink(f"/proc/self/fd/{fd}")
+                except FileNotFoundError:
+                    pass
+            return count
+
+        def check_buffer_fd(host):
+            host.k_buffer.fill_(3)
+            expected = host.k_buffer.view(torch.uint8).flatten().numpy().tobytes()
+            self.assertEqual(os.pread(host.fd, len(expected), 0), expected)
+
+        for layout, backend in (
+            ("layer_first", "kernel"),
+            ("page_first", "kernel"),
+            ("page_first_direct", "kernel"),
+            ("layer_first", "direct"),
+            ("page_first_direct", "direct"),
+        ):
+            with self.subTest(layout=layout, io_backend=backend):
+                before = shm_fd_count()
+                _, host = self._make_index_k_pools(
+                    layout, allocator_type="shm", io_backend=backend
+                )
+                self.addCleanup(host.destroy)
+                allocator = host.allocator
+                old_mapping = weakref.ref(allocator.mm)
+                old_inode = os.fstat(host.fd).st_ino
+                live = shm_fd_count()
+                page = host.get_data_page(0, flat=False)
+                page.fill_(7)
+
+                host._allocate_host_buffer()
+                self.assertFalse(old_mapping().closed)
+                self.assertNotEqual(os.fstat(host.fd).st_ino, old_inode)
+                check_buffer_fd(host)
+                self.assertTrue(torch.all(page == 7))
+                del page
+                self.assertIsNone(old_mapping())
+                self.assertEqual(shm_fd_count(), live)
+
+                failed_mappings = []
+
+                def fail_pointer_table(*args, **kwargs):
+                    failed_mappings.append(weakref.ref(allocator.mm))
+                    raise RuntimeError("pointer table")
+
+                with unittest.mock.patch.object(
+                    mha, "make_kernel_ptr_table", fail_pointer_table
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "pointer table"):
+                        host._allocate_host_buffer()
+                self.assertIsNone(failed_mappings[0]())
+                self.assertIsNone(host.fd)
+                self.assertEqual(shm_fd_count(), before)
+
+                host._allocate_host_buffer()
+                check_buffer_fd(host)
+                mapping, fd = weakref.ref(allocator.mm), host.fd
+                host.destroy()
+                host.destroy()
+                self.assertIsNone(mapping())
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+                self.assertEqual(shm_fd_count(), before)
 
     def test_reject_packed_scaled_kv_before_host_allocation(self):
         """Packed target or draft KV previously lost scales and used wrong row bytes."""

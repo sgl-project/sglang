@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import threading
 from typing import Sequence
 
 import torch
@@ -50,12 +49,12 @@ from sglang.srt.mem_cache.pool_host._kvcacheio import require_kvcacheio_ops
 from sglang.srt.mem_cache.pool_host.base import (
     _WRITE_BACK_STAGING_PAGE_CHUNK,
     HostKVCache,
-    host_memory_preflight,
 )
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
+    ShmHostTensorAllocator,
     _cuda_host_unregister,
-    get_allocator_from_storage,
+    alloc_with_pin_memory,
     make_kernel_ptr_table,
 )
 from sglang.srt.mem_cache.pool_host.hisparse import HiSparseHostPoolMixin
@@ -102,6 +101,7 @@ if _is_npu:
         transfer_kv_all_layer_kv_split_lf_pf,
         transfer_kv_per_layer_kv_split_pf_lf,
     )
+
 
 logger = logging.getLogger(__name__)
 
@@ -1115,67 +1115,77 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
                     f"dtype={buffer.dtype}, expected {tuple(first.shape[1:])}, "
                     f"{first.dtype}"
                 )
-        self._destroyed = False
         if _is_xpu:
             require_kvcacheio_ops(
                 pool=type(self).__name__, layout=layout, ops=self._kvcacheio_ops
             )
         self.device_k_buffers = buffer_info.buffers
         self._transfer_device = first.device
-        self.page_size = anchor_host.page_size
-        self.layout = layout
-        self.pin_memory = pin_memory
-        self.device = device
-        self.allocator = get_allocator_from_storage(allocator_type)
-        # HostPoolGroup ANDs this over its pools; this pool skips HostKVCache.__init__
-        self.can_use_write_back_jit = False
         self.dtype = first.dtype
         self.head_num, self.head_dim = first.shape[1:]
         self.layer_num = len(self.device_k_buffers)
-        # PoolEntry maps model layers onto this compact host buffer axis.
-        self.start_layer = 0
-        self.end_layer = self.layer_num - 1
+        self.target_layer_num = self.layer_num
         self.element_dim = self.head_num * self.head_dim
         self.token_stride_size = self.element_dim * self.dtype.itemsize
         self.layout_dim = self.token_stride_size * self.layer_num
 
-        self.size = anchor_host.size
-        self.page_num = anchor_host.page_num
-        self.size_per_token = self.get_size_per_token()
-
-        allocation_bytes, available_bytes = host_memory_preflight(
-            self.get_mapping_lengths(), self.allocator, self._transfer_device
-        )
-        if allocation_bytes > available_bytes:
-            raise ValueError(
-                f"Not enough host memory for MiniMax index-K hierarchical cache. "
-                f"Requesting {allocation_bytes / 1e9:.2f} GB but only have "
-                f"{available_bytes / 1e9:.2f} GB free."
+        self.kv_buffer = None
+        try:
+            super().__init__(
+                dtype=self.dtype,
+                device_capacity_tokens=anchor_host.device_capacity_tokens,
+                size_per_token=self.get_size_per_token(),
+                # PoolEntry maps model layers onto the compact host axis.
+                start_layer=0,
+                end_layer=self.layer_num - 1,
+                # The anchor capacity overrides ratio and size.
+                host_to_device_ratio=0,
+                host_size=0,
+                host_token_capacity=anchor_host.size,
+                page_size=anchor_host.page_size,
+                layout=layout,
+                pin_memory=pin_memory,
+                device=device,
+                allocator_type=allocator_type,
+                pool_label="index_k",
             )
-        logger.info(
-            "Allocating %.2f GB host memory for MiniMax sparse index-K (layout=%s).",
-            allocation_bytes / 1e9,
-            layout,
-        )
-
-        self.init_kv_buffer()
-        self.lock = threading.RLock()
-        self.clear()
-
-        # Direct IO never calls the JIT kernels, so do not build them.
-        self.io_backend = io_backend
-        self.can_use_jit = (
-            io_backend == "kernel"
-            and (_is_cuda or _is_hip)
-            and can_use_hicache_jit_kernel(
-                page_size=self.page_size, element_size=self.token_stride_size
+            self.io_backend = io_backend
+            self.can_use_jit = (
+                io_backend == "kernel"
+                and (_is_cuda or _is_hip)
+                and can_use_hicache_jit_kernel(
+                    page_size=self.page_size, element_size=self.token_stride_size
+                )
             )
-        )
-        self.k_device_ptrs = torch.tensor(
-            [x.data_ptr() for x in self.device_k_buffers],
-            dtype=torch.uint64,
-            device=self._transfer_device,
-        )
+            self.k_device_ptrs = torch.tensor(
+                [x.data_ptr() for x in self.device_k_buffers],
+                dtype=torch.uint64,
+                device=self._transfer_device,
+            )
+        except Exception:
+            # Base free-list setup and device pointer creation follow registration.
+            if self.kv_buffer is not None:
+                self.destroy()
+            raise
+
+    @property
+    def k_buffer(self):
+        return self.kv_buffer
+
+    def _allocate_host_buffer(self) -> None:
+        """Rebuild while quiesced. Failed unregister keeps the previous backing
+        for retry. Once released, a failed allocation leaves the pool empty.
+        """
+        self._release_host_buffer()
+        self._destroyed = False
+        try:
+            super()._allocate_host_buffer()
+            self._post_init_host_buffers()
+        except Exception:
+            self.destroy()
+            raise
+
+    def _post_init_host_buffers(self) -> None:
         if self.layout == "page_first":
             transposed = self.k_buffer.transpose(0, 1)
             self.k_data_refs = [transposed[i] for i in range(self.layer_num)]
@@ -1189,13 +1199,24 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
             host_memory_registered=self.pin_memory,
         )
 
-    def destroy(self):
-        if self._destroyed:
-            return
-        if self.pin_memory and (_is_cuda or _is_hip):
-            _cuda_host_unregister(self.k_buffer)
-        self.k_buffer = None
+    def _release_host_buffer(self) -> None:
+        if self.kv_buffer is not None and self.pin_memory and (_is_cuda or _is_hip):
+            if not _cuda_host_unregister(self.kv_buffer):
+                raise RuntimeError("Failed to unregister K-only host memory")
         self.k_data_refs = []
+        self.k_data_ptrs = None
+        self.kv_buffer = None
+        self.fd = None
+        if isinstance(self.allocator, ShmHostTensorAllocator):
+            self.allocator.close()
+
+    def destroy(self):
+        # Scheduler shutdown must continue even if releasing this pool fails.
+        try:
+            self._release_host_buffer()
+        except (RuntimeError, OSError):
+            logger.warning("Failed to release K-only host memory", exc_info=True)
+            return
         super().destroy()
 
     def get_size_per_token(self):
@@ -1220,7 +1241,17 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
         else:
             raise ValueError(f"Unsupported layout: {self.layout}")
         alloc_func = ALLOC_MEMORY_FUNCS[self._transfer_device.type]
-        self.k_buffer = alloc_func(
+        if self._transfer_device.type == "npu":
+            from sglang.srt.mem_cache.pool_host.npu_host_memory import (
+                AclHostMemoryBackend,
+                get_host_memory_backend,
+            )
+
+            # K-only has no AIV transfer. Process-wide ACL registrations can
+            # point to stale pages when a rebuild reuses the same host address.
+            if isinstance(get_host_memory_backend(), AclHostMemoryBackend):
+                alloc_func = alloc_with_pin_memory
+        return alloc_func(
             dims,
             dtype=self.dtype,
             device=self.device,
