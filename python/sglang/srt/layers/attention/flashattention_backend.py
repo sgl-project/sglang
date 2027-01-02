@@ -2368,6 +2368,37 @@ class FlashAttentionBackend(AttentionBackend):
             cache_seqlens = metadata.cache_seqlens_int32
             max_seqlen_q = metadata.max_seq_len_q
             cu_seqlens_k = metadata.cu_seqlens_k
+            if (
+                is_swa_layer
+                and getattr(self.req_to_token_pool, "_has_active_swa_min_pos", False)
+                and getattr(self.req_to_token_pool, "swa_min_pos", None) is not None
+                and not layer.is_cross_attention
+                and page_table is not None
+                and cache_seqlens is not None
+            ):
+                bs = cache_seqlens.shape[0]
+                rp = forward_batch.req_pool_indices[:bs].to(
+                    device=self.req_to_token_pool.swa_min_pos.device,
+                    dtype=torch.int64,
+                )
+                min_pos = self.req_to_token_pool.swa_min_pos[rp].to(
+                    device=page_table.device, dtype=torch.int64
+                )
+                skip_pages = min_pos // self.page_size
+                skip_tokens = skip_pages * self.page_size
+                width = page_table.shape[1]
+                col_idx = (
+                    skip_pages[:, None]
+                    + torch.arange(width, device=page_table.device, dtype=torch.int64)
+                ).clamp(max=max(width - 1, 0))
+                page_table = page_table.gather(1, col_idx)
+                cache_seqlens = torch.clamp(
+                    cache_seqlens - skip_tokens.to(dtype=cache_seqlens.dtype), min=0
+                )
+                if cu_seqlens_k is not None:
+                    cu_seqlens_k = torch.nn.functional.pad(
+                        torch.cumsum(cache_seqlens, dim=0, dtype=torch.int32), (1, 0)
+                    )
 
         if layer.window_anchor_at_start:
             if (
@@ -3128,6 +3159,37 @@ class FlashAttentionBackend(AttentionBackend):
                     cache_seqlens = metadata.pa_swa_cache_seqlens
                     window_size = (-1, -1)
                     pa_swa_active = True
+                elif (
+                    is_swa_layer
+                    and getattr(
+                        self.req_to_token_pool, "_has_active_swa_min_pos", False
+                    )
+                    and getattr(self.req_to_token_pool, "swa_min_pos", None) is not None
+                    and page_table is not None
+                    and cache_seqlens is not None
+                ):
+                    bs = cache_seqlens.shape[0]
+                    rp = forward_batch.req_pool_indices[:bs].to(
+                        device=self.req_to_token_pool.swa_min_pos.device,
+                        dtype=torch.int64,
+                    )
+                    min_pos = self.req_to_token_pool.swa_min_pos[rp].to(
+                        device=page_table.device, dtype=torch.int64
+                    )
+                    skip_pages = min_pos // self.page_size
+                    skip_tokens = skip_pages * self.page_size
+                    width = page_table.shape[1]
+                    col_idx = (
+                        skip_pages[:, None]
+                        + torch.arange(
+                            width, device=page_table.device, dtype=torch.int64
+                        )
+                    ).clamp(max=max(width - 1, 0))
+                    page_table = page_table.gather(1, col_idx)
+                    cache_seqlens = torch.clamp(
+                        cache_seqlens - skip_tokens.to(dtype=cache_seqlens.dtype),
+                        min=0,
+                    )
 
                 q_reshaped = q.contiguous().view(
                     -1, layer.tp_q_head_num, layer.head_dim

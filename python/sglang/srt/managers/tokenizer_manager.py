@@ -188,6 +188,12 @@ from sglang.srt.managers.utils import (
     truncate_input_ids,
 )
 from sglang.srt.mem_cache.events import attach_mm_routing_labels
+from sglang.srt.mem_cache.mongrelkv import (
+    EMPTY_SYSTEM_PROMPT_SHA256,
+    MongrelKvPolicy,
+    resolve_request_pages,
+    validate_mongrel_kv_request_constraints,
+)
 from sglang.srt.model_executor.forward_batch_info import (
     get_server_return_hidden_states_mode,
 )
@@ -901,6 +907,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     ):
         # Parse args
         self.server_args = server_args
+        self.mongrel_kv_policy = MongrelKvPolicy.from_server_args(server_args)
         assert_published(server_args, role="tokenizer")
         self.startup_time: Optional[Dict[str, Any]] = None
         parallel = get_parallel()
@@ -2854,6 +2861,116 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     hidden_size=self.model_config.hidden_size,
                 )
 
+            mongrel_kv_plan = None
+            if obj.mongrel_kv_page is not None or obj.mongrel_kv_pages is not None:
+                if input_embeds is not None:
+                    raise ValueError(
+                        "MongrelKV page injection is unsupported with input_embeds"
+                    )
+                if obj.session_id is not None or session_params is not None:
+                    raise ValueError(
+                        "MongrelKV page injection is unsupported with streaming sessions"
+                    )
+                if obj.positional_embed_overrides is not None:
+                    raise ValueError(
+                        "MongrelKV page injection is unsupported with positional_embed_overrides"
+                    )
+                if obj.bidir_prefix_len not in (None, -1):
+                    raise ValueError(
+                        "MongrelKV page injection is unsupported with bidir_prefix_len"
+                    )
+                cp_thinking_budget = (
+                    sampling_params.custom_params.get("thinking_budget")
+                    if isinstance(sampling_params.custom_params, dict)
+                    else None
+                )
+                validate_mongrel_kv_request_constraints(
+                    has_multimodal=bool(
+                        obj.image_data
+                        or obj.audio_data
+                        or obj.video_data
+                        or (mm_inputs is not None and mm_inputs.get("mm_items"))
+                    ),
+                    thinking_budget=(
+                        obj.max_thinking_tokens
+                        if obj.max_thinking_tokens is not None
+                        else cp_thinking_budget
+                    ),
+                    require_reasoning=bool(obj.require_reasoning),
+                    speculative_algorithm=self.server_args.speculative_algorithm,
+                )
+                mongrel_kv_plan = resolve_request_pages(
+                    self.mongrel_kv_policy,
+                    mongrel_kv_page=obj.mongrel_kv_page,
+                    mongrel_kv_pages=obj.mongrel_kv_pages,
+                    user_cache_salt=obj.cache_salt,
+                    observed_system_prompt_sha256=(
+                        obj._mongrel_kv_chat_system_sha256
+                        if obj._mongrel_kv_chat_system_sha256 is not None
+                        else EMPTY_SYSTEM_PROMPT_SHA256
+                    ),
+                )
+            if mongrel_kv_plan is not None:
+                if input_ids_arr is None or len(input_ids_arr) == 0:
+                    raise ValueError(
+                        "MongrelKV request must provide at least 1 live suffix token "
+                        "after the injected prefix"
+                    )
+                max_req_len = getattr(self, "max_req_len", None)
+                max_req_input_len = getattr(self, "max_req_input_len", None)
+                effective_max_input_len = (
+                    max_req_input_len
+                    if isinstance(max_req_input_len, int) and max_req_input_len > 0
+                    else max_req_len
+                )
+                total_seq_len = mongrel_kv_plan.total_injected_tokens + len(
+                    input_ids_arr
+                )
+                if (
+                    isinstance(effective_max_input_len, int)
+                    and effective_max_input_len > 0
+                    and total_seq_len > effective_max_input_len
+                ):
+                    raise ValueError(
+                        f"MongrelKV injected prefix ({mongrel_kv_plan.total_injected_tokens}) "
+                        f"+ live suffix ({len(input_ids_arr)}) = {total_seq_len} tokens "
+                        f"exceeds maximum request length ({effective_max_input_len})"
+                    )
+                if (
+                    isinstance(max_req_len, int)
+                    and max_req_len > 0
+                    and getattr(self, "validate_total_tokens", False)
+                ):
+                    num_reserved = int(getattr(self, "num_reserved_tokens", 0) or 0)
+                    total_input_tokens = total_seq_len + num_reserved
+                    max_new_tokens = sampling_params.max_new_tokens
+                    context_max_new_tokens = max_req_len - total_input_tokens
+                    if (
+                        max_new_tokens is not None
+                        and max_new_tokens > context_max_new_tokens
+                    ):
+                        if getattr(self, "allow_auto_truncate", False):
+                            logger.warning(
+                                f"Requested token count ({total_input_tokens} input + "
+                                f"{max_new_tokens} new) exceeds the model's context "
+                                f"length ({max_req_len} tokens on this server). "
+                                "Truncating max_new_tokens."
+                            )
+                            sampling_params.max_new_tokens = max(
+                                0, context_max_new_tokens
+                            )
+                        else:
+                            req_total = total_input_tokens + max_new_tokens
+                            raise ValueError(
+                                "Requested token count exceeds the model's maximum "
+                                f"context length. {get_context_length_sentence(max_req_len)} "
+                                f"You requested a total of {req_total} tokens: "
+                                f"{total_input_tokens} tokens from the input messages "
+                                f"(including {mongrel_kv_plan.total_injected_tokens} "
+                                "MongrelKV prefix tokens) and "
+                                f"{max_new_tokens} tokens for the completion."
+                            )
+
             tokenized_obj = self.tokenized_generate_req_type(
                 input_text=input_text,
                 input_ids=input_ids_arr,
@@ -2905,6 +3022,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 token_indices_to_pool=obj.token_indices_to_pool,
                 encoder_urls=obj.encoder_urls,
                 mm_routing_labels=obj.mm_routing_labels_by_modality(),
+                mongrel_kv_plan=mongrel_kv_plan,
             )
         elif isinstance(obj, EmbeddingReqInput):
             # Resolve unresolved embed overrides now that input_ids are available
@@ -3082,10 +3200,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         - Batch tokenization does not support DP attention yet, and it will make everything goes to the first rank currently
         """
         return batch_size > 0 and (
-            get_serving().enable_tokenizer_batch_encode
-            or (
-                (not get_parallel().attn_dp_enabled)
-                and (not self._batch_has_text(batch_size, requests))
+            not (
+                isinstance(requests, GenerateReqInput)
+                and (
+                    requests.mongrel_kv_page is not None
+                    or requests.mongrel_kv_pages is not None
+                )
+            )
+            and (
+                get_serving().enable_tokenizer_batch_encode
+                or (
+                    (not get_parallel().attn_dp_enabled)
+                    and (not self._batch_has_text(batch_size, requests))
+                )
             )
         )
 

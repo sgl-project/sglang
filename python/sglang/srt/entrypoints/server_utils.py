@@ -258,6 +258,13 @@ def build_model_info_fields(
             config=resolving_view(server_args),
             model_config=model_config,
         )
+    if getattr(server_args, "enable_mongrel_kv_dir", None) is not None:
+        from sglang.srt.mem_cache.mongrelkv import describe_mongrel_kv_capabilities
+
+        result["mongrel_kv"] = describe_mongrel_kv_capabilities(
+            model_config=model_config,
+            server_args=server_args,
+        )
     return result
 
 

@@ -177,6 +177,8 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     "return_output_ids",
     # Rust-server generation bypasses the TokenizerManager that records.
     "speculative_token_map_record",
+    # MongrelKV page loading and allowlist enforcement live in the Python frontend.
+    "enable_mongrel_kv_dir",
 )
 
 

@@ -1014,7 +1014,18 @@ async def generate_request(obj: GenerateReqInput, request: Request):
     """Handle a generate request."""
     # Starlette caches the parsed body, so this is the schema check, not a
     # second decode.
-    contract_error = generate_contract_error(await request.json())
+    raw_body = await request.json()
+    if isinstance(raw_body, dict) and any(
+        k == "mongrel_kv_observed_system_prompt_sha256" or k.startswith("_mongrel_kv")
+        for k in raw_body
+    ):
+        return ORJSONResponse(
+            status_code=400,
+            content={
+                "error": "server-internal MongrelKV fields are forbidden on /generate"
+            },
+        )
+    contract_error = generate_contract_error(raw_body)
     if contract_error is not None:
         return ORJSONResponse(status_code=400, content={"error": contract_error})
     # The streaming response holds `request` until the request finishes.

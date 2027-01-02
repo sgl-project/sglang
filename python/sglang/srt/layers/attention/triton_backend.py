@@ -789,6 +789,7 @@ class TritonAttnBackend(AttentionBackend):
                     self.cuda_graph_window_kv_indices[name] if graph else None
                 ),
                 kind=name,
+                req_to_token_pool=self.req_to_token_pool,
             )
             if not with_offsets:
                 kv_offsets = None
@@ -3611,6 +3612,7 @@ def update_sliding_window_buffer(
     token_to_kv_pool=None,
     window_kv_indices=None,
     kind=None,
+    req_to_token_pool=None,
 ):
     """Fill window KV buffers for sliding-window attention.
 
@@ -3627,17 +3629,38 @@ def update_sliding_window_buffer(
     """
     if kind is None:
         kind = runner_ids.window_storage
-    window_kv_lens = torch.minimum(
-        seq_lens,
-        torch.tensor(sliding_window_size),
+    swa_min_pos = (
+        getattr(req_to_token_pool, "swa_min_pos", None)
+        if req_to_token_pool is not None
+        else None
     )
+    has_active_swa_min_pos = bool(
+        req_to_token_pool is not None
+        and getattr(req_to_token_pool, "_has_active_swa_min_pos", False)
+        and swa_min_pos is not None
+    )
+    if has_active_swa_min_pos:
+        from sglang.srt.mem_cache.mongrelkv_kernels import prepare_swa_window_lens
+
+        window_kv_lens, window_kv_start_idx = prepare_swa_window_lens(
+            req_pool_indices[:bs],
+            seq_lens[:bs],
+            sliding_window_size,
+            swa_min_pos=swa_min_pos,
+            has_active_swa_min_pos=True,
+        )
+    else:
+        window_kv_lens = torch.minimum(
+            seq_lens,
+            torch.tensor(sliding_window_size),
+        )
+        window_kv_start_idx = seq_lens - window_kv_lens
     window_kv_indptr[1 : bs + 1] = torch.cumsum(window_kv_lens, dim=0)
     window_kv_indptr = window_kv_indptr[: bs + 1]
     if window_kv_indices is None:
         window_kv_indices = torch.empty(
             window_kv_indptr[-1], dtype=torch.int64, device=device
         )
-    window_kv_start_idx = seq_lens - window_kv_lens
     token_mapping = (
         token_to_kv_pool.full_to_swa_index_mapping
         if token_to_kv_pool is not None

@@ -404,6 +404,14 @@ class PrefillAdder:
         first, instead of charging them all at once."""
 
         input_tokens, output_tokens = self._prefill_lengths(req, block)
+        mongrel_kv_slots = self._uninjected_mongrel_kv_slots(req)
+        mongrel_kv_cached = (
+            min(prefix_len, start_pos)
+            if mongrel_kv_slots
+            and type(start_pos := getattr(req, "mongrel_kv_inject_start_pos", 0)) is int
+            and start_pos > 0
+            else 0
+        )
 
         def check(decode_projection):
             return self.memory_budget.check_prefill(
@@ -419,9 +427,18 @@ class PrefillAdder:
                 host_hit_tokens=host_hit_tokens,
                 held_state_slots=self.memory_budget.request_held_state_slots(req),
                 decode_projection=decode_projection,
-                credited_window_tokens=self.memory_budget.credited_window_tokens(
-                    req, prefix_len
+                credited_window_tokens=(
+                    (
+                        self.memory_budget.credited_window_tokens(
+                            req, mongrel_kv_cached
+                        )
+                        if mongrel_kv_cached > 0
+                        else None
+                    )
+                    if mongrel_kv_slots
+                    else self.memory_budget.credited_window_tokens(req, prefix_len)
                 ),
+                extra_window_tokens=mongrel_kv_slots,
             )
 
         if not (self._exact_length(req) and self.memory_budget.projects_decodes):
@@ -460,6 +477,21 @@ class PrefillAdder:
 
         return AddReqResult.CONTINUE
 
+    def _uninjected_mongrel_kv_slots(self, req: Req) -> int:
+        if (
+            getattr(req, "mongrel_kv_plan", None) is not None
+            and not getattr(req, "mongrel_kv_injected", False)
+            and type(prefix_len := getattr(req, "mongrel_kv_prefix_len", 0)) is int
+            and prefix_len > 0
+        ):
+            start_pos = getattr(req, "mongrel_kv_inject_start_pos", 0)
+            if type(start_pos) is not int or start_pos < 0:
+                start_pos = 0
+            remaining = prefix_len - start_pos
+            if remaining > 0:
+                return self.ceil_paged_tokens(remaining)
+        return 0
+
     def _price_prefill(
         self,
         req: Req,
@@ -480,6 +512,14 @@ class PrefillAdder:
             slot_reserve = self.memory_budget.request_slot_reserve(
                 req, extend_input_len=extend_len
             )
+        mongrel_kv_slots = self._uninjected_mongrel_kv_slots(req)
+        mongrel_kv_cached = (
+            min(prefix_len, start_pos)
+            if mongrel_kv_slots
+            and type(start_pos := getattr(req, "mongrel_kv_inject_start_pos", 0)) is int
+            and start_pos > 0
+            else 0
+        )
         return self.memory_budget.price(
             PrefillWrite(
                 extend_input_len=extend_len,
@@ -491,15 +531,25 @@ class PrefillAdder:
                 else None,
                 # The budget already charges one page for the write.
                 extra_tokens=slot_reserve
+                + mongrel_kv_slots
                 + self.per_req_token_overhead
                 - self.logical_page_size,
+                extra_window_tokens=mongrel_kv_slots,
                 state_slots=state_slots,
                 request_rows=self.memory_budget.request_rows(req),
                 chunk_limit=self.rem_chunk_tokens,
                 admitted_chunk_limit=chunk_limit,
-                cached_tokens=prefix_len,
-                credited_window_tokens=self.memory_budget.credited_window_tokens(
-                    req, prefix_len
+                cached_tokens=(mongrel_kv_cached if mongrel_kv_slots else prefix_len),
+                credited_window_tokens=(
+                    (
+                        self.memory_budget.credited_window_tokens(
+                            req, mongrel_kv_cached
+                        )
+                        if mongrel_kv_cached > 0
+                        else None
+                    )
+                    if mongrel_kv_slots
+                    else self.memory_budget.credited_window_tokens(req, prefix_len)
                 ),
                 is_chunked_continuation=continuation,
                 unfinished_input_len=len(req.full_untruncated_fill_ids)
@@ -513,6 +563,7 @@ class PrefillAdder:
                 commit_unfinished=commit_unfinished,
                 checked_input_tokens=(
                     self.ceil_paged_tokens(host_hit_tokens + extend_len)
+                    + mongrel_kv_slots
                     + self.per_req_token_overhead
                     + slot_reserve
                     if host_hit_tokens or self.page_size != self.memory_budget.page_size
@@ -1004,6 +1055,7 @@ class PrefillAdder:
         prompt_tokens = len(req.full_untruncated_fill_ids) - req.prefix_len
         return (
             self._storage_tokens(prompt_tokens, prefix_tokens=0)
+            + self._uninjected_mongrel_kv_slots(req)
             + self.per_req_token_overhead
             + self.memory_budget.request_slot_reserve(req)
             + rests
@@ -1307,9 +1359,11 @@ class PrefillAdder:
         # Reserve page_size for page-alignment overhead: the paged allocator may
         # consume one extra page per request (see alloc_extend), which
         # _update_prefill_budget also deducts.
+        mongrel_kv_slots = self._uninjected_mongrel_kv_slots(req)
         total_tokens = (
             input_tokens
             - req.prefix_len
+            + mongrel_kv_slots
             + output_tokens
             + self.per_req_token_overhead
             + self.memory_budget.request_slot_reserve(req)
@@ -1515,6 +1569,7 @@ class PrefillAdder:
         min_tokens_to_remove = (
             len(req.full_untruncated_fill_ids)
             - req.prefix_len
+            + self._uninjected_mongrel_kv_slots(req)
             + self.estimator.admitted_decode(req)
             - self.memory_budget.remaining_for_preemption(req)
         )

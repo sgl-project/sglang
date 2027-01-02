@@ -576,9 +576,55 @@ class ReqToTokenPool:
             self.req_to_token = torch.zeros(
                 (self._alloc_size, row_width), dtype=torch.int32, device=device
             )
+            # Persistent per-request SWA lower-bound position (MKKV-v2 §7):
+            # non-zero only for sparse global-only MKKV requests whose SWA
+            # layers are unpopulated on [0, swa_min_pos). Row 0 is always 0.
+            self.swa_min_pos = torch.zeros(
+                (self._alloc_size,), dtype=torch.int32, device=device
+            )
+        self.swa_min_pos_cpu = torch.zeros((self._alloc_size,), dtype=torch.int32)
+        self._active_swa_min_pos_rows: set[int] = set()
+        self._has_active_swa_min_pos: bool = False
         self.free_slots = list(range(1, self._alloc_size))
         self.req_generation = torch.zeros(self._alloc_size, dtype=torch.int64)
         self._aux_cache: Any = None
+
+    @property
+    def has_active_swa_min_pos(self) -> bool:
+        return self._has_active_swa_min_pos
+
+    def set_swa_min_pos(self, req_pool_idx: int, min_pos: int) -> None:
+        """Set the persistent per-request SWA minimum valid position."""
+        if req_pool_idx <= 0 or req_pool_idx >= self._alloc_size:
+            raise IndexError(
+                f"req_pool_idx {req_pool_idx} out of valid range [1, {self._alloc_size})"
+            )
+        val = max(0, int(min_pos))
+        self.swa_min_pos_cpu[req_pool_idx] = val
+        self.swa_min_pos[req_pool_idx] = val
+        if val > 0:
+            self._active_swa_min_pos_rows.add(req_pool_idx)
+            self._has_active_swa_min_pos = True
+        else:
+            self._active_swa_min_pos_rows.discard(req_pool_idx)
+            self._has_active_swa_min_pos = bool(self._active_swa_min_pos_rows)
+
+    def clear_swa_min_pos(self, indices: int | List[int]) -> None:
+        """Clear persistent SWA minimum positions for released request rows."""
+        if not self._has_active_swa_min_pos:
+            return
+        if isinstance(indices, int):
+            indices = [indices]
+        if not indices:
+            return
+        to_clear = [idx for idx in indices if idx in self._active_swa_min_pos_rows]
+        if not to_clear:
+            return
+        idx_cpu = torch.tensor(to_clear, dtype=torch.int64)
+        self.swa_min_pos_cpu[idx_cpu] = 0
+        self.swa_min_pos[idx_cpu.to(device=self.swa_min_pos.device)] = 0
+        self._active_swa_min_pos_rows.difference_update(to_clear)
+        self._has_active_swa_min_pos = bool(self._active_swa_min_pos_rows)
 
     @property
     def row_width(self) -> int:
@@ -625,6 +671,8 @@ class ReqToTokenPool:
         select_index = self.free_slots[-need_size:]
         del self.free_slots[-need_size:]
         self.req_generation[select_index] += 1
+        if self._has_active_swa_min_pos:
+            self.clear_swa_min_pos(select_index)
         if self._on_alloc_rows is not None:
             self._on_alloc_rows(select_index)
         return select_index
@@ -632,6 +680,8 @@ class ReqToTokenPool:
     def free_rows(self, indices: List[int]) -> None:
         # Per-row, so beam member rows release their aux entries too: they reach
         # alloc_aux_to_lengths via the decode batch's req_pool_indices_cpu.
+        if self._has_active_swa_min_pos:
+            self.clear_swa_min_pos(indices)
         if self._aux_cache is not None:
             for index in indices:
                 self._aux_cache.free(index)
@@ -644,6 +694,11 @@ class ReqToTokenPool:
 
     def clear(self):
         self.free_slots = list(range(1, self._alloc_size))
+        if self._has_active_swa_min_pos:
+            self.swa_min_pos_cpu.zero_()
+            self.swa_min_pos.zero_()
+            self._active_swa_min_pos_rows.clear()
+            self._has_active_swa_min_pos = False
         # req_generation must stay monotonic: readers detect row reuse by
         # equality with a generation they stored, so zeroing it here can give a
         # row's next request the same generation as its previous one.

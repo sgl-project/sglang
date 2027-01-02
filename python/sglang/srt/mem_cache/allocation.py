@@ -410,6 +410,25 @@ def _prefix_kv_indices(batch: ScheduleBatch, req: Req) -> tuple[torch.Tensor, bo
         return row[: req.prefix_len], True
     if req.prefix_len == 0:
         return _EMPTY_PREFIX, False
+    if (
+        getattr(req, "mongrel_kv_plan", None) is not None
+        and not getattr(req, "mongrel_kv_injected", False)
+        and type(n_inj := getattr(req, "mongrel_kv_prefix_len", 0)) is int
+        and n_inj > 0
+    ):
+        start_pos = getattr(req, "mongrel_kv_inject_start_pos", 0)
+        if type(start_pos) is not int or start_pos <= 0:
+            return _EMPTY_PREFIX, False
+        if start_pos < n_inj:
+            path = batch.tree_cache.path_device_indices(req.last_node)
+            if len(path) < start_pos:
+                from sglang.srt.mem_cache.mongrelkv import MongrelKvInjectionError
+
+                raise MongrelKvInjectionError(
+                    f"partial-overlap MongrelKV radix path too short: "
+                    f"len(path)={len(path)} < start_pos={start_pos}"
+                )
+            return path[:start_pos], False
     return batch.tree_cache.prefix_device_indices(req), False
 
 
@@ -572,85 +591,164 @@ def alloc_for_extend(
 
     # Allocate KV cache (throws exception on failure)
     alloc_page_size = _alloc_page_size(batch)
-    if ring_window is not None:
-        if reuse_kv is not None and any(reuse_kv):
-            raise RuntimeError("ring SWA does not support KV reuse")
-        out_cache_loc = ring_extend_locs(
-            bases=_ring_bases(batch, req_pool_indices_device),
-            prefix_lens=prefix_lens_device,
-            seq_lens=batch.seq_lens,
-            device=batch.device,
-        )
-    elif reuse_kv is not None and any(reuse_kv):
-        out_cache_loc = _alloc_extend_loc_with_kv_reuse(
-            batch,
-            reuse_kv,
-            prefix_tensors,
-            req_pool_indices_cpu,
-            prefix_lens_cpu,
-            extend_lens_cpu,
-            req_pool_indices_device,
-            alloc_page_size,
-            prefix_in_place=prefix_in_place,
-        )
-    elif alloc_page_size == 1:
-        alloc_extend_num_tokens = batch.extend_num_tokens
-        if is_cp_sharded_padded():
-            alloc_extend_num_tokens = get_cp_sharded_padded_allocation_size(
-                alloc_extend_num_tokens,
-                prefix_lens=prefix_lens_cpu,
-                extend_lens=extend_lens_cpu,
-            )
-        out_cache_loc = alloc_token_slots(batch.tree_cache, alloc_extend_num_tokens)
-    else:
-        # Paged allocation - build last_loc
-        last_loc = _prefix_last_locs(batch, prefix_tensors, prefix_in_place)
-        # Capacity views are separate from the logical lengths written below.
-        alloc_prefix_lens = prefix_lens_device
-        alloc_prefix_lens_cpu = prefix_lens_cpu
-        alloc_seq_lens = batch.seq_lens
-        alloc_seq_lens_cpu = batch.seq_lens_cpu
-        alloc_extend_num_tokens = batch.extend_num_tokens
-        if is_cp_sharded_padded():
-            # Allocator continuation uses the last physical row, preserving -1.
-            page_size = get_schedule().page_size
-            last_loc = [
-                torch.where(
-                    value > 0,
-                    (
-                        get_cp_sharded_padded_cache_transfer_indices(value) // page_size
-                        + 1
+    # Allocate request-owned prefix slots for any MongrelKV request prior to extend.
+    allocated_mongrel_prefix: list[tuple[Req, torch.Tensor]] = []
+    try:
+        for i, req in enumerate(batch.reqs):
+            if (
+                getattr(req, "mongrel_kv_plan", None) is not None
+                and not getattr(req, "mongrel_kv_injected", False)
+                and type(n_inj := getattr(req, "mongrel_kv_prefix_len", 0)) is int
+                and n_inj > 0
+            ):
+                if is_cp_sharded_padded():
+                    from sglang.srt.mem_cache.mongrelkv import MongrelKvInjectionError
+
+                    raise MongrelKvInjectionError(
+                        "MongrelKV injection is not supported with context-parallel sharded padding"
                     )
-                    * page_size
-                    - 1,
-                    value,
+                if ring_window is not None:
+                    from sglang.srt.mem_cache.mongrelkv import MongrelKvInjectionError
+
+                    raise MongrelKvInjectionError(
+                        "MongrelKV injection is not supported with ring SWA allocation"
+                    )
+                n_inj = req.mongrel_kv_prefix_len
+                start_pos = getattr(req, "mongrel_kv_inject_start_pos", 0)
+                if type(start_pos) is not int or start_pos < 0:
+                    start_pos = 0
+                n_remaining = n_inj - start_pos
+                if n_remaining <= 0:
+                    continue
+                if start_pos > 0 and len(prefix_tensors[i]) < start_pos:
+                    from sglang.srt.mem_cache.mongrelkv import MongrelKvInjectionError
+
+                    raise MongrelKvInjectionError(
+                        f"partial-overlap MongrelKV prefix mismatch: "
+                        f"matched_slots={len(prefix_tensors[i])} < start_pos={start_pos}"
+                    )
+                if alloc_page_size == 1:
+                    inj_slots = alloc_token_slots(batch.tree_cache, n_remaining)
+                else:
+                    pre_t = torch.tensor([start_pos], dtype=torch.int64)
+                    inj_seq = torch.tensor([n_inj], dtype=torch.int64)
+                    if start_pos > 0:
+                        last_loc_t = prefix_tensors[i][start_pos - 1 : start_pos].to(
+                            device=batch.device, dtype=torch.int64
+                        )
+                    else:
+                        last_loc_t = torch.tensor(
+                            [-1], dtype=torch.int64, device=batch.device
+                        )
+                    inj_slots = alloc_paged_token_slots_extend(
+                        tree_cache=batch.tree_cache,
+                        prefix_lens=pre_t.to(batch.device, non_blocking=True),
+                        prefix_lens_cpu=pre_t,
+                        seq_lens=inj_seq.to(batch.device, non_blocking=True),
+                        seq_lens_cpu=inj_seq,
+                        last_loc=last_loc_t,
+                        extend_num_tokens=n_remaining,
+                        req_pool_indices=req_pool_indices_device[i : i + 1],
+                        batch=batch,
+                    )
+                inj_slots = inj_slots.to(dtype=torch.int64)
+                req.mongrel_kv_prefix_slots = inj_slots
+                allocated_mongrel_prefix.append((req, inj_slots))
+                if start_pos > 0:
+                    matched_prefix = prefix_tensors[i][:start_pos].to(
+                        device=inj_slots.device, dtype=inj_slots.dtype
+                    )
+                    prefix_tensors[i] = torch.cat([matched_prefix, inj_slots])
+                else:
+                    prefix_tensors[i] = inj_slots
+                prefix_in_place[i] = False
+        if ring_window is not None:
+            if reuse_kv is not None and any(reuse_kv):
+                raise RuntimeError("ring SWA does not support KV reuse")
+            out_cache_loc = ring_extend_locs(
+                bases=_ring_bases(batch, req_pool_indices_device),
+                prefix_lens=prefix_lens_device,
+                seq_lens=batch.seq_lens,
+                device=batch.device,
+            )
+        elif reuse_kv is not None and any(reuse_kv):
+            out_cache_loc = _alloc_extend_loc_with_kv_reuse(
+                batch,
+                reuse_kv,
+                prefix_tensors,
+                req_pool_indices_cpu,
+                prefix_lens_cpu,
+                extend_lens_cpu,
+                req_pool_indices_device,
+                alloc_page_size,
+                prefix_in_place=prefix_in_place,
+            )
+        elif alloc_page_size == 1:
+            alloc_extend_num_tokens = batch.extend_num_tokens
+            if is_cp_sharded_padded():
+                alloc_extend_num_tokens = get_cp_sharded_padded_allocation_size(
+                    alloc_extend_num_tokens,
+                    prefix_lens=prefix_lens_cpu,
+                    extend_lens=extend_lens_cpu,
                 )
-                for value in last_loc
-            ]
-            alloc_prefix_lens = get_cp_sharded_padded_allocation_lengths(
-                alloc_prefix_lens
+            out_cache_loc = alloc_token_slots(batch.tree_cache, alloc_extend_num_tokens)
+        else:
+            # Paged allocation - build last_loc
+            last_loc = _prefix_last_locs(batch, prefix_tensors, prefix_in_place)
+            # Capacity views are separate from the logical lengths written below.
+            alloc_prefix_lens = prefix_lens_device
+            alloc_prefix_lens_cpu = prefix_lens_cpu
+            alloc_seq_lens = batch.seq_lens
+            alloc_seq_lens_cpu = batch.seq_lens_cpu
+            alloc_extend_num_tokens = batch.extend_num_tokens
+            if is_cp_sharded_padded():
+                # Allocator continuation uses the last physical row, preserving -1.
+                page_size = get_schedule().page_size
+                last_loc = [
+                    torch.where(
+                        value > 0,
+                        (
+                            get_cp_sharded_padded_cache_transfer_indices(value)
+                            // page_size
+                            + 1
+                        )
+                        * page_size
+                        - 1,
+                        value,
+                    )
+                    for value in last_loc
+                ]
+                alloc_prefix_lens = get_cp_sharded_padded_allocation_lengths(
+                    alloc_prefix_lens
+                )
+                alloc_prefix_lens_cpu = get_cp_sharded_padded_allocation_lengths(
+                    alloc_prefix_lens_cpu
+                )
+                alloc_seq_lens = get_cp_sharded_padded_allocation_lengths(
+                    alloc_seq_lens
+                )
+                alloc_seq_lens_cpu = get_cp_sharded_padded_allocation_lengths(
+                    alloc_seq_lens_cpu
+                )
+                alloc_extend_num_tokens = int(
+                    (alloc_seq_lens_cpu - alloc_prefix_lens_cpu).sum()
+                )
+            out_cache_loc = alloc_paged_token_slots_extend(
+                tree_cache=batch.tree_cache,
+                prefix_lens=alloc_prefix_lens,
+                prefix_lens_cpu=alloc_prefix_lens_cpu,
+                seq_lens=alloc_seq_lens,
+                seq_lens_cpu=alloc_seq_lens_cpu,
+                last_loc=torch.cat(last_loc),
+                extend_num_tokens=alloc_extend_num_tokens,
+                req_pool_indices=req_pool_indices_device,
+                batch=batch,
             )
-            alloc_prefix_lens_cpu = get_cp_sharded_padded_allocation_lengths(
-                alloc_prefix_lens_cpu
-            )
-            alloc_seq_lens = get_cp_sharded_padded_allocation_lengths(alloc_seq_lens)
-            alloc_seq_lens_cpu = get_cp_sharded_padded_allocation_lengths(
-                alloc_seq_lens_cpu
-            )
-            alloc_extend_num_tokens = int(
-                (alloc_seq_lens_cpu - alloc_prefix_lens_cpu).sum()
-            )
-        out_cache_loc = alloc_paged_token_slots_extend(
-            tree_cache=batch.tree_cache,
-            prefix_lens=alloc_prefix_lens,
-            prefix_lens_cpu=alloc_prefix_lens_cpu,
-            seq_lens=alloc_seq_lens,
-            seq_lens_cpu=alloc_seq_lens_cpu,
-            last_loc=torch.cat(last_loc),
-            extend_num_tokens=alloc_extend_num_tokens,
-            req_pool_indices=req_pool_indices_device,
-            batch=batch,
-        )
+    except Exception:
+        for req_m, slots_m in allocated_mongrel_prefix:
+            storage.free_tokens(slots_m)
+            req_m.mongrel_kv_prefix_slots = None
+        raise
 
     # Write to req_to_token_pool. Until the row lengths below record them, the
     # taken slots are this call's to give back if a step here fails.
@@ -722,7 +820,18 @@ def alloc_for_extend(
                 batch.seq_lens_cpu,
             )
     except Exception:
-        storage.free_tokens(physical_out_cache_loc)
+        to_free = [physical_out_cache_loc]
+        for req_m, slots_m in allocated_mongrel_prefix:
+            to_free.append(
+                slots_m.to(
+                    device=physical_out_cache_loc.device,
+                    dtype=physical_out_cache_loc.dtype,
+                )
+            )
+            req_m.mongrel_kv_prefix_slots = None
+        storage.free_tokens(
+            torch.cat(to_free) if len(to_free) > 1 else physical_out_cache_loc
+        )
         raise
 
     for req, seq_len in zip(batch.reqs, batch.seq_lens_cpu.tolist()):

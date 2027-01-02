@@ -2777,8 +2777,9 @@ def is_embedding_gemma(config) -> bool:
     architecture, so its model type alone is insufficient for dispatch.  The
     upstream ``use_bidirectional_attention`` flag is the defining distinction.
     """
-    return getattr(config, "model_type", None) == "gemma3_text" and getattr(
-        config, "use_bidirectional_attention", False
+    return (
+        getattr(config, "model_type", None) == "gemma3_text"
+        and getattr(config, "use_bidirectional_attention", False) is True
     )
 
 
@@ -2814,7 +2815,7 @@ def _has_noncausal_attention_fields(*, config_fields: dict, text_fields: dict) -
     )
     return (
         text_fields.get("is_causal") is False
-        or bool(text_fields.get("use_bidirectional_attention"))
+        or text_fields.get("use_bidirectional_attention") is True
         or is_hrm_text
     )
 
