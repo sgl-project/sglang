@@ -109,6 +109,7 @@ def encode_register(registration: KVArgsRegisterInfo) -> List[bytes]:
         b"1" if layout.draft_rows_dcp_collapsed else b"0",
         b"" if layout.num_draft_entries is None else _ascii(layout.num_draft_entries),
         b"1" if layout.needs_full_draft_kv else b"0",
+        pack_int_lists(layout.entry_layer_ids, "I"),
     ]
 
 
@@ -160,6 +161,9 @@ def parse_register(msg: List[bytes]) -> KVArgsRegisterInfo:
             staging_slot_layer_ids=_unpack_u64s(msg[19])
             if len(msg) > 19 and msg[19]
             else [],
+            entry_layer_ids=(
+                unpack_int_lists(msg[24], "I") if len(msg) > 24 and msg[24] else []
+            ),
         ),
     )
 

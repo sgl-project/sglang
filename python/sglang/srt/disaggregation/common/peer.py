@@ -42,6 +42,10 @@ class PeerLayout(msgspec.Struct, frozen=True):
     # Decode with a radix cache reuses draft KV beyond the sliding window;
     # a decode that does not say otherwise gets every draft page.
     needs_full_draft_kv: bool = True
+    # Unified memory: the model layer ids the receiver's KV entry, then each
+    # state entry holds ([] for one that is not a sub-pool's). Empty when the
+    # peer predates the field.
+    entry_layer_ids: List[List[int]] = []
 
 
 class Peer(msgspec.Struct, frozen=True, eq=False, weakref=True):
