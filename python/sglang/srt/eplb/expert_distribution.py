@@ -55,9 +55,12 @@ from sglang.srt.runtime_context import (
     get_platform,
     get_schedule,
     logs_expert_balancedness_to_server_log,
+    max_prefill_buffer_tokens,
+    max_speculative_num_draft_tokens,
+    process_model_config,
     reports_expert_balancedness,
 )
-from sglang.srt.utils import Withable, get_device, get_int_env_var
+from sglang.srt.utils import Withable, ceil_align, get_device, get_int_env_var
 
 if TYPE_CHECKING:
     from sglang.srt.eplb.expert_location import ExpertLocationMetadata
@@ -495,6 +498,25 @@ class _SinglePassGatherer(ABC):
         raise NotImplementedError
 
 
+def _per_token_buffer_capacity() -> int:
+    schedule = get_schedule()
+    parallel = get_parallel()
+    graphs = get_exec().graph.cuda_graph_config
+    prefill = max_prefill_buffer_tokens() or max(
+        schedule.max_prefill_tokens or 0, process_model_config().context_len
+    )
+    # The recorder is created before KV pool sizing resolves the request limit.
+    # resolve_max_num_reqs caps its automatic estimate at 4096 per worker.
+    requests = schedule.max_running_requests
+    decode = 4096 if requests is None else max(1, requests // parallel.attn_dp_size)
+    if graphs is not None:
+        prefill = max(prefill, graphs.prefill.max_bs or 0)
+        decode = max(decode, graphs.decode.max_bs or 0)
+    decode *= max_speculative_num_draft_tokens() or 1
+    rows = prefill + decode if schedule.enable_mixed_chunk else max(prefill, decode)
+    return ceil_align(rows, parallel.attn_tp_size) * parallel.attn_dp_size
+
+
 class _DetailSinglePassGatherer(_SinglePassGatherer):
     # DeepSeek V3 has this value; should generalize later
     _TOP_K_NUM = 8
@@ -509,8 +531,7 @@ class _DetailSinglePassGatherer(_SinglePassGatherer):
         self._topk_ids_of_layer = torch.zeros(
             (
                 expert_location_metadata.num_layers,
-                # TODO determine the max number
-                get_schedule().chunked_prefill_size * 8,
+                _per_token_buffer_capacity(),
                 self._TOP_K_NUM,
             ),
             dtype=torch.int32,
