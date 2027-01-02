@@ -1342,6 +1342,19 @@ class DeepseekV2MoE(nn.Module):
                 output = try_mega_moe_forward(self, hidden_states, forward_batch)
                 if output is not None:
                     return output
+                if self.experts.dispatcher.allgather_microbatch_supported:
+                    from sglang.srt.hardware_backend.npu.moe.allgather_microbatch import (
+                        try_allgather_microbatch_forward,
+                    )
+
+                    output = try_allgather_microbatch_forward(
+                        self,
+                        hidden_states,
+                        forward_batch,
+                        input_ids_global=input_ids_global,
+                    )
+                    if output is not None:
+                        return output
             return self.forward_deepep(
                 hidden_states, forward_batch, input_ids_global=input_ids_global
             )

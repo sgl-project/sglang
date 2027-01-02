@@ -2096,6 +2096,21 @@ class FusedMoE(torch.nn.Module):
         origin_hidden_states_dim = hidden_states.shape[-1]
         assert self.quant_method is not None
 
+        if (
+            _is_npu
+            and isinstance(self.dispatcher, AscendOpsDispatcher)
+            and self.dispatcher.allgather_microbatch_supported
+        ):
+            from sglang.srt.hardware_backend.npu.moe.allgather_microbatch import (
+                try_run_allgather_microbatch,
+            )
+
+            final_hidden_states = try_run_allgather_microbatch(
+                self, hidden_states, topk_output, pre_quant_input=pre_quant_input
+            )
+            if final_hidden_states is not None:
+                return final_hidden_states[..., :origin_hidden_states_dim].contiguous()
+
         if self._dwdp_bound:
             dwdp_mgr = get_global_dwdp_manager()
             dwdp_mgr.wait_prefetch(self.layer_id)

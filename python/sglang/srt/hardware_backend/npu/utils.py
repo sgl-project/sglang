@@ -104,6 +104,8 @@ def get_grouped_matmul_swiglu_quant(*, require_w4a8: bool) -> Optional[Callable]
 # SoC version reported by Ascend 950 (Atlas A5) devices; later aclnn-only
 # SoCs report higher values and share the same capability gates.
 ASCEND_950_SOC_VERSION = 260
+ASCEND_A2_SOC_VERSION_MIN = 220
+ASCEND_A2_SOC_VERSION_MAX = 230
 
 
 def is_ascend_950() -> bool:
@@ -117,6 +119,21 @@ def is_ascend_950() -> bool:
     from torch_npu.npu._backends import get_soc_version
 
     return get_soc_version() >= ASCEND_950_SOC_VERSION
+
+
+@functools.lru_cache(maxsize=1)
+def is_npu_a2() -> bool:
+    """Whether the runtime SoC is Ascend A2 (910B series, 220 <= soc < 230).
+
+    Must be called only after NPU device selection because querying the SoC
+    initializes NPU state.
+    """
+    if not _is_npu:
+        return False
+    from torch_npu.npu._backends import get_soc_version
+
+    soc_version = get_soc_version()
+    return ASCEND_A2_SOC_VERSION_MIN <= soc_version < ASCEND_A2_SOC_VERSION_MAX
 
 
 def use_npu_arch35_mxfp8_wo_a(
