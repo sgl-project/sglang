@@ -57,6 +57,7 @@ from sglang.srt.entrypoints.openai import (
     encoding_dsv32,
 )
 from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
+    Qwen4SegmentCache,
     encode_prompt_segments,
     parallel_prompt_encode,
 )
@@ -1518,6 +1519,9 @@ class OpenAIServingChat(OpenAIServingBase):
         self._chat_template_cache: OrderedDict[
             bytes, tuple[tuple[int, ...], Optional[str]]
         ] = OrderedDict()
+        self._qwen4_segments = Qwen4SegmentCache.for_tokenizer(
+            self.tokenizer_manager.tokenizer
+        )
         self._tool_call_constraint_cache = ToolCallConstraintCache(
             max_entries=_TOOL_CALL_CONSTRAINT_CACHE_MAX_ENTRIES,
             max_bytes=_TOOL_CALL_CONSTRAINT_CACHE_MAX_BYTES,
@@ -3912,6 +3916,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 if self._tokenizer_auto_adds_specials or add_special_tokens
                 else {}
             )
+            segment_cache = self._qwen4_segments if request.cache_salt is None else None
             needs_prompt_text = self._needs_prompt_text(
                 is_multimodal,
                 sends_text_only_prompt_as_ids=sends_text_only_prompt_as_ids,
@@ -3924,6 +3929,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     template_kwargs=extra_template_kwargs,
                     encode_kwargs=encode_kwargs,
                     use_cache=is_multimodal and not uses_image_placeholders,
+                    segment_cache=segment_cache,
                     decode_prompt=needs_prompt_text,
                     add_generation_prompt=add_generation_prompt is not False,
                 )
@@ -3942,6 +3948,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         template_kwargs=extra_template_kwargs,
                         encode_kwargs=encode_kwargs,
                         use_cache=is_multimodal and not uses_image_placeholders,
+                        segment_cache=segment_cache,
                         decode_prompt=needs_prompt_text,
                         add_generation_prompt=add_generation_prompt is not False,
                     )
@@ -3992,6 +3999,7 @@ class OpenAIServingChat(OpenAIServingBase):
         template_kwargs: Dict[str, Any],
         encode_kwargs: Dict[str, Any],
         use_cache: bool,
+        segment_cache: Qwen4SegmentCache | None = None,
         decode_prompt: bool = True,
         add_generation_prompt: bool = True,
     ) -> tuple[List[int], Optional[str]]:
@@ -4030,7 +4038,10 @@ class OpenAIServingChat(OpenAIServingBase):
 
         if self._prompt_text_round_trip_is_lossy:
             # Re-encoding rendered text would drop the template's control tokens.
-            prompt_ids = self.tokenizer_manager.tokenizer.apply_chat_template(
+            tokenizer = self.tokenizer_manager.tokenizer
+            if segment_cache is not None:
+                tokenizer = segment_cache.for_request(tokenizer)
+            prompt_ids = tokenizer.apply_chat_template(
                 messages,
                 tokenize=True,
                 add_generation_prompt=add_generation_prompt,
