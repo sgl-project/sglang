@@ -5,6 +5,8 @@
 // 32) expert tensors into contiguous (experts, N, K) BF16 rows via an 8 KB
 // bank-conflict-free XOR-swizzled shared-memory transpose tile.
 
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 
 #include <sgl_kernel/type.cuh>
@@ -12,6 +14,7 @@
 
 #include <tvm/ffi/container/tensor.h>
 
+#include <bit>
 #include <cstdint>
 #include <cuda_bf16.h>
 #include <type_traits>
@@ -196,36 +199,32 @@ void run(
     int64_t size_k) {
   using namespace host;
   using ScaleT = std::conditional_t<kNvfp4, fp8_e4m3_t, bf16_t>;
+  constexpr int64_t kAlignK = kNvfp4 ? kMarlinTileK : 2 * kMarlinTileK;
+  constexpr uintptr_t kScaleAlign = kNvfp4 ? 8 : 16;
+
+  CHECK_HOST(size_n > 0 && size_n % kMarlinTileN == 0) << size_n;
+  CHECK_HOST(size_k > 0 && size_k % kAlignK == 0) << size_k;
 
   auto device = SymbolicDevice{};
   device.set_options<kDLCUDA>();
   auto E = SymbolicSize{"num_experts"};
   TensorMatcher({E, -1, -1}).with_dtype<int32_t>().with_device(device).verify(weight);
   TensorMatcher({E, -1, -1}).with_dtype<ScaleT>().with_device(device).verify(scales);
-  TensorMatcher({E, size_n, size_k}).with_dtype<bf16_t>().with_device(device).verify(out);
+  TensorMatcher({E, size_n, size_k}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(out);
 
-  const int64_t num_experts = E.unwrap();
-  RuntimeCheck(
-      size_n > 0 && size_n % kMarlinTileN == 0 && size_k > 0 &&
-          size_k % (kNvfp4 ? kMarlinTileK : 2 * kMarlinTileK) == 0,
-      "marlin_moe_dequant requires N % 64 == 0 and K % ",
-      kNvfp4 ? kMarlinTileK : 2 * kMarlinTileK,
-      " == 0, got N=",
-      size_n,
-      ", K=",
-      size_k);
+  CHECK_HOST(std::bit_cast<uintptr_t>(weight.data_ptr()) % 16 == 0);
+  CHECK_HOST(std::bit_cast<uintptr_t>(scales.data_ptr()) % kScaleAlign == 0);
 
-  const int64_t expected_words = size_k * size_n / (kNvfp4 ? 8 : 4);
-  const int64_t expected_scales = size_k / (kNvfp4 ? 16 : 32) * size_n;
-  RuntimeCheck(weight.size(1) * weight.size(2) == expected_words, "weight is not Marlin-packed (K, N) experts");
-  RuntimeCheck(scales.size(1) * scales.size(2) == expected_scales, "scales do not match Marlin weights");
+  const auto num_experts = E.unwrap();
+  const auto expected_words = size_k * size_n / (kNvfp4 ? 8 : 4);
+  const auto expected_scales = size_k / (kNvfp4 ? 16 : 32) * size_n;
+  CHECK_HOST(weight.size(1) * weight.size(2) == expected_words) << weight.size(1) << ' ' << weight.size(2);
+  CHECK_HOST(scales.size(1) * scales.size(2) == expected_scales) << scales.size(1) << ' ' << scales.size(2);
 
-  if (num_experts == 0) {
-    return;
-  }
+  if (num_experts == 0) return;
 
-  const unsigned k_blocks = static_cast<unsigned>((size_k + kBlockK - 1) / kBlockK);
-  const unsigned n_tiles = static_cast<unsigned>(size_n / kBlockN);
+  const auto k_blocks = static_cast<unsigned>((size_k + kBlockK - 1) / kBlockK);
+  const auto n_tiles = static_cast<unsigned>(size_n / kBlockN);
   const dim3 grid(k_blocks, n_tiles, static_cast<unsigned>(num_experts));
 
   host::LaunchKernel(grid, kThreads, weight.device())

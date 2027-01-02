@@ -6,13 +6,18 @@
 // active (expert, m_chunk, n_tile) work item and emits coalesced 128-bit BF16
 // vectors into compact expert-sorted rows.
 
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 
+#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 
 #include <tvm/ffi/container/tensor.h>
 
+#include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <cuda_bf16.h>
 #include <type_traits>
@@ -489,16 +494,19 @@ void run(
     tvm::ffi::TensorView num_m_blocks,
     tvm::ffi::TensorView local_dst2src,
     int64_t max_m_blocks,
-    int64_t top_k) {
+    int32_t top_k) {
   using namespace host;
   using ScaleT = std::conditional_t<kNvfp4, fp8_e4m3_t, bf16_t>;
   constexpr int64_t kExpertWords = static_cast<int64_t>(kK) * kN / (kNvfp4 ? 8 : 4);
   constexpr int64_t kExpertScales = static_cast<int64_t>(kK) / (kNvfp4 ? 16 : 32) * kN;
+  constexpr uintptr_t kScaleAlign = kNvfp4 ? 8 : 16;
+
+  CHECK_HOST(top_k > 0) << top_k;
 
   auto device = SymbolicDevice{};
   device.set_options<kDLCUDA>();
-  TensorMatcher({-1, kK}).with_dtype<bf16_t>().with_device(device).verify(x);
-  TensorMatcher({-1, kN}).with_dtype<bf16_t>().with_device(device).verify(y);
+  TensorMatcher({-1, kK}).with_dtype<bf16_t>().with_device(device).ensure_alignment(4).verify(x);
+  TensorMatcher({-1, kN}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(y);
   TensorMatcher({-1, -1, -1}).with_dtype<int32_t>().with_device(device).verify(weight);
   TensorMatcher({-1, -1, -1}).with_dtype<ScaleT>().with_device(device).verify(scales);
   TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).verify(m_block_expert);
@@ -507,28 +515,33 @@ void run(
   TensorMatcher({1}).with_dtype<int32_t>().with_device(device).verify(num_m_blocks);
   TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).verify(local_dst2src);
 
-  RuntimeCheck(weight.size(1) * weight.size(2) == kExpertWords, "weight is not Marlin-packed (K, N) experts");
-  RuntimeCheck(
-      scales.size(0) == weight.size(0) && scales.size(1) * scales.size(2) == kExpertScales,
-      "scales do not match Marlin weights");
-  RuntimeCheck(
-      reinterpret_cast<uintptr_t>(y.data_ptr()) % 16 == 0, "marlin_moe_decode_sm90 output must be 16-byte aligned");
+  CHECK_HOST(std::bit_cast<uintptr_t>(weight.data_ptr()) % 16 == 0);
+  CHECK_HOST(std::bit_cast<uintptr_t>(scales.data_ptr()) % kScaleAlign == 0);
+  CHECK_HOST(weight.size(1) * weight.size(2) == kExpertWords);
+  CHECK_HOST(scales.size(0) == weight.size(0) && scales.size(1) * scales.size(2) == kExpertScales);
 
-  if (max_m_blocks <= 0) {
-    return;
+  const auto x_rows = x.size(0);
+  const auto y_rows = y.size(0);
+  if constexpr (kInputSorted) {
+    CHECK_HOST(x_rows >= y_rows) << x_rows << ' ' << y_rows;
+  } else {
+    CHECK_HOST(local_dst2src.size(0) >= y_rows) << local_dst2src.size(0) << ' ' << y_rows;
+    CHECK_HOST(x_rows * top_k >= y_rows) << x_rows << ' ' << top_k << ' ' << y_rows;
   }
 
-  constexpr auto kernel = marlin_decode_kernel<kNvfp4, kInputSorted, kN, kK, kWarps, kUsePDL>;
-  static const int max_resident_blocks = [&] {
-    int sm_count = 0;
-    int bps = 0;
-    RuntimeDeviceCheck(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, x.device().device_id));
-    RuntimeDeviceCheck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, kernel, kWarps * 32, 0));
-    return sm_count * (bps > 0 ? bps : 1);
-  }();
+  if (max_m_blocks <= 0) return;
+  CHECK_HOST(
+      m_block_expert.size(0) >= max_m_blocks && m_block_row0.size(0) >= max_m_blocks &&
+      m_block_rows.size(0) >= max_m_blocks)
+      << max_m_blocks;
+  CHECK_HOST(y_rows > 0 && weight.size(0) > 0) << y_rows << ' ' << weight.size(0);
 
-  const int64_t max_items = max_m_blocks * (kN / kTileN);
-  const unsigned grid = static_cast<unsigned>(max_items < max_resident_blocks ? max_items : max_resident_blocks);
+  constexpr auto kernel = marlin_decode_kernel<kNvfp4, kInputSorted, kN, kK, kWarps, kUsePDL>;
+  static const auto bps = runtime::get_blocks_per_sm(kernel, kWarps * 32, 0);
+  const auto max_resident_blocks = runtime::get_sm_count(x.device().device_id) * (bps > 0 ? bps : 1u);
+
+  const auto max_items = max_m_blocks * (kN / kTileN);
+  const auto grid = static_cast<unsigned>(std::min<int64_t>(max_items, max_resident_blocks));
 
   host::LaunchKernel(grid, kWarps * 32, x.device())
       .config({.use_pdl = kUsePDL})(

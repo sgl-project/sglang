@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 from sglang.kernels.ops.attention.dsv4.dequant_k_cache import (
@@ -49,7 +50,6 @@ def _q8kv8_cuda_flags() -> list[str]:
     #   * --expt-extended-lambda, -lineinfo, -D_USE_MATH_DEFINES: not required
     #     by this single-translation-unit kernel.
     return [
-        "-O3",
         "-DNDEBUG",
         "-DCUTE_USE_PACKED_TUPLE=1",
         "-DCUTLASS_ENABLE_TENSOR_CORE_MMA=1",
@@ -64,6 +64,10 @@ def _q8kv8_cuda_flags() -> list[str]:
 
 @cache_once
 def _jit_sparse_mla_q8kv8_prefill_module() -> Module:
+    if not current_arch().is_sm(9, 0):
+        raise RuntimeError(
+            "sparse_mla_q8kv8_prefill_sm90 requires an SM90 (Hopper) GPU"
+        )
     return load_jit(
         "sparse_mla_q8kv8_prefill_sm90",
         cuda_files=[
@@ -236,12 +240,6 @@ def sparse_mla_q8kv8_prefill_fwd(
         )
     if attn_sink is not None and topk_length is None:
         raise ValueError("attn_sink requires topk_length to be provided as well")
-    if topk_length is not None:
-        topk = indices.shape[-1]
-        if torch.any(topk_length < 0).item() or torch.any(topk_length > topk).item():
-            raise ValueError(
-                f"topk_length values must satisfy 0 <= topk_length <= topk ({topk})"
-            )
 
     if out is None:
         out = torch.empty(s_q, h_q, d_v, dtype=torch.bfloat16, device=device)

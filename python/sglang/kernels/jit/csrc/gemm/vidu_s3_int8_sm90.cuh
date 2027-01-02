@@ -27,10 +27,10 @@ limitations under the License.
 
 #pragma once
 
-#include <sgl_kernel/ffi.h>
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
+#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
 
 #include <sgl_kernel/ptx/async.cuh>
@@ -43,7 +43,6 @@ limitations under the License.
 #include <cutlass/arch/reg_reconfig.h>
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
-#include <tvm/ffi/extra/cuda/device_guard.h>
 
 #include <cstdint>
 #include <cuda_bf16.h>
@@ -424,16 +423,10 @@ void launch(
       {cuuint64_t(N), cuuint64_t(groups)},
       {cuuint64_t(sfb_t.stride(0)) * 4},
       {BN, C::UNITS});
-  auto kernel = group_gemm_kernel<BM, BN, GS, ST, 8>;
-  static const bool attr_set = [&] {
-    host::RuntimeCheck(
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM) == cudaSuccess,
-        "vidu_s3_int8_sm90: shared memory attribute");
-    return true;
-  }();
-  (void)attr_set;
+  constexpr auto kernel = group_gemm_kernel<BM, BN, GS, ST, 8>;
+  host::runtime::set_max_dynamic_smem_per_device<kernel>(dev, C::SMEM);
   const int tiles = ((M + BM - 1) / BM) * ((N + BN - 1) / BN);
-  host::LaunchKernel(dim3(tiles), dim3(C::THREADS), host::LaunchKernel::resolve_device(dev), C::SMEM)(
+  host::LaunchKernel(dim3(tiles), dim3(C::THREADS), dev, C::SMEM)(
       kernel, tm_a, tm_b, tm_sfa, tm_sfb, static_cast<__nv_bfloat16*>(out.data_ptr()), M, N, K);
 }
 
@@ -445,27 +438,24 @@ void vidu_s3_int8_group_gemm(
     tvm::ffi::TensorView sfa_t,
     tvm::ffi::TensorView b,
     tvm::ffi::TensorView sfb_t,
-    int64_t group_size) {
+    int32_t group_size) {
   using namespace host;
   SymbolicSize M{"M"}, K{"K"}, N{"N"}, G{"G"}, MP{"M_pad"};
   SymbolicDevice device;
   device.set_options<kDLCUDA>();
   TensorMatcher({M, K}).with_dtype<int8_t>().with_device<kDLCUDA>(device).ensure_alignment(16).verify(a);
   TensorMatcher({N, K}).with_dtype<int8_t>().with_device<kDLCUDA>(device).ensure_alignment(16).verify(b);
-  TensorMatcher({G, MP}).with_dtype<fp32_t>().with_device<kDLCUDA>(device).ensure_alignment(16).verify(sfa_t);
   TensorMatcher({G, N}).with_dtype<fp32_t>().with_device<kDLCUDA>(device).ensure_alignment(16).verify(sfb_t);
   TensorMatcher({M, N}).with_dtype<bf16_t>().with_device<kDLCUDA>(device).ensure_alignment(4).verify(out);
-  const int64_t m = M.unwrap(), n = N.unwrap(), k = K.unwrap();
-  RuntimeCheck(group_size == 64 || group_size == 128, "vidu_s3_int8_sm90: group size must be 64 or 128");
-  RuntimeCheck(
-      k % 128 == 0 && (k / group_size) % 2 == 0,
-      "vidu_s3_int8_sm90: K needs an even number of groups in 128-byte slabs");
-  RuntimeCheck(
-      G.unwrap() == k / group_size && MP.unwrap() >= m && MP.unwrap() % 4 == 0, "vidu_s3_int8_sm90: scale layout");
-  RuntimeCheck(n % 8 == 0 && m < (int64_t(1) << 31) && n < (int64_t(1) << 31), "vidu_s3_int8_sm90: shape");
+  const auto m = M.unwrap(), n = N.unwrap(), k = K.unwrap();
+  CHECK_HOST(group_size == 64 || group_size == 128) << group_size;
+  CHECK_HOST(k > 0 && k % 128 == 0 && (k / group_size) % 2 == 0) << k << ' ' << group_size;
+  CHECK_HOST(n > 0 && n % 8 == 0) << n;
+  CHECK_HOST(G.unwrap() == k / group_size) << G.unwrap() << ' ' << k / group_size;
   if (m == 0) return;
-  const DLDevice dev = device.unwrap();
-  const tvm::ffi::CUDADeviceGuard guard(dev.device_id);
+  TensorMatcher({G, MP}).with_dtype<fp32_t>().with_device<kDLCUDA>(device).ensure_alignment(16).verify(sfa_t);
+  CHECK_HOST(MP.unwrap() >= m && MP.unwrap() % 4 == 0) << MP.unwrap() << ' ' << m;
+  const auto dev = device.unwrap();
   if (group_size == 64) {
     vidu_s3_int8_sm90::launch<128, 128, 64, 4>(a, sfa_t, b, sfb_t, out, int(m), int(n), int(k), dev);
   } else {

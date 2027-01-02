@@ -191,9 +191,14 @@ def _make_raw_weights(nvfp4: bool, num_experts: int, n: int, k: int, device: str
 def _make_marlin_moe_weights(
     marlin_sm90, nvfp4: bool, num_local: int, hidden: int, inter: int
 ):
+    from sglang.srt.models.inkling_common.inkling2_moe import (
+        repack_marlin_mxfp8,
+        repack_marlin_nvfp4,
+    )
+
     w13_p, w13_s, _ = _make_raw_weights(nvfp4, num_local, 2 * inter, hidden, "cuda")
     w2_p, w2_s, _ = _make_raw_weights(nvfp4, num_local, hidden, inter, "cuda")
-    repack = marlin_sm90.repack if nvfp4 else marlin_sm90.repack_mxfp8
+    repack = repack_marlin_nvfp4 if nvfp4 else repack_marlin_mxfp8
     marlin_w13, marlin_w2 = repack(w13_p, w13_s), repack(w2_p, w2_s)
     if not nvfp4:
         return marlin_w13, marlin_w2, None, None, None, None
@@ -261,10 +266,14 @@ def test_marlin_dequant_exact(nvfp4, shape):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 0):
         pytest.skip("needs SM80+")
     from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
+    from sglang.srt.models.inkling_common.inkling2_moe import (
+        repack_marlin_mxfp8,
+        repack_marlin_nvfp4,
+    )
 
     torch.manual_seed(0 if nvfp4 else 1)
     raw, scales, ref = _make_raw_weights(nvfp4, *shape, device="cuda")
-    repack = marlin_sm90.repack if nvfp4 else marlin_sm90.repack_mxfp8
+    repack = repack_marlin_nvfp4 if nvfp4 else repack_marlin_mxfp8
     marlin = repack(raw, scales)
     out = marlin_sm90.dequant(marlin, shape[1], shape[2])
     torch.testing.assert_close(out, ref, rtol=0, atol=0)
@@ -373,8 +382,8 @@ def test_decode_compact_parity_and_cuda_graph(nvfp4, routing_mode):
     marlin_w13, marlin_w2, w13_amax, w2_amax, w13_denom, w2_denom = (
         _make_marlin_moe_weights(marlin_sm90, nvfp4, num_local, hidden, inter)
     )
-    assert marlin_sm90.uses_decode_compact(
-        marlin_w13, marlin_w2, tokens, num_local, top_k, hidden, 2 * inter, hidden
+    assert marlin_sm90.can_use_decode_compact(
+        num_local, top_k, hidden, 2 * inter, hidden, nvfp4, nvfp4
     )
 
     def run_baseline(x_in, ids_in, w_in):
@@ -795,12 +804,8 @@ def test_inkling2_experts_sm90_mini_parity(monkeypatch, precision):
                     assert all(v == 0 for v in counts.values())
 
                 with monkeypatch.context() as base:
-                    base.setattr(
-                        marlin_sm90, "uses_grouped_gemm", lambda *a, **k: False
-                    )
-                    base.setattr(
-                        marlin_sm90, "uses_decode_compact", lambda *a, **k: False
-                    )
+                    base.setattr(experts, "_sm90_grouped_gemm", False)
+                    base.setattr(experts, "_sm90_decode_compact", False)
                     want = _combined_output(experts(x, w, ids, combine=combine), hidden)
 
                 if mode_name == "empty_rank":
@@ -822,54 +827,26 @@ def test_inkling2_experts_sm90_mini_parity(monkeypatch, precision):
         assert all(v == 0 for v in counts.values())
 
 
-def test_sm90_gates_exclude_inkling2_small_shapes(monkeypatch):
+def test_sm90_gates_exclude_inkling2_small_shapes():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("needs SM90")
     from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
 
-    w = torch.empty((1, 1), dtype=torch.int32, device="cuda")
-    s = torch.empty((1, 1), dtype=torch.bfloat16, device="cuda")
-    g = torch.empty((1,), dtype=torch.float32, device="cuda")
-    for marlin_w13, marlin_w2 in (((w, s, g), (w, s, g)), ((w, s, None), (w, s, None))):
-        for tokens in (64, 512, 4096):
-            assert not marlin_sm90.uses_grouped_gemm(
-                marlin_w13, marlin_w2, tokens, 48, 8, 384, 4608, 4608, 4608
-            )
-            assert not marlin_sm90.uses_decode_compact(
-                marlin_w13, marlin_w2, tokens, 48, 8, 4608, 4608, 4608
-            )
+    for nvfp4 in (True, False):
+        assert not marlin_sm90.can_use_grouped_gemm(
+            48, 8, 4608, 4608, 4608, nvfp4, nvfp4
+        )
+        assert not marlin_sm90.can_use_decode_compact(
+            48, 8, 4608, 4608, 4608, nvfp4, nvfp4
+        )
+        assert not marlin_sm90.can_use_fake_quantize_sm90(4608, nvfp4)
         # Grouped gate also enforces SM90 op caps on local experts and top_k
         # (small shapes stay well below MAX_DEQUANT_BYTES so each cap is isolated).
         if hasattr(torch, "_grouped_mm"):
-            assert marlin_sm90.uses_grouped_gemm(
-                marlin_w13, marlin_w2, 2048, 128, 8, 128, 256, 256, 256
-            )
-            assert marlin_sm90.uses_grouped_gemm(
-                marlin_w13, marlin_w2, 2048, 32, 32, 128, 256, 256, 256
-            )
-        assert not marlin_sm90.uses_grouped_gemm(
-            marlin_w13, marlin_w2, 2048, 129, 8, 129, 256, 256, 256
-        )
-        assert not marlin_sm90.uses_grouped_gemm(
-            marlin_w13, marlin_w2, 2048, 32, 33, 128, 256, 256, 256
-        )
-
-    called = {"triton": 0}
-
-    def fake_triton(x):
-        called["triton"] += 1
-        return x, torch.empty(x.shape[0], device=x.device)
-
-    monkeypatch.setattr(marlin_sm90, "_triton_fake_quantize", fake_triton)
-    monkeypatch.setattr(
-        marlin_sm90,
-        "_triton_fake_quantize_mxfp8",
-        lambda x: called.__setitem__("triton", called["triton"] + 1) or x,
-    )
-    small_x = torch.randn((8, 4608), dtype=torch.bfloat16, device="cuda")
-    _ = marlin_sm90.fake_quantize_sm90(small_x, nvfp4=True)
-    _ = marlin_sm90.fake_quantize_sm90(small_x, nvfp4=False)
-    assert called["triton"] == 2
+            assert marlin_sm90.can_use_grouped_gemm(128, 8, 256, 256, 256, nvfp4, nvfp4)
+            assert marlin_sm90.can_use_grouped_gemm(32, 32, 256, 256, 256, nvfp4, nvfp4)
+        assert not marlin_sm90.can_use_grouped_gemm(129, 8, 256, 256, 256, nvfp4, nvfp4)
+        assert not marlin_sm90.can_use_grouped_gemm(32, 33, 256, 256, 256, nvfp4, nvfp4)
 
 
 @pytest.mark.parametrize("precision", ["nvfp4", "mxfp8"])

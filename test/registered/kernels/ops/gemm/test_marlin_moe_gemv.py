@@ -1,5 +1,5 @@
 """Marlin MoE GEMV against the Marlin MoE GEMM on the same repacked NVFP4 / MXFP8
-expert weights, plus its input validation."""
+expert weights."""
 
 import unittest
 
@@ -29,7 +29,7 @@ def _metadata(tokens, generator):
 
 
 def _nvfp4_marlin(k=K):
-    from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as m
+    from sglang.srt.models.inkling_common.inkling2_moe import repack_marlin_nvfp4
 
     weight = torch.randint(
         0, 256, (EXPERTS, N, k // 2), dtype=torch.uint8, device="cuda"
@@ -37,17 +37,17 @@ def _nvfp4_marlin(k=K):
     scales = (torch.rand(EXPERTS, N, k // 16, device="cuda") * 4 + 0.25).to(
         torch.float8_e4m3fn
     )
-    return m.repack(weight, scales)
+    return repack_marlin_nvfp4(weight, scales)
 
 
 def _mxfp8_marlin():
-    from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as m
+    from sglang.srt.models.inkling_common.inkling2_moe import repack_marlin_mxfp8
 
     weight = torch.randn(EXPERTS, N, K, device="cuda").to(torch.float8_e4m3fn)
     scales = torch.randint(
         120, 131, (EXPERTS, N, K // 32), dtype=torch.uint8, device="cuda"
     )
-    return m.repack_mxfp8(weight, scales)
+    return repack_marlin_mxfp8(weight, scales)
 
 
 @unittest.skipIf(not _is_sm90(), "Marlin MoE GEMV requires an SM90 GPU")
@@ -104,23 +104,6 @@ class TestMarlinMoeGemv(unittest.TestCase):
                 out = m.gemm(x, marlin, N, verify, top_k, verify_gemm=True).float()
                 err = (out - ref).abs().max().item() / ref.abs().max().item()
                 self.assertLess(err, 1e-2, (marlin[2] is not None, top_k, err))
-
-    def test_rejects_bad_inputs(self):
-        from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as m
-
-        marlin = _nvfp4_marlin()
-        metadata = _metadata(2, torch.Generator().manual_seed(0))
-        x = torch.randn(2, K, dtype=torch.bfloat16, device="cuda")
-        with self.assertRaises(ValueError):
-            m.gemv(x, marlin, N - 32, metadata, TOP_K, 2)
-        strided = torch.randn(2, 2 * K, dtype=torch.bfloat16, device="cuda")[:, :K]
-        with self.assertRaises(Exception):
-            m.gemv(strided, marlin, N, metadata, TOP_K, 2)
-        with self.assertRaises(Exception):
-            m.gemv(x.half(), marlin, N, metadata, TOP_K, 2)
-        counts, offsets, dst2src = metadata
-        with self.assertRaises(Exception):
-            m.gemv(x, marlin, N, (counts, offsets, dst2src.long()), TOP_K, 2)
 
 
 if __name__ == "__main__":

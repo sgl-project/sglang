@@ -32,6 +32,8 @@ limitations under the License.
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
 
+#include <dlpack/dlpack.h>
+
 #include "config.h"
 #include "helpers.h"
 #include <cuda_fp8.h>
@@ -669,7 +671,7 @@ struct SparseMlaQ8Kv8PrefillKernel {
           online_softmax_and_rescale_o(Warpgroup1{}, (block_idx >> 1) & 1);
 
           save_rP_fp8_to_sS(plan.s[1].data());
-          // was arrive-only — the mirror of the wg0_bunch case: if WG1 runs a
+          // was arrive-only -- the mirror of the wg0_bunch case: if WG1 runs a
           // full iteration ahead, its second arrive aliases the named-barrier
           // count against WG0's pending wait at this rendezvous, so WG0 releases
           // early and reads the combined max (sM) BEFORE WG1 wrote it -> wrong
@@ -1019,7 +1021,7 @@ struct SparseMlaQ8Kv8PrefillKernel {
   // ========================================================================
   // The caller (entry.cuh) validates the shapes: h_kv == 1, topk a positive multiple of 2 * B_TOPK, h_q a positive
   // multiple of B_H.
-  static void run(const SparseMlaQ8Kv8PrefillParams& params, cudaStream_t stream) {
+  static void run(const SparseMlaQ8Kv8PrefillParams& params, DLDevice device) {
     CUtensorMap tensor_map_O;
     {
       uint64_t size[3] = {(uint64_t)D_V, (uint64_t)params.h_q, (uint64_t)params.s_q};
@@ -1039,20 +1041,20 @@ struct SparseMlaQ8Kv8PrefillKernel {
           CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_128B,
           CUtensorMapL2promotion::CU_TENSOR_MAP_L2_PROMOTION_NONE,
           CUtensorMapFloatOOBfill::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-      CHECK_HOST(res == CUresult::CUDA_SUCCESS) << "cuTensorMapEncodeTiled failed with error " << res;
+      CHECK_HOST(res == CUresult::CUDA_SUCCESS) << res;
     }
 
     TmaParams_t tma_p = {tensor_map_O};
 
-    auto kernel = &sparse_mla_q8kv8_prefill_kernel<
+    constexpr auto kernel = &sparse_mla_q8kv8_prefill_kernel<
         SparseMlaQ8Kv8PrefillKernel<D_QK, HAVE_TOPK_LENGTH, HAVE_ATTN_SINK>,
         TmaParams_t>;
 
     constexpr size_t smem_size = sizeof(SharedMemoryPlan);
-    sglang::host::runtime::set_max_dynamic_smem(kernel, smem_size);
+    sglang::host::runtime::set_max_dynamic_smem_per_device<kernel>(device, smem_size);
 
     const auto num_blocks = static_cast<uint32_t>((params.h_q / B_H) * params.s_q);
-    sglang::host::LaunchKernel(num_blocks, NUM_THREADS, stream, smem_size)
+    sglang::host::LaunchKernel(num_blocks, NUM_THREADS, device, smem_size)
         .config({.cluster_dim = dim3(1, 1, 1)})(kernel, params, tma_p);
   }
 };
@@ -1070,8 +1072,8 @@ __global__ void __launch_bounds__(Kernel::NUM_THREADS, 1, 1) sparse_mla_q8kv8_pr
 // External dispatch function
 // ============================================================================
 template <int D_QK, bool HAVE_TOPK_LENGTH, bool HAVE_ATTN_SINK>
-void run_sparse_mla_q8kv8_prefill_kernel(const SparseMlaQ8Kv8PrefillParams& params, cudaStream_t stream) {
-  SparseMlaQ8Kv8PrefillKernel<D_QK, HAVE_TOPK_LENGTH, HAVE_ATTN_SINK>::run(params, stream);
+void run_sparse_mla_q8kv8_prefill_kernel(const SparseMlaQ8Kv8PrefillParams& params, DLDevice device) {
+  SparseMlaQ8Kv8PrefillKernel<D_QK, HAVE_TOPK_LENGTH, HAVE_ATTN_SINK>::run(params, device);
 }
 
 }  // namespace fwd

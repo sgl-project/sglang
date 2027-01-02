@@ -1,3 +1,5 @@
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -7,6 +9,7 @@
 
 #include <tvm/ffi/container/tensor.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cuda_fp8.h>
 
@@ -277,6 +280,9 @@ __global__ void __launch_bounds__(32 * kRowTiles * kKSplit) hopper_fp8_block_gem
 template <uint32_t kMaxM, uint32_t kRowTiles, uint32_t kKSplit, uint32_t kUnroll>
 struct HopperFp8BlockGemvKernel {
   static_assert(kRowTiles >= 1 && kKSplit >= 1 && kRowTiles * kKSplit <= 32, "block too large");
+  static_assert(
+      kFp8BlockK % (16 * kRowTiles) == 0, "16 * kRowTiles must divide 128 so tail tiles stay in-bounds of ws");
+  static_assert(kUnroll >= 1, "kUnroll must be positive");
   static_assert(kMaxM == 8 || kMaxM == 16, "kMaxM must be 8 or 16 (n8 MMA column groups)");
 
   // out[M, N] = xq[M, K] @ wq[N, K]^T with 1x128 activation and 128x128 weight
@@ -326,14 +332,14 @@ struct HopperFp8BlockGemvKernel {
     const auto m = static_cast<uint32_t>(M.unwrap());
     const auto n = static_cast<uint32_t>(N.unwrap());
     const auto k = static_cast<uint32_t>(K.unwrap());
-    CHECK_HOST(m >= 1 && m <= kMaxM) << "M must be in [1, " << kMaxM << "], got " << m;
-    CHECK_HOST(k % kFp8BlockK == 0) << "K must be a multiple of 128, got " << k;
-    const uint32_t nkb = k / kFp8BlockK;
-    CHECK_HOST(nkb % (kKSplit * kUnroll) == 0)
-        << "K/128 must be a multiple of " << kKSplit * kUnroll << ", got " << nkb;
-    CHECK_HOST(static_cast<uint32_t>(KB.unwrap()) == nkb) << "activation scale must have K/128 groups";
-    CHECK_HOST(static_cast<uint32_t>(NB.unwrap()) == (n + kFp8BlockK - 1) / kFp8BlockK)
-        << "weight scale must have ceil(N/128) rows";
+    CHECK_HOST(m >= 1 && m <= kMaxM) << m;
+    CHECK_HOST(n > 0);
+    CHECK_HOST(k > 0 && k % kFp8BlockK == 0) << k;
+    const auto nkb = k / kFp8BlockK;
+    CHECK_HOST(nkb % (kKSplit * kUnroll) == 0) << nkb;
+    CHECK_HOST(KB.unwrap() == nkb) << KB.unwrap() << ' ' << nkb;
+    const auto expected_nb = host::div_ceil(n, kFp8BlockK);
+    CHECK_HOST(NB.unwrap() == expected_nb) << NB.unwrap() << ' ' << expected_nb;
 
     const bf16_t* x_ptr = nullptr;
     const bf16_t* side_w_ptr = nullptr;
@@ -356,24 +362,29 @@ struct HopperFp8BlockGemvKernel {
           .with_device(device)
           .verify(*side_out);
       side_n = static_cast<uint32_t>(S.unwrap());
-      CHECK_HOST(side_n >= 1 && side_n <= kMaxSideN) << "side projection is at most " << kMaxSideN << " columns";
+      CHECK_HOST(side_n >= 1 && side_n <= kMaxSideN) << side_n;
       x_ptr = static_cast<const bf16_t*>(x->data_ptr());
       side_w_ptr = static_cast<const bf16_t*>(side_w->data_ptr());
       side_out_ptr = static_cast<bf16_t*>(side_out->data_ptr());
     }
 
-    const size_t smem_bytes = static_cast<size_t>(kMaxM) * (k + 16) + static_cast<size_t>(kMaxM) * nkb * sizeof(float) +
-                              static_cast<size_t>(kKSplit) * kRowTiles * 32 * (kMaxM / 2) * sizeof(float);
-    auto* kernel = hopper_fp8_block_gemv_kernel<kMaxM, kRowTiles, kKSplit, kUnroll>;
-    static size_t s_smem_opt_in = 48 * 1024;
-    if (smem_bytes > s_smem_opt_in) {
-      runtime::set_max_dynamic_smem(kernel, smem_bytes);
-      s_smem_opt_in = smem_bytes;
+    const auto dl_device = device.unwrap();
+    const auto smem_bytes = static_cast<size_t>(kMaxM) * (k + 16) + static_cast<size_t>(kMaxM) * nkb * sizeof(float) +
+                            static_cast<size_t>(kKSplit) * kRowTiles * 32 * (kMaxM / 2) * sizeof(float);
+    constexpr auto kernel = hopper_fp8_block_gemv_kernel<kMaxM, kRowTiles, kKSplit, kUnroll>;
+    if (smem_bytes > runtime::get_max_smem_per_block(dl_device.device_id, /*opt_in=*/false)) {
+      runtime::init_per_device(dl_device, [dev_id = dl_device.device_id] {
+        cudaFuncAttributes attrs{};
+        CHECK_CUDA(cudaFuncGetAttributes(&attrs, kernel));
+        const auto max_optin = runtime::get_max_smem_per_block(dev_id, /*opt_in=*/true);
+        const auto max_dyn_smem = max_optin > attrs.sharedSizeBytes ? max_optin - attrs.sharedSizeBytes : size_t{0};
+        runtime::set_max_dynamic_smem(kernel, max_dyn_smem);
+      });
     }
 
     constexpr uint32_t kRowsPerBlock = 16 * kRowTiles;
-    const uint32_t num_main_blocks = (n + kRowsPerBlock - 1) / kRowsPerBlock;
-    LaunchKernel(num_main_blocks + side_n, 32 * kRowTiles * kKSplit, device.unwrap(), smem_bytes)(
+    const auto num_main_blocks = host::div_ceil(n, kRowsPerBlock);
+    LaunchKernel(num_main_blocks + side_n, 32 * kRowTiles * kKSplit, dl_device, smem_bytes)(
         kernel,
         static_cast<bf16_t*>(out.data_ptr()),
         x_ptr,

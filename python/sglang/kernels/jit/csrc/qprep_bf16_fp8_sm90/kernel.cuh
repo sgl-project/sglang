@@ -49,13 +49,17 @@ limitations under the License.
 
 #pragma once
 
+#include <sgl_kernel/utils.h>
+
+#include <sgl_kernel/runtime.cuh>
+#include <sgl_kernel/utils.cuh>
+
 #include <cute/tensor.hpp>
 #include <cutlass/bfloat16.h>
+#include <dlpack/dlpack.h>
 
 #include "params.h"
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <cuda_bf16.h>
 #include <type_traits>
 
@@ -65,27 +69,6 @@ namespace qprep_sm90 {
 
 using namespace cute;
 using bf16 = cutlass::bfloat16_t;
-
-#define QPREP_ASSERT(cond)                                                             \
-  do {                                                                                 \
-    if (!(cond)) {                                                                     \
-      fprintf(stderr, "QPREP_ASSERT failed (%s:%d): %s\n", __FILE__, __LINE__, #cond); \
-      exit(1);                                                                         \
-    }                                                                                  \
-  } while (0)
-
-#define QPREP_CUDA_CHECK(call)                                                                  \
-  do {                                                                                          \
-    cudaError_t err = (call);                                                                   \
-    if (err != cudaSuccess) {                                                                   \
-      fprintf(stderr, "CUDA error (%s:%d): %s\n", __FILE__, __LINE__, cudaGetErrorString(err)); \
-      exit(1);                                                                                  \
-    }                                                                                           \
-  } while (0)
-
-__host__ __device__ __forceinline__ constexpr int ceil_div_i(int a, int b) {
-  return (a + b - 1) / b;
-}
 
 // ---------------------------------------------------------------------------
 // Device helpers
@@ -486,21 +469,16 @@ struct QprepBf16Fp8Kernel {
   // -------------------------------------------------------------------------
   // Host-side launch
   // -------------------------------------------------------------------------
-  static void run(const QprepBf16Fp8Sm90Params& p) {
-    QPREP_ASSERT(p.num_tokens > 0);
-    QPREP_ASSERT(p.num_heads > 0);
-
-    auto kernel = &qprep_bf16_fp8_kernel<QprepBf16Fp8Kernel<K_DIM>>;
+  static void run(const QprepBf16Fp8Sm90Params& p, DLDevice device) {
+    constexpr auto kernel = qprep_bf16_fp8_kernel<QprepBf16Fp8Kernel<K_DIM>>;
     constexpr size_t smem_size = sizeof(SharedStorage);
-    static bool attr_set = [&]() {
-      QPREP_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
-      return true;
-    }();
-    (void)attr_set;
+    host::runtime::set_max_dynamic_smem_per_device<kernel>(device, smem_size);
 
-    dim3 grid(ceil_div_i(p.num_tokens, BM), p.num_heads, 1);
-    kernel<<<grid, NUM_THREADS, smem_size, p.stream>>>(p);
-    QPREP_CUDA_CHECK(cudaGetLastError());
+    const dim3 grid(
+        host::div_ceil(static_cast<uint32_t>(p.num_tokens), static_cast<uint32_t>(BM)),
+        static_cast<uint32_t>(p.num_heads),
+        1u);
+    host::LaunchKernel(grid, NUM_THREADS, device, smem_size)(kernel, p);
   }
 };
 
@@ -511,8 +489,8 @@ __global__ void __launch_bounds__(Kernel::NUM_THREADS, Kernel::MIN_CTAS)
 }
 
 template <int K_DIM>
-void run_qprep_bf16_fp8_sm90(const QprepBf16Fp8Sm90Params& params) {
-  QprepBf16Fp8Kernel<K_DIM>::run(params);
+void run_qprep_bf16_fp8_sm90(const QprepBf16Fp8Sm90Params& params, DLDevice device) {
+  QprepBf16Fp8Kernel<K_DIM>::run(params, device);
 }
 
 }  // namespace qprep_sm90

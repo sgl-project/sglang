@@ -402,7 +402,7 @@ del _mod, _fn
 register_op(
     "attention.absorbed_bmm_concat_cast_q_fp8",
     KernelBackend.JIT,
-    capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 9))}),
+    spec.CUDA_SM90_ONLY,
     target="sglang.kernels.ops.attention.qprep_bf16_fp8_sm90:q8kv8_qprep_fwd",
 )
 register_op(

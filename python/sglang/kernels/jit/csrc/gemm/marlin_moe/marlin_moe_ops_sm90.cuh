@@ -7,12 +7,16 @@
 //      compact sorted local rows [0, local_rows).
 //   5. sorted_partial: exact top-k order FP32 reduction into BF16 or FP32 AllReduce buffer.
 
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 
+#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 
 #include <tvm/ffi/container/tensor.h>
+#include <tvm/ffi/optional.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -850,19 +854,6 @@ __global__ void sorted_partial_kernel(
 // TVM-FFI host entrypoints
 // ============================================================================
 
-inline int get_sm_count(DLDevice dev) {
-  static int cached_dev = -1;
-  static int cached_sms = 0;
-  if (dev.device_id == cached_dev && cached_sms > 0) {
-    return cached_sms;
-  }
-  int sms = 0;
-  host::RuntimeDeviceCheck(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev.device_id));
-  cached_dev = dev.device_id;
-  cached_sms = sms > 0 ? sms : 1;
-  return cached_sms;
-}
-
 template <bool kUsePDL>
 void decode_route(
     tvm::ffi::TensorView ids,
@@ -876,26 +867,34 @@ void decode_route(
     tvm::ffi::TensorView m_block_row0,
     tvm::ffi::TensorView m_block_rows,
     tvm::ffi::TensorView num_m_blocks,
-    int64_t start,
-    int64_t num_local) {
+    int32_t start,
+    int32_t num_local) {
   using namespace host;
+  CHECK_HOST(start >= 0) << start;
+  CHECK_HOST(num_local > 0 && num_local <= kMaxLocalExperts) << num_local;
+
   auto device = SymbolicDevice{};
   device.set_options<kDLCUDA>();
-  TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).verify(ids);
-  TensorMatcher({-1}).with_dtype<float>().with_device(device).verify(weights);
+  auto N = SymbolicSize{"n"};
+  TensorMatcher({N}).with_dtype<int32_t>().with_device(device).verify(ids);
+  TensorMatcher({N}).with_dtype<float>().with_device(device).verify(weights);
   TensorMatcher({num_local + 1}).with_dtype<int32_t>().with_device(device).verify(local_offsets);
-  TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).verify(local_dst2src);
-  TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).verify(local_src2dst);
-  TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).verify(local_expert);
-  TensorMatcher({-1}).with_dtype<float>().with_device(device).verify(local_gamma);
+  TensorMatcher({N}).with_dtype<int32_t>().with_device(device).verify(local_dst2src);
+  TensorMatcher({N}).with_dtype<int32_t>().with_device(device).verify(local_src2dst);
+  TensorMatcher({N}).with_dtype<int32_t>().with_device(device).verify(local_expert);
+  TensorMatcher({N}).with_dtype<float>().with_device(device).verify(local_gamma);
   TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).verify(m_block_expert);
   TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).verify(m_block_row0);
   TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).verify(m_block_rows);
   TensorMatcher({1}).with_dtype<int32_t>().with_device(device).verify(num_m_blocks);
 
-  const int n = static_cast<int>(ids.numel());
-  RuntimeCheck(
-      n > 0 && n <= kMaxDecodeIds && num_local > 0 && num_local <= kMaxLocalExperts, "Unsupported decode_route shape");
+  const auto n = static_cast<int>(N.unwrap());
+  CHECK_HOST(n > 0 && n <= kMaxDecodeIds) << n;
+  const auto max_m_blocks = n <= num_local ? n : num_local + (n - num_local) / 16;
+  CHECK_HOST(
+      m_block_expert.size(0) >= max_m_blocks && m_block_row0.size(0) >= max_m_blocks &&
+      m_block_rows.size(0) >= max_m_blocks)
+      << max_m_blocks;
 
   auto launch = [&](auto kernel) {
     LaunchKernel(1, kDecodeRouteThreads, ids.device())
@@ -913,8 +912,8 @@ void decode_route(
             static_cast<int*>(m_block_rows.data_ptr()),
             static_cast<int*>(num_m_blocks.data_ptr()),
             n,
-            static_cast<int>(start),
-            static_cast<int>(num_local));
+            start,
+            num_local);
   };
 
   if (n <= kDecodeRouteThreads) {
@@ -940,37 +939,41 @@ void prefill_route_gather(
     tvm::ffi::TensorView local_expert,
     tvm::ffi::TensorView local_gamma,
     tvm::ffi::TensorView x_sorted,
-    int64_t start,
-    int64_t num_local,
-    int64_t top_k) {
+    int32_t start,
+    int32_t num_local,
+    int32_t top_k) {
   using namespace host;
+  CHECK_HOST(start >= 0) << start;
+  CHECK_HOST(num_local > 0 && num_local <= kMaxLocalExperts) << num_local;
+  CHECK_HOST(top_k > 0) << top_k;
+
   auto device = SymbolicDevice{};
   device.set_options<kDLCUDA>();
-  TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).verify(ids);
-  TensorMatcher({-1}).with_dtype<float>().with_device(device).verify(weights);
-  TensorMatcher({-1, -1}).with_dtype<bf16_t>().with_device(device).verify(xq);
-  TensorMatcher({-1, -1}).with_dtype<bf16_t>().with_device(device).verify(x_sorted);
+  auto N = SymbolicSize{"n"};
+  auto W = SymbolicSize{"width"};
+  TensorMatcher({N}).with_dtype<int32_t>().with_device(device).verify(ids);
+  TensorMatcher({N}).with_dtype<float>().with_device(device).verify(weights);
+  TensorMatcher({-1, W}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(xq);
+  TensorMatcher({N, W}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(x_sorted);
   TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).verify(tile_counts);
   TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).verify(tile_offsets);
   TensorMatcher({num_local + 1}).with_dtype<int32_t>().with_device(device).verify(local_offsets);
   TensorMatcher({num_local}).with_dtype<int32_t>().with_device(device).verify(local_offs);
-  TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).verify(local_dst2src);
-  TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).verify(local_src2dst);
-  TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).verify(local_expert);
-  TensorMatcher({-1}).with_dtype<float>().with_device(device).verify(local_gamma);
+  TensorMatcher({N}).with_dtype<int32_t>().with_device(device).verify(local_dst2src);
+  TensorMatcher({N}).with_dtype<int32_t>().with_device(device).verify(local_src2dst);
+  TensorMatcher({N}).with_dtype<int32_t>().with_device(device).verify(local_expert);
+  TensorMatcher({N}).with_dtype<float>().with_device(device).verify(local_gamma);
 
-  const int n = static_cast<int>(ids.numel());
-  const int width = static_cast<int>(xq.size(1));
-  RuntimeCheck(
-      n > 0 && num_local > 0 && num_local <= kMaxLocalExperts && width > 0 && width <= 8192 && width % 8 == 0 &&
-          x_sorted.size(1) == width,
-      "Unsupported prefill_route_gather shape");
-  const int tile_sz = (n + kPrefillTiles - 1) / kPrefillTiles;
-  const int num_tiles = (n + tile_sz - 1) / tile_sz;
-  RuntimeCheck(
-      tile_counts.numel() >= static_cast<int64_t>(num_tiles) * num_local &&
-          tile_offsets.numel() >= static_cast<int64_t>(num_tiles) * num_local,
-      "prefill_route_gather scratch too small");
+  const auto n = static_cast<int>(N.unwrap());
+  const auto width = static_cast<int>(W.unwrap());
+  CHECK_HOST(n > 0) << n;
+  CHECK_HOST(width > 0 && width <= 8192 && width % 8 == 0) << width;
+  CHECK_HOST(xq.size(0) * top_k >= n) << xq.size(0) << ' ' << top_k << ' ' << n;
+
+  const auto tile_sz = (n + kPrefillTiles - 1) / kPrefillTiles;
+  const auto num_tiles = (n + tile_sz - 1) / tile_sz;
+  const auto scratch_needed = static_cast<int64_t>(num_tiles) * num_local;
+  CHECK_HOST(tile_counts.numel() >= scratch_needed && tile_offsets.numel() >= scratch_needed) << scratch_needed;
 
   LaunchKernel(static_cast<unsigned>(num_tiles), kPrefillThreads, ids.device())
       .config({.use_pdl = kUsePDL})(
@@ -978,8 +981,8 @@ void prefill_route_gather(
           static_cast<const int*>(ids.data_ptr()),
           static_cast<int*>(tile_counts.data_ptr()),
           n,
-          static_cast<int>(start),
-          static_cast<int>(num_local),
+          start,
+          num_local,
           tile_sz);
 
   LaunchKernel(1, 128, ids.device())
@@ -990,7 +993,7 @@ void prefill_route_gather(
           static_cast<int*>(local_offsets.data_ptr()),
           static_cast<int*>(local_offs.data_ptr()),
           num_tiles,
-          static_cast<int>(num_local));
+          num_local);
 
   LaunchKernel(static_cast<unsigned>(num_tiles), kPrefillThreads, ids.device())
       .config({.use_pdl = kUsePDL})(
@@ -1003,21 +1006,22 @@ void prefill_route_gather(
           static_cast<int*>(local_expert.data_ptr()),
           static_cast<float*>(local_gamma.data_ptr()),
           n,
-          static_cast<int>(start),
-          static_cast<int>(num_local),
+          start,
+          num_local,
           tile_sz);
 
-  const int gather_threads = ((width / 8 + 31) / 32) * 32;
-  const int gather_grid = std::min(n, 6 * get_sm_count(ids.device()));
-  LaunchKernel(static_cast<unsigned>(gather_grid), static_cast<unsigned>(gather_threads), ids.device())
+  const auto gather_threads = ((width / 8 + 31) / 32) * 32;
+  const auto sm_cap = 6 * static_cast<int64_t>(runtime::get_sm_count(ids.device().device_id));
+  const auto gather_grid = static_cast<unsigned>(std::min<int64_t>(n, sm_cap));
+  LaunchKernel(gather_grid, static_cast<unsigned>(gather_threads), ids.device())
       .config({.use_pdl = kUsePDL})(
           gather_local_rows_kernel<kUsePDL>,
           static_cast<const __nv_bfloat16*>(xq.data_ptr()),
           static_cast<const int*>(local_dst2src.data_ptr()),
           static_cast<const int*>(local_offsets.data_ptr()),
           static_cast<__nv_bfloat16*>(x_sorted.data_ptr()),
-          static_cast<int>(num_local),
-          static_cast<int>(top_k),
+          num_local,
+          top_k,
           width);
 }
 
@@ -1026,20 +1030,21 @@ void fake_quantize_nvfp4(tvm::ffi::TensorView x, tvm::ffi::TensorView y, tvm::ff
   using namespace host;
   auto device = SymbolicDevice{};
   device.set_options<kDLCUDA>();
-  TensorMatcher({-1, -1}).with_dtype<bf16_t>().with_device(device).verify(x);
-  TensorMatcher({-1, -1}).with_dtype<bf16_t>().with_device(device).verify(y);
-  TensorMatcher({-1}).with_dtype<float>().with_device(device).verify(amax);
+  auto M = SymbolicSize{"rows"};
+  auto W = SymbolicSize{"width"};
+  TensorMatcher({M, W}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(x);
+  TensorMatcher({M, W}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(y);
+  TensorMatcher({M}).with_dtype<float>().with_device(device).verify(amax);
 
-  const int rows = static_cast<int>(x.size(0));
-  const int width = static_cast<int>(x.size(1));
-  RuntimeCheck(
-      width > 0 && width <= 8192 && width % 16 == 0 && y.size(0) == rows && y.size(1) == width,
-      "Unsupported fake_quantize_nvfp4 width=",
-      width);
-  if (rows <= 0) return;
-  const int threads = ((width / 8 + 31) / 32) * 32;
-  const int grid = std::min(rows, 4 * get_sm_count(x.device()));
-  LaunchKernel(static_cast<unsigned>(grid), static_cast<unsigned>(threads), x.device())
+  const auto rows = static_cast<int>(M.unwrap());
+  const auto width = static_cast<int>(W.unwrap());
+  CHECK_HOST(width > 0 && width <= 8192 && width % 16 == 0) << width;
+  if (rows == 0) return;
+
+  const auto threads = ((width / 8 + 31) / 32) * 32;
+  const auto sm_cap = 4 * static_cast<int64_t>(runtime::get_sm_count(x.device().device_id));
+  const auto grid = static_cast<unsigned>(std::min<int64_t>(rows, sm_cap));
+  LaunchKernel(grid, static_cast<unsigned>(threads), x.device())
       .config({.use_pdl = kUsePDL})(
           fake_quantize_nvfp4_kernel<kUsePDL>,
           static_cast<const __nv_bfloat16*>(x.data_ptr()),
@@ -1054,19 +1059,20 @@ void fake_quantize_mxfp8(tvm::ffi::TensorView x, tvm::ffi::TensorView y) {
   using namespace host;
   auto device = SymbolicDevice{};
   device.set_options<kDLCUDA>();
-  TensorMatcher({-1, -1}).with_dtype<bf16_t>().with_device(device).verify(x);
-  TensorMatcher({-1, -1}).with_dtype<bf16_t>().with_device(device).verify(y);
+  auto M = SymbolicSize{"rows"};
+  auto W = SymbolicSize{"width"};
+  TensorMatcher({M, W}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(x);
+  TensorMatcher({M, W}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(y);
 
-  const int rows = static_cast<int>(x.size(0));
-  const int width = static_cast<int>(x.size(1));
-  RuntimeCheck(
-      width > 0 && width <= 8192 && width % 32 == 0 && y.size(0) == rows && y.size(1) == width,
-      "Unsupported fake_quantize_mxfp8 width=",
-      width);
-  if (rows <= 0) return;
-  const int threads = ((width / 8 + 31) / 32) * 32;
-  const int grid = std::min(rows, 4 * get_sm_count(x.device()));
-  LaunchKernel(static_cast<unsigned>(grid), static_cast<unsigned>(threads), x.device())
+  const auto rows = static_cast<int>(M.unwrap());
+  const auto width = static_cast<int>(W.unwrap());
+  CHECK_HOST(width > 0 && width <= 8192 && width % 32 == 0) << width;
+  if (rows == 0) return;
+
+  const auto threads = ((width / 8 + 31) / 32) * 32;
+  const auto sm_cap = 4 * static_cast<int64_t>(runtime::get_sm_count(x.device().device_id));
+  const auto grid = static_cast<unsigned>(std::min<int64_t>(rows, sm_cap));
+  LaunchKernel(grid, static_cast<unsigned>(threads), x.device())
       .config({.use_pdl = kUsePDL})(
           fake_quantize_mxfp8_kernel<kUsePDL>,
           static_cast<const __nv_bfloat16*>(x.data_ptr()),
@@ -1087,14 +1093,18 @@ void swiglu_fake_quantize_compact_nvfp4(
     tvm::ffi::TensorView w_denom,
     tvm::ffi::TensorView y,
     tvm::ffi::TensorView y_amax,
-    int64_t num_local,
-    int64_t top_k,
-    double gate_cap,
-    double up_cap) {
+    int32_t num_local,
+    int32_t top_k,
+    float gate_cap,
+    float up_cap) {
   using namespace host;
+  CHECK_HOST(num_local > 0 && num_local <= kMaxLocalExperts) << num_local;
+  CHECK_HOST(top_k > 0) << top_k;
+
   auto device = SymbolicDevice{};
   device.set_options<kDLCUDA>();
-  TensorMatcher({-1, -1}).with_dtype<bf16_t>().with_device(device).verify(acc);
+  auto M = SymbolicSize{"rows"};
+  TensorMatcher({M, -1}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(acc);
   TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).verify(local_dst2src);
   TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).verify(local_expert);
   TensorMatcher({-1}).with_dtype<float>().with_device(device).verify(local_gamma);
@@ -1102,19 +1112,23 @@ void swiglu_fake_quantize_compact_nvfp4(
   TensorMatcher({-1}).with_dtype<float>().with_device(device).verify(x_amax);
   TensorMatcher({-1}).with_dtype<float>().with_device(device).verify(w_amax);
   TensorMatcher({1}).with_dtype<float>().with_device(device).verify(w_denom);
-  TensorMatcher({-1, -1}).with_dtype<bf16_t>().with_device(device).verify(y);
-  TensorMatcher({-1}).with_dtype<float>().with_device(device).verify(y_amax);
+  TensorMatcher({M, -1}).with_dtype<bf16_t>().with_device(device).ensure_alignment(8).verify(y);
+  TensorMatcher({M}).with_dtype<float>().with_device(device).verify(y_amax);
 
-  const int rows = static_cast<int>(acc.size(0));
-  const int width = static_cast<int>(acc.size(1) / 2);
-  RuntimeCheck(
-      width > 0 && width <= 4096 && width % 16 == 0 && y.size(0) == rows && y.size(1) == width,
-      "Unsupported swiglu_fake_quantize_compact_nvfp4 width=",
-      width);
-  if (rows <= 0 || num_local <= 0) return;
-  const int threads = ((width / 4 + 31) / 32) * 32;
-  const int grid = std::min(rows, 4 * get_sm_count(acc.device()));
-  LaunchKernel(static_cast<unsigned>(grid), static_cast<unsigned>(threads), acc.device())
+  const auto rows = static_cast<int>(M.unwrap());
+  const auto width = static_cast<int>(y.size(1));
+  CHECK_HOST(width > 0 && width <= 4096 && width % 16 == 0) << width;
+  CHECK_HOST(acc.size(1) == 2 * width) << acc.size(1) << ' ' << width;
+  CHECK_HOST(
+      local_dst2src.size(0) >= rows && local_expert.size(0) >= rows && local_gamma.size(0) >= rows &&
+      w_amax.size(0) >= num_local && x_amax.size(0) * top_k >= rows)
+      << rows << ' ' << num_local;
+  if (rows == 0) return;
+
+  const auto threads = ((width / 4 + 31) / 32) * 32;
+  const auto sm_cap = 4 * static_cast<int64_t>(runtime::get_sm_count(acc.device().device_id));
+  const auto grid = static_cast<unsigned>(std::min<int64_t>(rows, sm_cap));
+  LaunchKernel(grid, static_cast<unsigned>(threads), acc.device())
       .config({.use_pdl = kUsePDL})(
           swiglu_fake_quantize_compact_nvfp4_kernel<kUsePDL>,
           static_cast<const __nv_bfloat16*>(acc.data_ptr()),
@@ -1127,11 +1141,11 @@ void swiglu_fake_quantize_compact_nvfp4(
           static_cast<const float*>(w_denom.data_ptr()),
           static_cast<__nv_bfloat16*>(y.data_ptr()),
           static_cast<float*>(y_amax.data_ptr()),
-          static_cast<int>(num_local),
-          static_cast<int>(top_k),
+          num_local,
+          top_k,
           width,
-          static_cast<float>(gate_cap),
-          static_cast<float>(up_cap));
+          gate_cap,
+          up_cap);
 }
 
 template <bool kUsePDL>
@@ -1140,37 +1154,41 @@ void swiglu_fake_quantize_compact_mxfp8(
     tvm::ffi::TensorView local_gamma,
     tvm::ffi::TensorView local_offsets,
     tvm::ffi::TensorView y,
-    int64_t num_local,
-    double gate_cap,
-    double up_cap) {
+    int32_t num_local,
+    float gate_cap,
+    float up_cap) {
   using namespace host;
+  CHECK_HOST(num_local > 0 && num_local <= kMaxLocalExperts) << num_local;
+
   auto device = SymbolicDevice{};
   device.set_options<kDLCUDA>();
-  TensorMatcher({-1, -1}).with_dtype<bf16_t>().with_device(device).verify(acc);
+  auto M = SymbolicSize{"rows"};
+  TensorMatcher({M, -1}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(acc);
   TensorMatcher({-1}).with_dtype<float>().with_device(device).verify(local_gamma);
   TensorMatcher({num_local + 1}).with_dtype<int32_t>().with_device(device).verify(local_offsets);
-  TensorMatcher({-1, -1}).with_dtype<bf16_t>().with_device(device).verify(y);
+  TensorMatcher({M, -1}).with_dtype<bf16_t>().with_device(device).ensure_alignment(8).verify(y);
 
-  const int rows = static_cast<int>(acc.size(0));
-  const int width = static_cast<int>(acc.size(1) / 2);
-  RuntimeCheck(
-      width > 0 && width <= 4096 && width % 32 == 0 && y.size(0) == rows && y.size(1) == width,
-      "Unsupported swiglu_fake_quantize_compact_mxfp8 width=",
-      width);
-  if (rows <= 0 || num_local <= 0) return;
-  const int threads = ((width / 4 + 31) / 32) * 32;
-  const int grid = std::min(rows, 4 * get_sm_count(acc.device()));
-  LaunchKernel(static_cast<unsigned>(grid), static_cast<unsigned>(threads), acc.device())
+  const auto rows = static_cast<int>(M.unwrap());
+  const auto width = static_cast<int>(y.size(1));
+  CHECK_HOST(width > 0 && width <= 4096 && width % 32 == 0) << width;
+  CHECK_HOST(acc.size(1) == 2 * width) << acc.size(1) << ' ' << width;
+  CHECK_HOST(local_gamma.size(0) >= rows) << local_gamma.size(0) << ' ' << rows;
+  if (rows == 0) return;
+
+  const auto threads = ((width / 4 + 31) / 32) * 32;
+  const auto sm_cap = 4 * static_cast<int64_t>(runtime::get_sm_count(acc.device().device_id));
+  const auto grid = static_cast<unsigned>(std::min<int64_t>(rows, sm_cap));
+  LaunchKernel(grid, static_cast<unsigned>(threads), acc.device())
       .config({.use_pdl = kUsePDL})(
           swiglu_fake_quantize_compact_mxfp8_kernel<kUsePDL>,
           static_cast<const __nv_bfloat16*>(acc.data_ptr()),
           static_cast<const float*>(local_gamma.data_ptr()),
           static_cast<const int*>(local_offsets.data_ptr()),
           static_cast<__nv_bfloat16*>(y.data_ptr()),
-          static_cast<int>(num_local),
+          num_local,
           width,
-          static_cast<float>(gate_cap),
-          static_cast<float>(up_cap));
+          gate_cap,
+          up_cap);
 }
 
 template <bool kNvfp4, bool kOutBf16, bool kUsePDL>
@@ -1178,49 +1196,70 @@ void sorted_partial(
     tvm::ffi::TensorView down,
     tvm::ffi::TensorView ids,
     tvm::ffi::TensorView local_src2dst,
-    tvm::ffi::TensorView y_amax,
-    tvm::ffi::TensorView w2_amax,
-    tvm::ffi::TensorView w2_denom,
+    tvm::ffi::Optional<tvm::ffi::TensorView> y_amax,
+    tvm::ffi::Optional<tvm::ffi::TensorView> w2_amax,
+    tvm::ffi::Optional<tvm::ffi::TensorView> w2_denom,
     tvm::ffi::TensorView out,
-    int64_t start,
-    int64_t num_local,
-    int64_t top_k) {
+    int32_t start,
+    int32_t num_local,
+    int32_t top_k) {
   using namespace host;
   using OutT = std::conditional_t<kOutBf16, bf16_t, float>;
+  CHECK_HOST(start >= 0) << start;
+  CHECK_HOST(num_local > 0) << num_local;
+  CHECK_HOST(top_k > 0 && top_k <= kMaxTopK) << top_k;
+
   auto device = SymbolicDevice{};
   device.set_options<kDLCUDA>();
-  TensorMatcher({-1, -1}).with_dtype<bf16_t>().with_device(device).verify(down);
+  auto W = SymbolicSize{"width"};
+  TensorMatcher({-1, W}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(down);
   TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).verify(ids);
   TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).verify(local_src2dst);
-  TensorMatcher({-1, -1}).with_dtype<OutT>().with_device(device).verify(out);
+  TensorMatcher({-1, W}).with_dtype<OutT>().with_device(device).ensure_alignment(16).verify(out);
+
+  const auto tokens = static_cast<int>(out.size(0));
+  const auto width = static_cast<int>(W.unwrap());
+  const auto down_rows = down.size(0);
+  CHECK_HOST(width > 0 && width <= 8192 && width % 8 == 0) << width;
+  const auto total_routes = static_cast<int64_t>(tokens) * top_k;
+  CHECK_HOST(ids.size(0) == total_routes && local_src2dst.size(0) >= total_routes) << total_routes;
+
+  const float* y_amax_ptr = nullptr;
+  const float* w2_amax_ptr = nullptr;
+  const float* w2_denom_ptr = nullptr;
   if constexpr (kNvfp4) {
-    TensorMatcher({-1}).with_dtype<float>().with_device(device).verify(y_amax);
-    TensorMatcher({-1}).with_dtype<float>().with_device(device).verify(w2_amax);
-    TensorMatcher({1}).with_dtype<float>().with_device(device).verify(w2_denom);
+    CHECK_HOST(y_amax.has_value() && w2_amax.has_value() && w2_denom.has_value());
+    const auto y_amax_v = y_amax.value();
+    const auto w2_amax_v = w2_amax.value();
+    const auto w2_denom_v = w2_denom.value();
+    TensorMatcher({-1}).with_dtype<float>().with_device(device).verify(y_amax_v);
+    TensorMatcher({-1}).with_dtype<float>().with_device(device).verify(w2_amax_v);
+    TensorMatcher({1}).with_dtype<float>().with_device(device).verify(w2_denom_v);
+    CHECK_HOST(y_amax_v.size(0) >= down_rows && w2_amax_v.size(0) >= num_local) << down_rows << ' ' << num_local;
+    y_amax_ptr = static_cast<const float*>(y_amax_v.data_ptr());
+    w2_amax_ptr = static_cast<const float*>(w2_amax_v.data_ptr());
+    w2_denom_ptr = static_cast<const float*>(w2_denom_v.data_ptr());
   }
 
-  const int tokens = static_cast<int>(out.size(0));
-  const int width = static_cast<int>(out.size(1));
-  RuntimeCheck(
-      top_k > 0 && top_k <= kMaxTopK && width > 0 && width <= 8192 && width % 8 == 0 && down.size(1) == width,
-      "Unsupported sorted_partial shape");
-  if (tokens <= 0) return;
-  const int threads = ((width / 8 + 31) / 32) * 32;
-  const int grid = std::min(tokens, 6 * get_sm_count(down.device()));
-  LaunchKernel(static_cast<unsigned>(grid), static_cast<unsigned>(threads), down.device())
+  if (tokens == 0) return;
+
+  const auto threads = ((width / 8 + 31) / 32) * 32;
+  const auto sm_cap = 6 * static_cast<int64_t>(runtime::get_sm_count(down.device().device_id));
+  const auto grid = static_cast<unsigned>(std::min<int64_t>(tokens, sm_cap));
+  LaunchKernel(grid, static_cast<unsigned>(threads), down.device())
       .config({.use_pdl = kUsePDL})(
           sorted_partial_kernel<kNvfp4, OutT, kUsePDL>,
           static_cast<const __nv_bfloat16*>(down.data_ptr()),
           static_cast<const int*>(ids.data_ptr()),
           static_cast<const int*>(local_src2dst.data_ptr()),
-          kNvfp4 ? static_cast<const float*>(y_amax.data_ptr()) : nullptr,
-          kNvfp4 ? static_cast<const float*>(w2_amax.data_ptr()) : nullptr,
-          kNvfp4 ? static_cast<const float*>(w2_denom.data_ptr()) : nullptr,
+          y_amax_ptr,
+          w2_amax_ptr,
+          w2_denom_ptr,
           static_cast<OutT*>(out.data_ptr()),
           tokens,
-          static_cast<int>(start),
-          static_cast<int>(num_local),
-          static_cast<int>(top_k),
+          start,
+          num_local,
+          top_k,
           width);
 }
 
