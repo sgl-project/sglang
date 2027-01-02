@@ -102,6 +102,7 @@ from sglang.srt.entrypoints.openai.tool_call_constraint_cache import (
     ToolCallConstraintCache,
     tool_call_constraint_key,
 )
+from sglang.srt.entrypoints.openai.tool_call_validation import ToolCallValidator
 from sglang.srt.entrypoints.openai.usage_processor import UsageProcessor
 from sglang.srt.entrypoints.openai.utils import (
     cached_tokens_details_from_dict,
@@ -131,6 +132,7 @@ from sglang.srt.entrypoints.search.web_tools import (
     split_web_tool_calls,
 )
 from sglang.srt.environ import envs
+from sglang.srt.function_call.base_format_detector import BaseFormatDetector
 from sglang.srt.function_call.core_types import ToolCallItem, ToolCallParseError
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
@@ -325,6 +327,17 @@ class _ClosingStreamingResponse(StreamingResponse):
 def _incomplete_tool_call_indices(parser) -> set[int]:
     detector = getattr(parser, "detector", parser)
     return getattr(detector, "incomplete_tool_call_indices", set())
+
+
+def _incomplete_tool_calls_at_limit(parser) -> set[int] | None:
+    """None means the parser streams arguments without tracking call boundaries."""
+    detector = getattr(parser, "detector", parser)
+    if (
+        isinstance(detector, BaseFormatDetector)
+        and detector.json_tool_call_complete is not None
+    ):
+        return set() if detector.json_tool_call_complete else {detector.current_tool_id}
+    return getattr(detector, "incomplete_tool_call_indices", None)
 
 
 def normalize_tool_content(role: str, content):
@@ -859,6 +872,7 @@ class OpenAIServingChat(OpenAIServingBase):
             "return_routed_experts": request.return_routed_experts,
             "return_cached_tokens_details": request.return_cached_tokens_details,
             "return_spec_tokens_details": request.return_spec_tokens_details,
+            "validate_tool_calls": request.validate_tool_calls,
         }
         return next((name for name, wanted in asked.items() if wanted), None)
 
@@ -4233,6 +4247,11 @@ class OpenAIServingChat(OpenAIServingBase):
         n_prev_tokens = {}
         has_tool_calls = {}
         finish_reasons = {}
+        validator = (
+            ToolCallValidator(self._effective_tools(request))
+            if request.validate_tool_calls
+            else None
+        )
 
         # Usage tracking
         prompt_tokens = {}
@@ -4267,12 +4286,19 @@ class OpenAIServingChat(OpenAIServingBase):
 
                 # Change finish_reason to "tool_calls" if we had tool calls and stopped naturally
                 final_finish_reason = finish_reason_type
-                if (
-                    has_tool_calls.get(idx, False)
-                    and finish_reason_type == "stop"
-                    and not _incomplete_tool_call_indices(parser_dict.get(idx))
+                if has_tool_calls.get(idx) and finish_reason_type in (
+                    "stop",
+                    "tool_calls",
                 ):
-                    final_finish_reason = "tool_calls"
+                    incomplete = _incomplete_tool_call_indices(parser_dict.get(idx))
+                    if not incomplete:
+                        final_finish_reason = "tool_calls"
+                    if validator is not None:
+                        validator.finish_choice(idx, incomplete)
+                elif validator is not None and finish_reason_type == "length":
+                    validator.finish_choice(
+                        idx, _incomplete_tool_calls_at_limit(parser_dict.get(idx))
+                    )
 
                 matched_stop = finish_reason_data.get("matched")
                 yield build_sse_content(
@@ -4490,6 +4516,8 @@ class OpenAIServingChat(OpenAIServingBase):
                     tool_call_parsing_active=tool_call_parsing_active,
                     inline_think_splitters=inline_think_splitters,
                 ):
+                    if validator is not None:
+                        validator.collect(chunk)
                     yield chunk
 
             # Send finish_reason chunks for each index that completed
@@ -4564,6 +4592,9 @@ class OpenAIServingChat(OpenAIServingBase):
                 spec_tokens_details=sglext_spec_tokens_details,
                 input_ids=sglext_input_ids,
                 output_ids=sglext_output_ids,
+                tool_call_validation_errors=(validator.errors or None)
+                if validator
+                else None,
             )
             sglext_non_ids, sglext_ids = sglext_full.split_ids()
 
@@ -4801,6 +4832,10 @@ class OpenAIServingChat(OpenAIServingBase):
                 output_ids=output_ids,
             )
 
+        effective_tools = self._effective_tools(request)
+        validator = (
+            ToolCallValidator(effective_tools) if request.validate_tool_calls else None
+        )
         encoding_output = self._encoding_output()
         opening = self._continued_tool_call(request)
         for idx, ret_item in enumerate(ret):
@@ -4868,7 +4903,6 @@ class OpenAIServingChat(OpenAIServingBase):
                     text = ""
 
             # Handle tool calls
-            effective_tools = self._effective_tools(request)
             if (
                 encoding_output is None
                 and self._tool_call_parsing_active(request)
@@ -4951,6 +4985,21 @@ class OpenAIServingChat(OpenAIServingBase):
                 meta_info=choice_meta_info,
             )
             choices.append(choice_data)
+            if validator is not None and choice_data.finish_reason in (
+                "stop",
+                "tool_calls",
+            ):
+                for index, call in enumerate(choice_data.message.tool_calls or ()):
+                    validator.validate(
+                        choice_index=idx,
+                        tool_index=index,
+                        name=call.function.name,
+                        arguments=call.function.arguments,
+                    )
+
+        if validator is not None and validator.errors:
+            response_sglext = response_sglext or SglExt()
+            response_sglext.tool_call_validation_errors = validator.errors
 
         # Calculate usage. Multimodal tokens are per-prompt (input side), so
         # aggregate once per prompt (stride by n), matching prompt/cached semantics.

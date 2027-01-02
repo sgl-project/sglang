@@ -389,7 +389,12 @@ class TestChatWebSearch(unittest.IsolatedAsyncioTestCase):
 
         # Per-generation echoes would carry the suppressed calls' own tokens,
         # or report one hidden turn of an answer that took several.
-        for field in ("logprobs", "return_hidden_states", "return_prompt_token_ids"):
+        for field in (
+            "logprobs",
+            "return_hidden_states",
+            "return_prompt_token_ids",
+            "validate_tool_calls",
+        ):
             with self.subTest(field):
                 response = await self._make_chat_serving(Mock()).handle_request(
                     self._web_request(**{field: True}), None

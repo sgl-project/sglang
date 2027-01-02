@@ -54,6 +54,9 @@ class BaseFormatDetector(ABC):
         # Flag for whether current tool's name has been sent to client.
         # Tool names sent first with empty parameters, then arguments stream incrementally.
         self.current_tool_name_sent: bool = False
+        # A final argument flush can close partial JSON. Record whether the model
+        # actually closed the call when the parser can tell.
+        self.json_tool_call_complete: bool | None = None
         # Tracks raw JSON string content streamed to client for each tool's arguments.
         # Critical for serving layer to calculate remaining content when streaming ends.
         # Each index corresponds to a tool_id. Example: ['{"location": "San Francisco"', '{"temp": 72']
@@ -353,6 +356,7 @@ class BaseFormatDetector(ABC):
                         )
                         self.streamed_args_for_tool[tool_index_to_use] += argument_diff
 
+            self.json_tool_call_complete = is_current_complete
             return res
 
         except Exception as e:
