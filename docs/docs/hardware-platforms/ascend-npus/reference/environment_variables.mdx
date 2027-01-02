@@ -18,6 +18,11 @@ This document provides a list of commonly used environment variables and aims to
   </thead>
   <tbody>
     <tr>
+      <td><code>SGLANG_ENABLE_NPU_ENGRAM_PREFETCH</code></td>
+      <td>Overlaps DeepSeek V4.1 Engram host lookups and WKV projections with earlier layers on a single Ascend A5 node. Requires a node-local MemFabric MTE pool and CPU table placement.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
       <td><code>SGLANG_NPU_USE_MLAPO</code></td>
       <td>Adopts the <code>MLAPO</code> fusion operator in the attention <br/> preprocessing stage of the MLA model.</td>
       <td><code>false</code></td>
