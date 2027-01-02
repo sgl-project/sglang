@@ -111,13 +111,17 @@ from sglang.srt.configs.all_configs import (
     XllmConfig,
 )
 from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config
-from sglang.srt.configs.deepseek_v41 import DEEPSEEK_V41_CONFIG_CLASSES
+from sglang.srt.configs.deepseek_v41 import (
+    DEEPSEEK_V41_CONFIG_CLASSES,
+    _DeepseekV4ConfigAlias,
+)
 from sglang.srt.configs.inkling2 import (
     Inkling2LoopMMConfig,
     Inkling2MMConfig,
     Inkling2ModelConfig,
 )
 from sglang.srt.configs.internvl import InternVLChatConfig
+from sglang.srt.configs.nex_n3 import NexN3Config
 from sglang.srt.configs.qwen4_exp import Qwen4Config, Qwen4MoeConfig
 from sglang.srt.utils import get_bool_env_var, logger, lru_cache_frozenset
 from sglang.srt.utils.hf_transformers_patches import normalize_rope_scaling_compat
@@ -240,30 +244,12 @@ try:
     class _DeepseekV32ConfigAlias(_HFDeepseekV3Config):
         model_type = "deepseek_v32"
 
-    class _DeepseekV4ConfigAlias(_HFDeepseekV3Config):
-        model_type = "deepseek_v4"
-        hc_pre_from_prev_sublayer = False
-        # V4 normalizes each attention query head (weightless rmsnorm) before RoPE.
-        q_head_norm = True
-        kv_source_layer_ids = ()
-        index_source_layer_ids = ()
-        candidate_source_layer_id = -1
-        candidate_topk_blocks = 0
-        candidate_block_size = 0
-        engram_layer_ids = ()
-        engram_num_embeddings = ()
-        engram_max_ngram_size = 1
-        engram_vocab_size = 0
-        engram_n_heads = 0
-        engram_head_dim = 0
-        engram_pad_token_id = 2
-        engram_compressed_vocab_size = 0
-
     _CONFIG_REGISTRY["deepseek_v32"] = _DeepseekV32ConfigAlias
     _CONFIG_REGISTRY["deepseek_v4"] = _DeepseekV4ConfigAlias
     _CONFIG_REGISTRY.update(
         {cls.model_type: cls for cls in DEEPSEEK_V41_CONFIG_CLASSES}
     )
+    _CONFIG_REGISTRY[NexN3Config.model_type] = NexN3Config
 
     # For kimi_k25_eagle3
     class _KimiK2ConfigAlias(_HFDeepseekV3Config):

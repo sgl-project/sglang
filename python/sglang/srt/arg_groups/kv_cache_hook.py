@@ -8,7 +8,7 @@ from typing import Any, Iterable, Optional
 
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
-    ep_offset_joiner_of,
+    local_worker_gpu_ids,
     model_config_of,
     resolved_view,
     resolving_view,
@@ -32,11 +32,7 @@ from sglang.srt.mem_cache.platform_kv_cache_dtype import (
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
-from sglang.srt.utils.device import (
-    get_device_sm,
-    local_worker_gpu_id,
-    local_worker_rank_ranges,
-)
+from sglang.srt.utils.device import get_device_sm
 
 logger = logging.getLogger(__name__)
 
@@ -195,18 +191,27 @@ def handle_platform_kv_cache_dtype_compatibility(server_args: Any) -> None:
 
 
 def handle_int8_kv_cache_compatibility(server_args: Any) -> None:
-    """``--kv-cache-dtype int8`` stores the DSA MLA KV as the packed record
+    """On Ascend, ``--kv-cache-dtype int8`` stores the DSA MLA KV as the packed record
     (INT8 latent | BF16 rope | per-tile scales) that arch35 stores in FP8.
     Readers without a packed path are rejected when the pool is built, for
-    either dtype; this rejects what is specific to INT8."""
+    either dtype. This check handles the constraints specific to INT8.
+
+    On Cambricon MLUs, MHA and GQA use separate FP32 scales for K and V per
+    token and local KV head. MLA uses one FP32 scale per token for the
+    combined latent and RoPE row. The MLU attention backend and KV pool
+    validate the cache layout.
+    """
     cfg = resolving_view(server_args)
     if cfg.kv_cache_dtype != "int8":
         return
-    if not get_platform().is_npu:
+    platform = get_platform()
+    if platform.is_mlu and cfg.device == "mlu":
+        return
+    if not platform.is_npu:
         raise ValueError(
-            "--kv-cache-dtype int8 is supported on Ascend NPUs only; no other "
-            "platform has kernels that read an INT8 KV cache."
+            "--kv-cache-dtype int8 requires an Ascend NPU or Cambricon MLU."
         )
+
     import torch
 
     from sglang.srt.configs.model_config import is_deepseek_dsa
@@ -245,6 +250,23 @@ def handle_kv4_compatibility(server_args: Any) -> None:
     """Check FP4 KV cache compatibility with the attention backend"""
 
     cfg = resolving_view(server_args)
+
+    if cfg.kv_cache_dtype == "mxfp4":
+        if not get_platform().is_npu:
+            raise ValueError("--kv-cache-dtype mxfp4 requires an Ascend NPU.")
+
+        from sglang.srt.configs.model_config import is_deepseek_dsa
+
+        model_config = model_config_of(server_args)
+        if (
+            not is_deepseek_dsa(model_config.hf_config)
+            or mambaish_config(model_config) is not None
+        ):
+            raise ValueError("--kv-cache-dtype mxfp4 requires a non-hybrid DSA model.")
+        if cfg.dcp_size > 1:
+            raise ValueError(
+                "--kv-cache-dtype mxfp4 is not supported with --dcp-size > 1."
+            )
 
     if "fp4_e4m3_block16" in (
         cfg.kv_cache_dtype,
@@ -639,34 +661,7 @@ def _local_worker_gpu_sms(cfg: Any) -> list[int]:
     """Compute capability (SM) of each local GPU the launcher places a worker
     on: every local PP stage and TP rank, per DP replica (attention DP is one
     TP group). Ray places its workers itself, so there is nothing to probe here."""
-    if cfg.use_ray:
-        return []
-    pp_rank_range, tp_rank_range, pp_per_node, tp_per_node = local_worker_rank_ranges(
-        nnodes=cfg.nnodes,
-        node_rank=cfg.node_rank,
-        pp_size=cfg.pp_size,
-        tp_size=cfg.tp_size,
-    )
-    if ep_offset_joiner_of(cfg):
-        # Offset joiners enumerate their full local TP span.
-        tp_rank_range, tp_per_node = range(cfg.tp_size), cfg.tp_size
-    num_dp_groups = 1 if attn_dp_enabled_of(cfg) else cfg.dp_size
-    dp_stride = cfg.tp_size * cfg.pp_size * cfg.gpu_id_step
-    gpu_ids = {
-        local_worker_gpu_id(
-            cfg.base_gpu_id,
-            cfg.gpu_id_step,
-            tp_per_node,
-            tp_rank,
-            pp_rank,
-            pp_per_node,
-            dp_gpu_offset=dp_rank * dp_stride,
-        )
-        for dp_rank in range(num_dp_groups)
-        for pp_rank in pp_rank_range
-        for tp_rank in tp_rank_range
-    }
-    return [get_device_sm(gpu_id) for gpu_id in sorted(gpu_ids)]
+    return [get_device_sm(gpu_id) for gpu_id in local_worker_gpu_ids(cfg)]
 
 
 def handle_cache_compatibility(server_args: Any) -> None:
@@ -822,6 +817,8 @@ def handle_cache_compatibility(server_args: Any) -> None:
             )
         if cfg.disable_radix_cache:
             raise ValueError("--enable-lmcache requires radix cache to be enabled")
+        if get_platform().is_mlu and cfg.kv_cache_dtype == "int8":
+            raise ValueError("--enable-lmcache does not support int8 kv cache on MLU.")
 
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 

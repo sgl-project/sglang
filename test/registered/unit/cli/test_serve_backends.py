@@ -8,7 +8,6 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from sglang.cli import catalog, guide
-from sglang.cli.guide import command_argv
 from sglang.cli.serve import serve
 from sglang.cli.serve_backends import (
     SERVE_BACKEND_API_VERSION,
@@ -173,108 +172,6 @@ class TestServeBackendRegistry(unittest.TestCase):
 
 DIFFUSION_MODELS = {"black-forest-labs/FLUX.1-dev", "Qwen-Image"}
 
-
-DEEPSEEK_V4_H200 = r"""
-sglang serve \
-  --trust-remote-code \
-  --model-path deepseek-ai/DeepSeek-V4-Pro-0813 \
-  --tp 8 \
-  --moe-runner-backend flashinfer_mxfp4 \
-  --speculative-algorithm DSPARK \
-  --mem-fraction-static 0.90 \
-  --host 0.0.0.0 \
-  --port 30000
-"""
-
-QWEN38_GB300_MULTI_NODE = r"""
-SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK=2048 \
-EP_DISABLE_GIN=1 \
-sglang serve \
-  --trust-remote-code \
-  --model-path Qwen/Qwen3.8-2.4T-A95B-FP8 \
-  --tp-size 16 \
-  --attn-dp-size 4 \
-  --nnodes 4 \
-  --node-rank <node-rank> \
-  --dist-init-addr <node0-ip>:20000 \
-  --ep-size 16 \
-  --kv-cache-dtype fp8_e4m3 \
-  --speculative-algorithm NEXTN \
-  --speculative-num-steps 3 \
-  --cuda-graph-bs-decode 1 2 4 8 16 32 \
-  --reasoning-parser qwen3 \
-  --host 0.0.0.0 \
-  --port 30000
-"""
-
-KIMI_K3_B200 = r"""
-sglang serve \
-  --trust-remote-code \
-  --model-path moonshotai/Kimi-K3 \
-  --tp-size 16 \
-  --mem-fraction-static 0.85 \
-  --model-loader-extra-config '{"enable_multithread_load": true}' \
-  --host 0.0.0.0 \
-  --port 30000
-"""
-
-DIRECT_LAUNCH_CASES = {
-    "docs quickstart, positional model": (
-        ["Qwen/Qwen3-0.6B", "--host", "127.0.0.1", "--port", "30000"],
-        "llm",
-        ["--model-path", "Qwen/Qwen3-0.6B", "--host", "127.0.0.1", "--port", "30000"],
-    ),
-    "CI popen_launch_server": (
-        ["--model-path", "meta-llama/Llama-3.1-8B-Instruct"]
-        + ["--host", "127.0.0.1", "--port", "21000"],
-        "llm",
-        None,
-    ),
-    "--model-path=value": (
-        ["--model-path=Qwen/Qwen3-8B", "--tp-size", "2"],
-        "llm",
-        None,
-    ),
-    "--model alias": (["--model", "Qwen/Qwen3-8B", "--tp", "2"], "llm", None),
-    "explicit llm backend": (
-        ["Qwen/Qwen3-8B", "--model-type", "llm", "--tp-size", "2"],
-        "llm",
-        ["--model-path", "Qwen/Qwen3-8B", "--tp-size", "2"],
-    ),
-    "explicit backend, = form": (
-        ["--model-type=llm", "--model-path", "Qwen/Qwen3-8B"],
-        "llm",
-        ["--model-path", "Qwen/Qwen3-8B"],
-    ),
-    "diffusion model detected": (
-        ["black-forest-labs/FLUX.1-dev", "--port", "30000"],
-        "diffusion",
-        ["--model-path", "black-forest-labs/FLUX.1-dev", "--port", "30000"],
-    ),
-    "bare model without a Cookbook command": (
-        ["Qwen/Qwen3-8B"],
-        "llm",
-        ["--model-path", "Qwen/Qwen3-8B"],
-    ),
-    "bare diffusion model": (
-        ["black-forest-labs/FLUX.1-dev"],
-        "diffusion",
-        ["--model-path", "black-forest-labs/FLUX.1-dev"],
-    ),
-    "explicit diffusion backend": (
-        ["black-forest-labs/flux-3-action-droid", "--model-type", "diffusion"],
-        "diffusion",
-        ["--model-path", "black-forest-labs/flux-3-action-droid"],
-    ),
-    "cookbook DeepSeek-V4 on H200": (command_argv(DEEPSEEK_V4_H200), "llm", None),
-    "cookbook Qwen3.8 on GB300, multi-node": (
-        command_argv(QWEN38_GB300_MULTI_NODE),
-        "llm",
-        None,
-    ),
-    "cookbook Kimi-K3 on B200, JSON flag": (command_argv(KIMI_K3_B200), "llm", None),
-}
-
 QWEN = "Qwen/Qwen3.8-Flash-Next"
 H200 = "NVIDIA H200"
 
@@ -325,12 +222,6 @@ class TestServeDirectLaunch(CustomTestCase):
         ran = self._run(argv)
         self.assertEqual(len(ran), 1)
         return ran[0]
-
-    def _assert_cases(self, cases):
-        for name, (argv, backend, received) in cases.items():
-            with self.subTest(name):
-                expected = tuple(argv if received is None else received)
-                self.assertEqual(self._serve(argv), (backend, expected))
 
     def test_bare_model_opens_guide(self):
         for name, (argv, expected) in GUIDE_CASES.items():

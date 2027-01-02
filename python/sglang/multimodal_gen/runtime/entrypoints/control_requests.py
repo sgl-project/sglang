@@ -51,6 +51,16 @@ class GetDisaggStatsReq(msgspec.Struct):
     pass
 
 
+class AutoResidencyReq(msgspec.Struct, frozen=True):
+    """Check cache, apply, validate, or roll back warmup-calibrated residency placement.
+
+    Sent by the server warmup orchestrator during startup warmup
+    and before the server reports ready.
+    """
+
+    action: str = "apply"  # "check_cache" | "apply" | "validate" | "rollback"
+
+
 class StartProfileReq(msgspec.Struct):
     output_dir: str | None = None
     profile_id: str | None = None

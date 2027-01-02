@@ -36,6 +36,7 @@ from sglang.srt.arg_groups.overrides import (
 )
 from sglang.srt.arg_groups.resolution_hooks import run_hook
 from sglang.srt.configs.embedding_model_spec import BCGPrefillPolicy
+from sglang.srt.configs.ling import ling_sparse_config_of
 from sglang.srt.configs.nemotron_decision import is_nemotron_decision
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
@@ -142,8 +143,27 @@ def _configure_rocm_fp8_wo_a_gemm(model_config: Any, download_dir: str | None) -
         logger.info("Disabled ROCm fp8 wo_a GEMM for checkpoint dtype %s", dtype)
 
 
+def _configure_hip_dsa_topk_v2(hf_config: Any) -> None:
+    from sglang.srt.configs.model_config import (
+        get_dsa_index_kpool,
+        is_deepseek_dsa,
+        is_kimi_k31,
+    )
+
+    if envs.SGLANG_OPT_USE_TOPK_V2.is_set():
+        return
+    # Prefer HIP top-k by default while honoring an explicit selection.
+    # gfx950 k-pool indexers and Kimi-K3.1 take the top-k v2 kernel.
+    if is_deepseek_dsa(hf_config):
+        envs.SGLANG_OPT_USE_TOPK_V2.set(
+            get_platform().is_gfx95
+            and (get_dsa_index_kpool(hf_config) > 1 or is_kimi_k31(hf_config))
+        )
+
+
 def handle_model_specific_adjustments(server_args: Any):
     cfg = resolving_view(server_args)
+    from sglang.srt.configs.deepseek_v41 import DSV4_TARGET_ARCHS
     from sglang.srt.configs.model_config import (
         NONCAUSAL_FULL_ATTENTION,
         _hf_arch,
@@ -270,13 +290,14 @@ def handle_model_specific_adjustments(server_args: Any):
             chunked_prefill_size=-1,
         )
 
-    if nemotron_decision:
+    if nemotron_decision or ling_sparse_config_of(model_config) is not None:
         # Decision requests finish in prefill and never enter decode.
+        phase = Phase.DECODE if nemotron_decision else Phase.PREFILL
         declare_resolution(
             server_args,
             "_handle_model_specific_adjustments",
             cuda_graph_config=with_phase(
-                cfg.cuda_graph_config, Phase.DECODE, backend=Backend.DISABLED
+                cfg.cuda_graph_config, phase, backend=Backend.DISABLED
             ),
         )
 
@@ -286,6 +307,9 @@ def handle_model_specific_adjustments(server_args: Any):
     # declared values through resolved_view, runtime readers through the
     # flags tier.
 
+    if get_platform().is_hip and model_arch in _DEEPSEEK_FAMILY_ARCHS:
+        # The Kimi-K3.1 DCP override reads SGLANG_OPT_USE_TOPK_V2.
+        _configure_hip_dsa_topk_v2(hf_config)
     model_overrides = collect_model_override_declarations(
         model_arch, server_args, hf_config
     )
@@ -323,9 +347,7 @@ def handle_model_specific_adjustments(server_args: Any):
 
         apply_glm5_next_spec_backend_defaults(server_args)
 
-    if model_arch in [
-        "DeepseekV4ForCausalLM",
-    ]:
+    if model_arch in DSV4_TARGET_ARCHS:
         from sglang.srt.arg_groups.deepseek_v4_hook import (
             apply_deepseek_v4_defaults,
         )
@@ -511,14 +533,6 @@ def handle_model_specific_adjustments(server_args: Any):
 
         run_post_process_pass(server_args, _deepseek_moe_quant_resolution)
         if get_platform().is_hip:
-            if is_deepseek_dsa(hf_config) and not envs.SGLANG_OPT_USE_TOPK_V2.is_set():
-                # Prefer HIP top-k by default while honoring an explicit selection;
-                # gfx950 k-pool indexers take the top-k v2 kernel.
-                from sglang.srt.configs.model_config import get_dsa_index_kpool
-
-                envs.SGLANG_OPT_USE_TOPK_V2.set(
-                    get_platform().is_gfx95 and get_dsa_index_kpool(hf_config) > 1
-                )
             if not attn_dp_enabled_of(resolved_view(server_args)) and cfg.nnodes == 1:
                 # TODO (Hubert): Put this back later
                 # server_args.enable_aiter_allreduce_fusion = True
@@ -545,9 +559,7 @@ def handle_model_specific_adjustments(server_args: Any):
 
             run_post_process_pass(server_args, _deepseek_spec_moe_resolution)
 
-    elif model_arch in [
-        "DeepseekV4ForCausalLM",
-    ]:
+    elif model_arch in DSV4_TARGET_ARCHS:
         from sglang.srt.arg_groups.deepseek_v4_hook import (
             validate_deepseek_v4_cp,
             validate_deepseek_v41_features,

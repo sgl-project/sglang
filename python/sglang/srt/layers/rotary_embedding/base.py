@@ -289,7 +289,8 @@ class RotaryEmbedding(BaseFusedOp):
         dtype = self.cos_sin_cache.dtype
 
         # Compute inv_freq on same device
-        inv_freq = self._compute_inv_freq(self.base).to(device=device)
+        with torch.device(device):
+            inv_freq = self._compute_inv_freq(self.base).to(device=device)
 
         # Incremental computation for new positions only
         start = self.position_start + cur_len
@@ -478,6 +479,9 @@ class RotaryEmbedding(BaseFusedOp):
         as the query. The JIT kernel writes it directly for full-head rotary
         and leaves ``query`` untouched; every other path rotates ``query`` and
         casts it into ``q_out``."""
+        if offsets is not None:
+            positions = positions + offsets
+
         # q_out the JIT kernel writes itself
         jit_q_out = None
         if not self.use_fallback_kernel:

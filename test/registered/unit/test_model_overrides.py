@@ -17,10 +17,12 @@ from unittest.mock import patch
 
 from transformers import PretrainedConfig
 
+from sglang.srt.arg_groups import deepseek_v4_hook
 from sglang.srt.arg_groups import model_override_base as base_module
 from sglang.srt.arg_groups.arg_utils import A, Arg, resolvable_fields
 from sglang.srt.arg_groups.model_override_base import register_model_override
 from sglang.srt.arg_groups.model_overrides import beam as beam_module
+from sglang.srt.arg_groups.model_overrides import nex_n3 as nex_n3_module
 from sglang.srt.arg_groups.model_overrides import qwen3_vl as qwen3_vl_module
 from sglang.srt.arg_groups.overrides import (
     _mla_backend_page_constraints,
@@ -319,6 +321,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "hicache_host_memory_mode",
                     "hicache_size",
                     "shared_experts_tp_size",
+                    "shortest_prefill_age_cap_s",
                 }
             ),
         )
@@ -528,7 +531,7 @@ class TestInkling2DataParallelism(_IsolatedPublish):
         from sglang.test.test_utils import published_topology
 
         config = SimpleNamespace(
-            text_config=SimpleNamespace(hidden_size=64, num_layer_visits=1),
+            text_config=SimpleNamespace(hidden_size=64, num_layer_steps=1),
             vision_config=SimpleNamespace(),
         )
         with (
@@ -818,63 +821,6 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             hf_config,
         )
 
-    def _nemotron_moe_args(self, model_config):
-        return SimpleNamespace(
-            quantization=None,
-            moe_runner_backend="auto",
-            moe_a2a_backend="none",
-            attention_backend=None,
-            enable_eplb=False,
-            ep_num_redundant_experts=0,
-            init_expert_location="trivial",
-            _model_config=model_config,
-        )
-
-    def _nemotron_h_omni_args(self, architecture, quant_algo, quantized_layers=None):
-        quantization_config = {"quant_algo": quant_algo}
-        if quantized_layers is not None:
-            quantization_config["quantized_layers"] = quantized_layers
-        outer_config = SimpleNamespace(
-            architectures=[architecture],
-            quantization_config=quantization_config,
-        )
-        model_config = SimpleNamespace(
-            quantization="modelopt",
-            hf_config=outer_config,
-            hf_text_config=SimpleNamespace(mlp_hidden_act="relu2"),
-        )
-        server_args = self._nemotron_moe_args(model_config)
-        return server_args, outer_config
-
-    def test_nemotron_h_modelopt_fp8_keeps_auto_moe_on_xpu(self):
-        hf_config = SimpleNamespace(
-            architectures=["NemotronHForCausalLM"],
-            mlp_hidden_act="relu2",
-        )
-        model_config = SimpleNamespace(
-            quantization="modelopt_fp8",
-            hf_config=hf_config,
-            hf_text_config=hf_config,
-        )
-        server_args = self._nemotron_moe_args(model_config)
-
-        # flashinfer_cutlass is CUDA-only; XPU keeps the auto MoE runner.
-        with override_platform(
-            is_xpu=True,
-            is_cuda=False,
-            is_hip=False,
-            is_sm100=False,
-            is_blackwell=False,
-        ):
-            self.assertEqual(
-                collect_model_override_declarations(
-                    "NemotronHForCausalLM",
-                    server_args,
-                    hf_config,
-                ),
-                [("_nemotron_h_overrides", {"quantization": "modelopt_fp8"})],
-            )
-
     # The mini config's two layers: one sliding-window layer, one full layer.
     _SWA_MIX = {
         "layer_types": ["sliding_attention", "full_attention"],
@@ -972,56 +918,6 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             attention_hook.handle_deterministic_inference(SimpleNamespace())
         self.assertIs(declared.get("disable_radix_cache"), True)
 
-    def test_deterministic_dsa_only_with_tilelang_on_gfx950(self):
-        """dsa is batch-invariant only with the TileLang prefill and decode kernels on
-        gfx950; every other dsa setup must still be refused."""
-        from sglang.srt.arg_groups.model_override_base import ResolvedView
-        from sglang.srt.arg_groups.overrides import _deterministic_attention_backend
-
-        cases = [
-            # (gfx950, index_kpool, dsa prefill, dsa decode, speculative, accepted)
-            (True, 4, "tilelang", "tilelang", None, True),
-            (False, 4, "tilelang", "tilelang", None, False),
-            (True, 1, "tilelang", "tilelang", None, False),  # no pooled indexer
-            (True, 4, "flashmla_sparse", "tilelang", None, False),
-            (True, 4, "tilelang", None, None, False),
-            (True, 4, "tilelang", "tilelang", "EAGLE", False),
-        ]
-        for gfx950, kpool, prefill, decode, spec, accepted in cases:
-            with (
-                self.subTest(
-                    gfx950=gfx950,
-                    kpool=kpool,
-                    prefill=prefill,
-                    decode=decode,
-                    spec=spec,
-                ),
-                patch(
-                    "sglang.srt.arg_groups.overrides.is_gfx95_supported",
-                    return_value=gfx950,
-                ),
-                patch(
-                    "sglang.srt.arg_groups.overrides._dsa_index_kpool",
-                    return_value=kpool,
-                ),
-            ):
-                view = ResolvedView(
-                    SimpleNamespace(
-                        enable_deterministic_inference=True,
-                        attention_backend="dsa",
-                        prefill_attention_backend=None,
-                        decode_attention_backend=None,
-                        dsa_prefill_backend=prefill,
-                        dsa_decode_backend=decode,
-                        speculative_algorithm=spec,
-                    )
-                )
-                if accepted:
-                    self.assertEqual(_deterministic_attention_backend(view), {})
-                else:
-                    with self.assertRaisesRegex(ValueError, "dsa"):
-                        _deterministic_attention_backend(view)
-
     def test_deterministic_dsa_cuda_requires_sgl_kernel_topk_and_flashmla(self):
         from sglang.srt.arg_groups.model_override_base import ResolvedView
         from sglang.srt.arg_groups.overrides import _deterministic_attention_backend
@@ -1117,62 +1013,6 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 )
                 with self.assertRaisesRegex(ValueError, field.replace("_", "-")):
                     _deterministic_attention_backend(view)
-
-    def test_deterministic_aiter_decode_only_on_gfx950(self):
-        """AITER decode attention is batch-invariant on gfx950: paged decode as is, MLA
-        decode with the backend's fixed split count, verified for the bf16 KV cache
-        without decode context parallelism. Its speculative verify path is not."""
-        from sglang.srt.arg_groups.model_override_base import ResolvedView
-        from sglang.srt.arg_groups.overrides import _deterministic_attention_backend
-
-        cases = [
-            # (gfx950, MLA model, prefill backend, speculative algorithm,
-            #  KV cache dtype, dcp size, accepted)
-            (True, False, "triton", None, "auto", 1, True),
-            (False, False, "triton", None, "auto", 1, False),
-            (True, False, "aiter", None, "auto", 1, True),
-            (True, False, "triton", "EAGLE", "auto", 1, False),
-            (True, True, "triton", None, "auto", 1, True),
-            (True, True, "triton", None, "bf16", 1, True),
-            (False, True, "triton", None, "auto", 1, False),
-            (True, True, "triton", "EAGLE", "auto", 1, False),
-            (True, True, "triton", None, "fp8_e4m3", 1, False),
-            (True, True, "triton", None, "auto", 2, False),
-        ]
-        for gfx950, mla, prefill, spec, kv_dtype, dcp, accepted in cases:
-            with (
-                self.subTest(
-                    gfx950=gfx950,
-                    mla=mla,
-                    prefill=prefill,
-                    spec=spec,
-                    kv_dtype=kv_dtype,
-                    dcp=dcp,
-                ),
-                patch(
-                    "sglang.srt.arg_groups.overrides.is_gfx95_supported",
-                    return_value=gfx950,
-                ),
-                patch(
-                    "sglang.srt.arg_groups.overrides.use_mla_backend", return_value=mla
-                ),
-            ):
-                view = ResolvedView(
-                    SimpleNamespace(
-                        enable_deterministic_inference=True,
-                        attention_backend="triton",
-                        prefill_attention_backend=prefill,
-                        decode_attention_backend="aiter",
-                        speculative_algorithm=spec,
-                        kv_cache_dtype=kv_dtype,
-                        dcp_size=dcp,
-                    )
-                )
-                if accepted:
-                    self.assertEqual(_deterministic_attention_backend(view), {})
-                else:
-                    with self.assertRaisesRegex(ValueError, "aiter decode"):
-                        _deterministic_attention_backend(view)
 
     def test_nemotron_diffusion_preserves_split_attention_backends(self):
         """Phase backends must survive resolution unless denoising would ignore them."""
@@ -1721,6 +1561,94 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             (self._publish(sa), self._leaf("attention_backend"))[1], "triton"
         )
 
+    def test_gpt_oss_sm120_defaults_to_fa4_only_with_a_bf16_kv_cache(self):
+        """FA4 on SM120 can't read an FP8 KV cache, so gpt-oss defaults to it only
+        for checkpoints where the runner resolves kv_cache_dtype "auto" to BF16."""
+        import torch
+
+        from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4Config
+        from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
+        from sglang.srt.mem_cache.kv_cache_dtype import configure_kv_cache_dtype
+
+        fp8_kv_checkpoint = {
+            "quant_method": "modelopt",
+            "quant_algo": "NVFP4",
+            "group_size": 16,
+            "kv_cache_scheme": {"type": "float", "num_bits": 8, "dynamic": False},
+        }
+        for config, quant_cls in (
+            ({"quant_method": "mxfp4"}, Mxfp4Config),
+            (fp8_kv_checkpoint, ModelOptFp4Config),
+        ):
+            _, kv_dtype = configure_kv_cache_dtype(
+                server_args_kv_cache_dtype="auto",
+                quant_config=quant_cls.from_config(config),
+                model_dtype=torch.bfloat16,
+                is_draft_worker=False,
+                is_dflash=False,
+                speculative_draft_attention_backend="",
+            )
+            args = SimpleNamespace(
+                dtype="auto",
+                kv_cache_dtype="auto",
+                moe_runner_backend="triton",
+                attention_backend=None,
+                prefill_attention_backend=None,
+                decode_attention_backend=None,
+                speculative_algorithm=None,
+                speculative_draft_attention_backend=None,
+                speculative_draft_kv_cache_dtype=None,
+            )
+            with (
+                self.subTest(quant_method=config["quant_method"]),
+                override_platform(is_sm100=False, is_sm90=False, is_sm120=True),
+            ):
+                declarations = collect_model_override_declarations(
+                    "GptOssForCausalLM",
+                    args,
+                    hf_config=SimpleNamespace(quantization_config=config),
+                )
+                declared = {k: v for _, d in declarations for k, v in d.items()}
+                self.assertEqual(
+                    declared["attention_backend"] == "fa4", kv_dtype == torch.bfloat16
+                )
+
+    def test_gpt_oss_sm120_drafts_fa4_cannot_serve_stay_on_triton(self):
+        """FA4 fails to start with a tree draft at page_size > 1 and with an FP8
+        draft KV cache. Only the tree draft moves the target to Triton too."""
+        for topk, draft_kv, expected in (
+            (1, None, ("fa4", None)),
+            (4, None, ("triton", None)),
+            (1, "fp8_e4m3", ("fa4", "triton")),
+        ):
+            args = SimpleNamespace(
+                dtype="auto",
+                kv_cache_dtype="bf16",
+                moe_runner_backend="triton",
+                attention_backend=None,
+                prefill_attention_backend=None,
+                decode_attention_backend=None,
+                speculative_algorithm="EAGLE3",
+                speculative_eagle_topk=topk,
+                speculative_draft_attention_backend=None,
+                speculative_draft_kv_cache_dtype=draft_kv,
+            )
+            with (
+                self.subTest(topk=topk, draft_kv=draft_kv),
+                override_platform(is_sm100=False, is_sm90=False, is_sm120=True),
+            ):
+                declarations = collect_model_override_declarations(
+                    "GptOssForCausalLM", args, hf_config=None
+                )
+                declared = {k: v for _, d in declarations for k, v in d.items()}
+                self.assertEqual(
+                    (
+                        declared["attention_backend"],
+                        declared.get("speculative_draft_attention_backend"),
+                    ),
+                    expected,
+                )
+
     def test_backend_page_size_preserves_dsa_target_with_trtllm_mha_draft(self):
         from sglang.srt.arg_groups import overrides as overrides_module
         from sglang.srt.arg_groups.model_override_base import ResolvedView
@@ -1767,9 +1695,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                             )
                             self.assertEqual(warn.call_count, 0 if preserve else 1)
 
-    def test_mamba_radix_cache_resolution_sail_paths(self):
-        """FlashMLA's page-64 snap is platform-independent; the FlashKDA
-        extra-buffer allowance is SAIL-only."""
+    def test_mamba_radix_cache_resolution_flashmla_paging(self):
         from sglang.srt import platforms
         from sglang.srt.arg_groups import overrides as overrides_module
         from sglang.srt.arg_groups.model_override_base import ResolvedView
@@ -1777,17 +1703,15 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             _mamba_radix_cache_resolution,
             supports_mamba_cache_extra_buffer,
         )
+        from sglang.srt.platforms.interface import SRTPlatform
 
         self.enterContext(
             patch.object(
                 overrides_module,
                 "get_platform",
-                return_value=SimpleNamespace(is_sail=False, is_xpu=False, is_hip=False),
+                return_value=SimpleNamespace(is_xpu=False, is_hip=False),
             )
         )
-        from sglang.srt.platforms.interface import SRTPlatform
-        from sglang.srt.platforms.sail import SailSRTPlatform
-
         self.enterContext(patch.object(platforms, "current_platform", SRTPlatform()))
         kimi_k3 = SimpleNamespace(
             architectures=["KimiK3ForConditionalGeneration"],
@@ -1815,8 +1739,8 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             )
 
         # FlashMLA decode means the cache is paged even though this pass still
-        # sees page_size 1; off SAIL the FlashKDA backend is not an extra-buffer
-        # backend, so the strategy still resolves to no_buffer.
+        # sees page_size 1; FlashKDA is not an extra-buffer backend on the base
+        # platform, so the strategy still resolves to no_buffer.
         self.assertFalse(
             supports_mamba_cache_extra_buffer(
                 SimpleNamespace(linear_attn_backend="flashkda"), kimi_k3
@@ -1826,42 +1750,12 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             _mamba_radix_cache_resolution(_view())["mamba_radix_cache_strategy"],
             "no_buffer",
         )
-        # The paging decision itself does not depend on the platform: the same
-        # FlashMLA decode view gets the extra buffer on the triton backend.
         self.assertEqual(
             _mamba_radix_cache_resolution(_view(linear_attn_backend="triton"))[
                 "mamba_radix_cache_strategy"
             ],
             "extra_buffer",
         )
-        # On SAIL both allowances apply: FlashKDA prefill still snapshot-writes
-        # tracked states through Triton, and the FlashMLA decode backend means
-        # real paging even though this pass still sees page_size 1.
-        with (
-            patch.object(
-                overrides_module,
-                "get_platform",
-                return_value=SimpleNamespace(is_sail=True, is_xpu=False),
-            ),
-            patch.object(platforms, "current_platform", SailSRTPlatform()),
-        ):
-            self.assertFalse(
-                supports_mamba_cache_extra_buffer(
-                    SimpleNamespace(linear_attn_backend="flashkda"),
-                    SimpleNamespace(
-                        architectures=["Qwen3_5MoeForConditionalGeneration"]
-                    ),
-                )
-            )
-            self.assertTrue(
-                supports_mamba_cache_extra_buffer(
-                    SimpleNamespace(linear_attn_backend="flashkda"), kimi_k3
-                )
-            )
-            self.assertEqual(
-                _mamba_radix_cache_resolution(_view())["mamba_radix_cache_strategy"],
-                "extra_buffer",
-            )
 
     def test_mamba_radix_cache_resolution_reads_registry_specs(self):
         """A spec registered by config predicate (archs=[]) drives the leaves
@@ -2030,35 +1924,6 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         self.assertEqual(len(conflicts), 2)
         self.assertIn("decode", conflicts[0])
         self.assertIn("prefill", conflicts[1])
-
-    def test_qwen4_qsa_page_size_for_npu_block_path(self):
-        args = ServerArgs(model_path="dummy", ple_offload_embedding=False)
-        for npu, budget, page_size in (
-            (True, 2048, 128),  # 512 blocks, supported by the NPU block path.
-            (True, 8192, 64),  # 2048 blocks, keep the token path.
-            (False, 2048, 64),
-        ):
-            config = SimpleNamespace(
-                num_experts=None,
-                indexer_n_heads=4,
-                indexer_kv_heads=1,
-                indexer_head_dim=128,
-                indexer_budget=budget,
-                indexer_compress_ratio=4,
-            )
-            with (
-                self.subTest(npu=npu, budget=budget),
-                override_platform(
-                    is_npu=npu, is_cuda=not npu, is_sm100=False, is_blackwell=False
-                ),
-            ):
-                declarations = collect_model_override_declarations(
-                    "Qwen4ExpForConditionalGeneration", args, config
-                )
-                overrides = {}
-                for _, fields in declarations:
-                    overrides.update(fields)
-                self.assertEqual(overrides["page_size"], page_size)
 
     def test_qwen4_defaults_fp4_kv_cache_on_blackwell(self):
         from sglang.srt.arg_groups.model_overrides.qwen4_exp import (
@@ -2241,6 +2106,10 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 return_value=True,
             ),
             patch(
+                "sglang.srt.batch_invariant_ops.flashinfer_support.has_flashinfer_bi_moe_quant",
+                return_value=True,
+            ),
+            patch(
                 "sglang.srt.batch_invariant_ops.flashinfer_support.flashinfer_bi_moe_bf16_sm_supported",
                 side_effect=lambda sm: sm in (100, 103, 107),
             ),
@@ -2355,14 +2224,17 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 )
                 self.assertEqual(self._resolved(sm101, "moe_runner_backend"), "triton")
 
-            # Checkpoint-owned quantization (server_args.quantization left None,
-            # e.g. MiMoV2 FP8 or compressed-tensors FP8) is NOT misclassified as
-            # BF16: it keeps its FP8 runner and rejects explicit
-            # flashinfer_batch_invariant.
+            # Under auto, 128x128 block FP8, MXFP8, and ModelOpt NVFP4 resolve to
+            # flashinfer_batch_invariant; static per-tensor FP8 / modelopt_fp8
+            # stay on deterministic Triton; MXFP4 keeps its configured runner;
+            # and all supported modes accept explicit flashinfer_batch_invariant.
             mimo_fp8_extra = {
                 **moe_extra,
                 "hybrid_layer_pattern": [1, 1],
-                "quantization_config": {"quant_method": "fp8"},
+                "quantization_config": {
+                    "quant_method": "fp8",
+                    "weight_block_size": [128, 128],
+                },
             }
             mimo_fp8_det = self._construct(
                 "MiMoV2ForCausalLM",
@@ -2372,10 +2244,195 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             )
             self.assertEqual(
                 self._resolved(mimo_fp8_det, "moe_runner_backend"),
-                "flashinfer_trtllm",
+                "flashinfer_batch_invariant",
             )
+            # Mixed FP8 + MXFP4-expert checkpoint (is_fp4_experts=True) stays on
+            # flashinfer_mxfp4 under auto and rejects explicit BI.
+            mimo_mixed_fp4_extra = {
+                **moe_extra,
+                "hybrid_layer_pattern": [1, 1],
+                "quantization_config": {
+                    "quant_method": "fp8",
+                    "store_dtype": "mxfp4",
+                },
+            }
+            mimo_mixed_det = self._construct(
+                "MiMoV2ForCausalLM",
+                "qwen3_moe",
+                config_extra=mimo_mixed_fp4_extra,
+                enable_deterministic_inference=True,
+            )
+            self.assertEqual(
+                self._resolved(mimo_mixed_det, "moe_runner_backend"),
+                "flashinfer_mxfp4",
+            )
+            with self.assertRaisesRegex(ValueError, "MXFP4-packed routed experts"):
+                self._construct(
+                    "MiMoV2ForCausalLM",
+                    "qwen3_moe",
+                    config_extra=mimo_mixed_fp4_extra,
+                    enable_deterministic_inference=True,
+                    moe_runner_backend="flashinfer_batch_invariant",
+                )
+
+            for quant_name in ("mxfp8", "modelopt_fp4"):
+                q_det = self._construct(
+                    "Qwen3MoeForCausalLM",
+                    "qwen3_moe",
+                    config_extra=moe_extra,
+                    quantization=quant_name,
+                    enable_deterministic_inference=True,
+                )
+                self.assertEqual(
+                    self._resolved(q_det, "moe_runner_backend"),
+                    "flashinfer_batch_invariant",
+                    quant_name,
+                )
+            # 128x128 block FP8 whose TP shard splits 128-wide blocks (e.g.
+            # moe_intermediate_size=1536 at tp_size=8 -> shard=192) stays on
+            # Triton under auto, while 128-aligned tp_size=4 (shard=384) uses BI.
+            blk_fp8_1536 = {
+                **moe_extra,
+                "moe_intermediate_size": 1536,
+                "quantization_config": {
+                    "quant_method": "fp8",
+                    "weight_block_size": [128, 128],
+                },
+            }
+            tp4_aligned = self._construct(
+                "Qwen3MoeForCausalLM",
+                "qwen3_moe",
+                config_extra=blk_fp8_1536,
+                tp_size=4,
+                enable_deterministic_inference=True,
+            )
+            self.assertEqual(
+                self._resolved(tp4_aligned, "moe_runner_backend"),
+                "flashinfer_batch_invariant",
+            )
+            tp8_unaligned = self._construct(
+                "Qwen3MoeForCausalLM",
+                "qwen3_moe",
+                config_extra=blk_fp8_1536,
+                tp_size=8,
+                enable_deterministic_inference=True,
+            )
+            self.assertEqual(
+                self._resolved(tp8_unaligned, "moe_runner_backend"), "triton"
+            )
+            glm4_tp8_unaligned = self._construct(
+                "Glm4MoeForCausalLM",
+                "qwen3_moe",
+                config_extra=blk_fp8_1536,
+                tp_size=8,
+                enable_deterministic_inference=True,
+            )
+            self.assertNotEqual(
+                self._resolved(glm4_tp8_unaligned, "moe_runner_backend"),
+                "flashinfer_batch_invariant",
+            )
+
+            # Per-tensor static FP8 and modelopt_fp8 resolve auto -> triton, and
+            # accept explicit flashinfer_batch_invariant.
+            pt_fp8_extra = {
+                **moe_extra,
+                "quantization_config": {
+                    "quant_method": "fp8",
+                    "activation_scheme": "static",
+                },
+            }
+            pt_fp8_auto = self._construct(
+                "Qwen3MoeForCausalLM",
+                "qwen3_moe",
+                config_extra=pt_fp8_extra,
+                enable_deterministic_inference=True,
+            )
+            self.assertEqual(
+                self._resolved(pt_fp8_auto, "moe_runner_backend"), "triton"
+            )
+            modelopt_fp8_auto = self._construct(
+                "Qwen3MoeForCausalLM",
+                "qwen3_moe",
+                config_extra=moe_extra,
+                quantization="modelopt_fp8",
+                enable_deterministic_inference=True,
+            )
+            self.assertEqual(
+                self._resolved(modelopt_fp8_auto, "moe_runner_backend"), "auto"
+            )
+            from sglang.srt.layers.quantization import QUANTIZATION_METHODS
+            from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
+
+            with patch.dict(QUANTIZATION_METHODS, {"mxfp4": Mxfp4Config}):
+                for quant_name in ("modelopt_fp8", "mxfp4"):
+                    q_exp = self._construct(
+                        "Qwen3MoeForCausalLM",
+                        "qwen3_moe",
+                        config_extra=moe_extra,
+                        quantization=quant_name,
+                        enable_deterministic_inference=True,
+                        moe_runner_backend="flashinfer_batch_invariant",
+                    )
+                    self.assertEqual(
+                        self._resolved(q_exp, "moe_runner_backend"),
+                        "flashinfer_batch_invariant",
+                        quant_name,
+                    )
+            # Fused compressed-tensors mxfp4-pack-quantized (e.g. Kimi-K3) delegates
+            # to Mxfp4MoEMethod, so explicit flashinfer_batch_invariant is accepted.
+            ct_mxfp4_extra = {
+                **moe_extra,
+                "quantization_config": {
+                    "quant_method": "compressed-tensors",
+                    "format": "mxfp4-pack-quantized",
+                    "config_groups": {
+                        "group_0": {
+                            "format": "mxfp4-pack-quantized",
+                            "targets": ["Linear"],
+                            "weights": {"num_bits": 4, "type": "float"},
+                        }
+                    },
+                },
+            }
+            ct_mxfp4_exp = self._construct(
+                "Qwen3MoeForCausalLM",
+                "qwen3_moe",
+                config_extra=ct_mxfp4_extra,
+                enable_deterministic_inference=True,
+                moe_runner_backend="flashinfer_batch_invariant",
+            )
+            self.assertEqual(
+                self._resolved(ct_mxfp4_exp, "moe_runner_backend"),
+                "flashinfer_batch_invariant",
+            )
+            fp8_fp16 = self._construct(
+                "Qwen3MoeForCausalLM",
+                "qwen3_moe",
+                config_extra=moe_extra,
+                dtype="float16",
+                quantization="mxfp8",
+                enable_deterministic_inference=True,
+            )
+            self.assertNotEqual(
+                self._resolved(fp8_fp16, "moe_runner_backend"),
+                "flashinfer_batch_invariant",
+            )
+            with patch(
+                "sglang.srt.batch_invariant_ops.flashinfer_support.has_flashinfer_bi_moe_quant",
+                return_value=False,
+            ):
+                mxfp8_077 = self._construct(
+                    "Qwen3MoeForCausalLM",
+                    "qwen3_moe",
+                    config_extra=moe_extra,
+                    quantization="mxfp8",
+                    enable_deterministic_inference=True,
+                )
+                self.assertEqual(
+                    self._resolved(mxfp8_077, "moe_runner_backend"), "flashinfer_trtllm"
+                )
             ct_fp8_extra = {**moe_extra, "quantization_config": self._FP8_QUANT}
-            with self.assertRaisesRegex(ValueError, "unquantized bfloat16 MoE only"):
+            with self.assertRaisesRegex(ValueError, "supports quantization in"):
                 self._construct(
                     "Qwen3MoeForCausalLM",
                     "qwen3_moe",
@@ -2434,9 +2491,9 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 (
                     {
                         "enable_deterministic_inference": True,
-                        "quantization": "fp8",
+                        "quantization": "awq",
                     },
-                    "unquantized bfloat16 MoE only",
+                    "supports quantization in",
                 ),
                 (
                     {
@@ -2617,6 +2674,38 @@ class TestSm100DefaultAttnBackendHeadDims(CustomTestCase):
 
     def test_asymmetric_kv_still_uses_fa4(self):
         self.assertEqual(self._default(_sm100_head_dim_model_config(192, 128)), "fa4")
+
+
+class TestUnlimitedOCRAscendOverrides(CustomTestCase):
+    def test_npu_declarations_pass_publish_gate_without_mutating_inputs(self):
+        from sglang.srt.arg_groups.model_overrides import unlimited_ocr
+        from sglang.srt.server_args import ServerArgs
+
+        args = ServerArgs(model_path="dummy")
+        hf_config = SimpleNamespace(architectures=["UnlimitedOCRForCausalLM"])
+        for is_npu in (False, True):
+            with (
+                self.subTest(is_npu=is_npu),
+                patch.object(
+                    unlimited_ocr,
+                    "get_platform",
+                    return_value=SimpleNamespace(is_npu=is_npu),
+                ),
+            ):
+                declarations = collect_model_override_declarations(
+                    "UnlimitedOCRForCausalLM", args, hf_config
+                )
+                # Returning a computed graph config here previously rejected
+                # every startup before the model could load its weights.
+                validate_declarations(args, declarations)
+                updates = dict(
+                    field
+                    for _, declaration in declarations
+                    for field in declaration.items()
+                )
+                self.assertEqual(updates, {})
+        self.assertFalse(args.disable_hybrid_swa_memory)
+        self.assertFalse(args.disable_radix_cache)
 
 
 class TestStep5Overrides(CustomTestCase):
@@ -3023,28 +3112,6 @@ class TestNemotronDecisionStartup(CustomTestCase):
     def _decision_overrides(self, args, config):
         return collect_model_override_declarations("NemotronForDecision", args, config)
 
-    def test_rocm_is_rejected_before_causal_attention_can_run(self):
-        config, args = self._decision_inputs()
-        for is_hip in (False, True):
-            with patch(
-                "sglang.srt.arg_groups.model_overrides.nemotron_decision.get_platform",
-                return_value=SimpleNamespace(is_hip=is_hip),
-            ):
-                if is_hip:
-                    with self.assertRaisesRegex(ValueError, "not supported on ROCm"):
-                        self._decision_overrides(args, config)
-                else:
-                    self.assertEqual(
-                        self._decision_overrides(args, config),
-                        [],
-                    )
-                self.assertEqual(
-                    collect_model_override_declarations(
-                        "Ministral3ForCausalLM", args, config
-                    ),
-                    [],
-                )
-
     def test_registered_guard_accepts_both_supported_attention_layouts(self):
         config = SimpleNamespace(
             is_causal=False,
@@ -3268,38 +3335,6 @@ class TestNemotronDecisionStartup(CustomTestCase):
                     self.assertFalse(is_cp_enabled())
 
 
-class TestNemotron35RerankerPlatformOverride(CustomTestCase):
-    def test_rocm_guard_is_registered_and_scoped_to_the_supported_layout(self):
-        """Reject ROCm instead of silently returning causal reranker scores."""
-        from transformers import Mistral3Config
-
-        config = Mistral3Config(
-            architectures=["Mistral3ForSequenceClassification"],
-            text_config={
-                "model_type": "ministral3",
-                "is_causal": False,
-                "pooling": "avg",
-            },
-            vision_config={"model_type": "pixtral"},
-            is_causal=False,
-            pooling="avg",
-            num_labels=1,
-        )
-        args = SimpleNamespace()
-        architecture = "Mistral3ForSequenceClassification"
-        with override_platform(is_cuda=True, is_hip=False):
-            self.assertEqual(
-                collect_model_override_declarations(architecture, args, config), []
-            )
-        with override_platform(is_cuda=False, is_hip=True):
-            with self.assertRaisesRegex(ValueError, "not supported on ROCm"):
-                collect_model_override_declarations(architecture, args, config)
-            config.pooling = "last"
-            self.assertEqual(
-                collect_model_override_declarations(architecture, args, config), []
-            )
-
-
 class TestBeamMoeRunnerDefaults(CustomTestCase):
     @staticmethod
     def _overrides(
@@ -3391,6 +3426,62 @@ class TestBeamMoeRunnerDefaults(CustomTestCase):
         self.assertEqual(overrides["attention_backend"], "trtllm_mha")
 
 
+class TestDeepseekV4HybridNvfp4MoeRunner(CustomTestCase):
+    def _overrides(self, arch, *, hybrid=True, moe_runner_backend="auto"):
+        from sglang.srt.arg_groups.model_overrides.deepseek_v4 import (
+            _deepseek_v4_overrides,
+        )
+
+        server_args = SimpleNamespace(
+            device="cpu" if arch == "cpu" else "cuda",
+            swa_full_tokens_ratio=0.5,
+            mm_enable_dp_encoder=None,
+            moe_a2a_backend="none",
+            moe_runner_backend=moe_runner_backend,
+            _model_config=SimpleNamespace(
+                is_fp4_experts=True,
+                nvfp4_moe_meta={"group_size": 16} if hybrid else None,
+            ),
+        )
+        hf_config = SimpleNamespace(architectures=["DeepseekV4ForCausalLM"])
+        with (
+            envs.SGLANG_DSV4_FP4_DEQUANT.override(False),
+            override_platform(
+                is_cuda=arch != "hip",
+                is_hip=arch == "hip",
+                is_sm90=arch == "sm90",
+                is_sm100=arch in ("sm100", "sm103"),
+                is_sm110=arch == "sm110",
+                is_sm120=arch in ("sm120", "sm121"),
+            ),
+        ):
+            return _deepseek_v4_overrides(server_args, hf_config)
+
+    def test_hybrid_runner_follows_the_architecture(self):
+        for arch, runner in (
+            ("sm90", "flashinfer_cutlass"),
+            ("sm100", "flashinfer_trtllm_routed"),
+            ("sm103", "flashinfer_trtllm_routed"),
+            ("sm110", "flashinfer_cutlass"),
+            ("sm120", "flashinfer_cutlass"),
+            ("sm121", "flashinfer_cutlass"),
+            ("hip", "flashinfer_trtllm_routed"),
+            ("cpu", "flashinfer_trtllm_routed"),
+        ):
+            with self.subTest(arch=arch):
+                self.assertEqual(self._overrides(arch)["moe_runner_backend"], runner)
+
+    def test_sm90_mxfp4_keeps_its_own_runner(self):
+        overrides = self._overrides("sm90", hybrid=False)
+        self.assertEqual(overrides["moe_runner_backend"], "flashinfer_mxfp4")
+
+    def test_explicit_backend_is_respected(self):
+        for arch in ("sm90", "sm120"):
+            with self.subTest(arch=arch):
+                overrides = self._overrides(arch, moe_runner_backend="marlin")
+                self.assertNotIn("moe_runner_backend", overrides)
+
+
 class TestErgoServingBundle(CustomTestCase):
     def test_defaults_and_explicit_overrides(self):
         from sglang.srt.server_args import ServerArgs
@@ -3451,46 +3542,6 @@ class TestErgoServingBundle(CustomTestCase):
         self.assertEqual(resolution_result(sa, "moe_a2a_backend"), "none")
 
 
-class TestErgoRocmGuards(CustomTestCase):
-    """Unsupported Ergo configs on ROCm must fail while the arguments resolve, before any weight loads."""
-
-    @staticmethod
-    def _declare(ckpt_quant="mxfp4", ckpt_dtype="bfloat16", gfx95=True, **server_args):
-        hf_config = SimpleNamespace(
-            quantization_config={"quant_method": ckpt_quant}, torch_dtype=ckpt_dtype
-        )
-        target = "sglang.srt.arg_groups.model_overrides.ergo.get_tokenizer"
-        with patch(target, return_value=SimpleNamespace(control_protocol=None)):
-            sa = ServerArgs(model_path="dummy", **server_args)
-            sa.resolve_once()
-            with override_platform(is_hip=True, is_gfx95=gfx95):
-                decls = collect_model_override_declarations(
-                    "ErgoForCausalLM", sa, hf_config
-                )
-        sa._resolved_overrides.extend(decls)
-        return sa
-
-    def test_bfloat16_mxfp4_runs_on_aiter(self):
-        for dtype in ("auto", "bfloat16"):
-            with self.subTest(dtype=dtype):
-                sa = self._declare(dtype=dtype)
-                self.assertEqual(resolution_result(sa, "moe_runner_backend"), "aiter")
-
-    def test_other_dtypes_are_rejected(self):
-        # --dtype float16, and --dtype auto on a float16 checkpoint.
-        for kw in ({"dtype": "float16"}, {"ckpt_dtype": "float16"}):
-            with self.subTest(**kw), self.assertRaisesRegex(ValueError, "bfloat16"):
-                self._declare(**kw)
-
-    def test_only_the_mxfp4_checkpoint_on_gfx950(self):
-        cases = [{"ckpt_quant": "fp8"}, {"ckpt_quant": "fp8", "quantization": "mxfp4"}]
-        for kw in cases:
-            with self.subTest(**kw), self.assertRaisesRegex(ValueError, "MXFP4"):
-                self._declare(**kw)
-        with self.assertRaisesRegex(ValueError, "gfx950"):
-            self._declare(gfx95=False)
-
-
 class TestJinaOCRDtypeGuard(CustomTestCase):
     def test_dtype_and_parallelism(self):
         from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config
@@ -3514,6 +3565,103 @@ class TestJinaOCRDtypeGuard(CustomTestCase):
                 declare(device="cuda")
         with self.assertRaisesRegex(ValueError, "DP attention"):
             declare(attn_dp_size=2)
+
+
+class TestNexN3ModelOverrides(CustomTestCase):
+    def _run_overrides(self, *, bundled_dspark=False, **overrides):
+        args = ServerArgs(
+            model_path="dummy",
+            device="cuda",
+            **{"tp_size": 8, "moe_a2a_backend": "none", **overrides},
+        )
+        text_config = SimpleNamespace(
+            n_dense_layers=3, dspark_block_size=8 if bundled_dspark else None
+        )
+        args._model_config = SimpleNamespace(hf_text_config=text_config)
+        with override_platform(is_cuda=True, is_hip=False):
+            return nex_n3_module._nex_n3_overrides(args, text_config)
+
+    def test_dense_ffn_is_replicated_only_at_attention_tp_1(self):
+        """Dense FFN layers run per rank when attention DP or a MoE all-to-all keeps
+        each rank on its own rows; a wider attention TP is left for the model build
+        to report."""
+        for kwargs, expected in (
+            (dict(attn_dp_size=8), {"moe_dense_tp_size": 1}),
+            (dict(tp_size=1, moe_a2a_backend="deepep"), {"moe_dense_tp_size": 1}),
+            (dict(attn_dp_size=2, moe_a2a_backend="deepep"), {}),
+            (dict(attn_dp_size=8, moe_dense_tp_size=8), {}),
+        ):
+            with self.subTest(kwargs=kwargs):
+                self.assertEqual(self._run_overrides(**kwargs), expected)
+
+    def test_speculative_decoding_needs_a_matching_draft(self):
+        """Only DSPARK may omit the draft path, and only on a checkpoint bundling its
+        own head, which is no NextN draft."""
+        for kwargs in (
+            dict(speculative_algorithm="DSPARK"),
+            dict(speculative_algorithm="NEXTN", bundled_dspark=True),
+        ):
+            with (
+                self.subTest(kwargs=kwargs),
+                self.assertRaisesRegex(ValueError, "draft layers"),
+            ):
+                self._run_overrides(**kwargs)
+        self._run_overrides(speculative_algorithm="DSPARK", bundled_dspark=True)
+
+
+class TestDeepSeekV4Bf16CacheValidation(CustomTestCase):
+    """BF16 main-KV and index-K rows have their own kernels, so a feature that reads,
+    writes or ships the FP8 rows must be refused at startup."""
+
+    def _validate(self, *, arch="NexN3ForCausalLM", **overrides):
+        replay = overrides.pop("_resolved_overrides", [])
+        args = ServerArgs(
+            model_path=overrides.pop("model_path", "/models/nex-n3"),
+            device="cuda",
+            kv_cache_dtype=overrides.pop("kv_cache_dtype", "fp8_e4m3"),
+            dsv4_attn_backend="flashmla",
+            **overrides,
+        )
+        args._resolved_overrides = replay
+        args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=[arch])
+        )
+        with override_platform(is_cuda=True, is_sm120=False):
+            deepseek_v4_hook.validate_deepseek_v4_bf16_cache(args)
+
+    def test_bf16_rows_are_served_for_nex_n3_only(self):
+        v4 = dict(arch="DeepseekV4ForCausalLM", kv_cache_dtype="bfloat16")
+        self._validate(kv_cache_dtype="bfloat16", enable_bf16_indexer=True)
+        # Other architectures keep their own BF16 pools, and an instance connector
+        # has no hf_config to judge.
+        self._validate(arch="LlamaForCausalLM", kv_cache_dtype="bfloat16")
+        self._validate(model_path="instance://127.0.0.1:8000", **v4)
+        with self.assertRaisesRegex(ValueError, "DeepseekV4ForCausalLM"):
+            self._validate(**v4)
+
+    def test_refuses_readers_of_the_fp8_rows(self):
+        shared = (
+            ("speculative decoding", dict(speculative_algorithm="NEXTN")),
+            ("PD disaggregation", dict(disaggregation_mode="prefill")),
+            ("HiCache", dict(enable_hierarchical_cache=True)),
+            ("LMCache", dict(enable_lmcache=True)),
+            ("context parallel", dict(dcp_size=2)),
+        )
+        # A replay that resolution turned on is a declaration, not a record field.
+        replay = [("resolution", {"enable_decoder_swa_bounded_replay": True})]
+        for option, refused in (
+            (
+                dict(kv_cache_dtype="bfloat16"),
+                (*shared, ("SWA bounded replay", dict(_resolved_overrides=replay))),
+            ),
+            (dict(enable_bf16_indexer=True), shared),
+        ):
+            for feature, kwargs in refused:
+                with (
+                    self.subTest(option=option, feature=feature),
+                    self.assertRaisesRegex(ValueError, feature),
+                ):
+                    self._validate(**option, **kwargs)
 
 
 if __name__ == "__main__":

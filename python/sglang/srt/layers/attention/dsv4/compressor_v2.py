@@ -11,8 +11,10 @@ from sglang.kernels.ops.attention.dsv4 import (
     compress_forward,
     compress_norm_rope_store,
 )
+from sglang.kernels.ops.attention.dsv4.compress import compress_forward_bf16in
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsv4.hip_attn_block import keeps_bf16_kv_score
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.deepseek_v4_backend import DSV4Metadata
@@ -85,6 +87,7 @@ class CompressorBackendMixin:
         kv_layout: KVLayout = KVLayout.V4,
         fp8_2buff: bool = False,
         kv_cache_rope: Optional[torch.Tensor] = None,
+        bf16_kv_score: bool = False,
     ) -> None:
         assert compress_ratio == 4 or compress_ratio == 128
         assert rotate == is_indexer == (head_dim == 128)
@@ -109,16 +112,38 @@ class CompressorBackendMixin:
             compress_out = kv_score_input.new_empty(
                 (plan[1].shape[0], head_dim), dtype=torch.bfloat16
             )
-        kv_compressed = compress_forward(
-            kv_score_buffer=kv_score_buffer,
-            kv_score_input=kv_score_input,
-            ape=ape.view(-1, head_dim),
-            plan=plan,
-            compress_ratio=compress_ratio,
-            head_dim=head_dim,
-            out=compress_out,
-            is_online=is_online,
-        )
+        if bf16_kv_score and kv_score_input.dtype == torch.bfloat16:
+            # only the fp32-buffer, fp32-ape compress kernels take a bf16 kv_score
+            bf16_kv_score = (
+                not is_online
+                and kv_score_buffer.dtype == torch.float32
+                and ape.dtype == torch.float32
+            )
+            if not bf16_kv_score:
+                kv_score_input = kv_score_input.float()
+        else:
+            bf16_kv_score = False
+        if bf16_kv_score:
+            kv_compressed = compress_forward_bf16in(
+                kv_score_buffer=kv_score_buffer,
+                kv_score_input=kv_score_input,
+                ape=ape.view(-1, head_dim),
+                plan=plan,
+                compress_ratio=compress_ratio,
+                head_dim=head_dim,
+                out=compress_out,
+            )
+        else:
+            kv_compressed = compress_forward(
+                kv_score_buffer=kv_score_buffer,
+                kv_score_input=kv_score_input,
+                ape=ape.view(-1, head_dim),
+                plan=plan,
+                compress_ratio=compress_ratio,
+                head_dim=head_dim,
+                out=compress_out,
+                is_online=is_online,
+            )
 
         # The AITER FP4 writer takes BF16; the compressor mirrors its FP32 norm
         # weight so the conversion stays out of the per-layer forward.
@@ -164,7 +189,17 @@ class CompressorBackendMixin:
 
         token_to_kv_pool = self.token_to_kv_pool
         token_to_kv_pool = cast("DeepSeekV4TokenToKVPool", token_to_kv_pool)
-        kv_score_input = compressor.compute_kv_score(x, forward_batch)
+        # gfx950 attention block: the compress kernel widens a bf16 kv_score on load;
+        # the uniform-fp8, online-compress and online-C128-MTP consumers keep fp32
+        bf16_kv_score = (
+            keeps_bf16_kv_score(compressor)
+            and not token_to_kv_pool.uniform_fp8
+            and not _use_online_compress(128)
+            and getattr(self, "online_c128_mtp", None) is None
+        )
+        kv_score_input = compressor.compute_kv_score(
+            x, forward_batch, keep_bf16=bf16_kv_score
+        )
 
         state_pool = compressor.get_state_pool(self)
         from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
@@ -205,6 +240,8 @@ class CompressorBackendMixin:
                 kv_scale_cache = token_to_kv_pool.get_index_k_fp4_scale_buffer(layer_id)
             else:
                 kv_cache = token_to_kv_pool.get_index_k_with_scale_buffer(layer_id)
+                # BF16 indexer: unpadded 128-value BF16 rows in the c4 index-K pool.
+                bf16_store = token_to_kv_pool.use_bf16_indexer
         elif is_unified_kv_triton():
             kv_cache = token_to_kv_pool.get_unified_kv(layer_id)
             page_size = 1
@@ -224,6 +261,8 @@ class CompressorBackendMixin:
             page_size = token_to_kv_pool.get_extra_key_page_size(layer_id)
             # The pool's page format (V4, or the V4.1 fp8 / fp4 layouts).
             kv_layout = token_to_kv_pool.get_extra_key_layout(layer_id)
+            # BF16 main KV: whole-head BF16 rows in the paged c4 / c128 pool.
+            bf16_store = token_to_kv_pool.main_kv_bf16
             if hasattr(compress_kv_pool, "translate_loc_to_hisparse_device"):
                 out_loc = compress_kv_pool._translate_loc_to_hisparse_device(out_loc)
         self._forward_compress_all_in_one(
@@ -250,6 +289,7 @@ class CompressorBackendMixin:
             kv_cache_rope=(
                 None if kv_cache_rope is None else kv_cache_rope.view(dtype=torch.uint8)
             ),
+            bf16_kv_score=bf16_kv_score,
         )
         online_c128_mtp = getattr(self, "online_c128_mtp", None)
         if online_c128_mtp is not None:

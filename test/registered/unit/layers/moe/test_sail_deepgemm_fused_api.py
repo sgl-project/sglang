@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
@@ -26,7 +26,7 @@ from sglang.srt.hardware_backend.sail.deep_gemm.kernel_types import (
 )
 from sglang.srt.layers.deep_gemm_wrapper import compile_utils
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_ppu_ci(est_time=5, suite="extra-test-1-gpu-ppu")
 
 
 def _patch_sail_runner(stack, runner_module, ep_module):
@@ -1550,6 +1550,7 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
 
     @classmethod
     def _patch_tp_int8_moe(cls, stack, *, gate_up, quant, counts, experts, inverse):
+        from sglang.kernels.ops import activation as act_ops
         from sglang.srt.environ import envs
         from sglang.srt.hardware_backend.sail.moe import deepgemm_moe as tp
 
@@ -1583,6 +1584,7 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
             ("grouped_gemm_nt_i8i8bf16_nopad", nopad),
             ("per_token_quant_int8", wrapped_quant),
             ("silu_and_mul_post_per_token_quant_int8", standin_fused),
+            ("silu_and_mul", act_ops._SILU_AND_MUL.forward_native),
             ("situ_and_mul", cls._fake_situ),
             (
                 "swiglu_no_interleaved_with_alpha_and_limit",
@@ -1696,7 +1698,12 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
                         lambda: SimpleNamespace(is_megamoe=lambda: False),
                     ),
                     (ep_mod, "dispose_tensor", lambda x: None),
-                    (ep_mod, "_legacy_silu_and_mul", act_ops.silu_and_mul),
+                    # These fixtures use CPU tensors even on a PPU test host.
+                    (
+                        ep_mod,
+                        "_legacy_silu_and_mul",
+                        act_ops._SILU_AND_MUL.forward_native,
+                    ),
                     (
                         sail_entrypoint,
                         "grouped_gemm_nt_i8i8bf16_nopad",

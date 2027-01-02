@@ -77,8 +77,8 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
             decode_offload_manager=None,
             metrics_collector=None,
             metrics_reporter=MagicMock(),
-            draft_worker=None,
-            model_worker=MagicMock(),
+            tp_worker=MagicMock(),
+            spec_worker=None,
             logprob_result_processor=None,
             output_streamer=MagicMock(),
             beam_coordinator=MagicMock(),
@@ -215,7 +215,7 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
                 weight_update_runners=lambda: [("target", target)],
                 deserialize_own_rank=lambda payloads: [],
             ),
-            draft_worker=(
+            spec_worker=(
                 None
                 if draft is None
                 else SimpleNamespace(
@@ -276,14 +276,9 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
         self.assertEqual(self.recorded, ["v2"])
 
 
-class TestDraftWeightCopiesRefresh(_WeightUpdaterManagerTestBase):
-    """Every path that can write weights lets the draft re-copy derived weights
-    (a DFlash2 draft's hot lm_head rows), failed writes included."""
-
-    def _with_refresh(self, runner, *, session):
-        manager = self._manager(runner, _runner(), session=session)
-        manager.draft_worker.refresh_weight_copies = Mock()
-        return manager, manager.draft_worker.refresh_weight_copies
+class TestDerivedDraftWeightDirectWrite(_WeightUpdaterManagerTestBase):
+    """Derived draft weights (such as a DFlash2 draft's hot lm_head rows)
+    cannot be updated draft-only via direct writes."""
 
     def test_draft_only_direct_write_of_a_derived_weight_is_rejected(self):
         """A direct write the draft derives from the target is dropped and later
@@ -307,10 +302,6 @@ class TestDraftWeightCopiesRefresh(_WeightUpdaterManagerTestBase):
         self.assertIsNone(
             manager._derived_copy_write_error(runners, named, None, "draft")
         )
-
-    def test_stage_without_a_draft_skips_the_refresh(self):
-        manager = self._manager(_runner(), session=False)
-        self.assertTrue(manager.update_weights_from_disk(_request()).success)
 
 
 class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):

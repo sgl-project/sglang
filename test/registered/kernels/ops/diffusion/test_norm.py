@@ -290,6 +290,45 @@ def test_native_bf16_rmsnorm_rejects_unsupported_inputs(on_host):
         )
 
 
+def _fp64_rmsnorm(x, weight):
+    x = x.double()
+    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + EPS) * weight.double()
+
+
+def _rms_error(actual, reference):
+    return (actual.double() - reference).pow(2).mean().sqrt().item()
+
+
+def test_rmsnorm_fp32_math_is_closer_to_fp64_than_the_eager_chain():
+    # lossless admission: no less accurate than F.rms_norm + BF16 modulation
+    shape = batch, _, dim = (2, 257, 4608)
+    x = (torch.randn(shape, device=DEVICE) * 3).bfloat16()
+    weight = (1 + 0.2 * torch.randn(dim, device=DEVICE)).bfloat16()
+    weight2 = (1 + 0.2 * torch.randn(dim, device=DEVICE)).bfloat16()
+    scale = (0.3 * torch.randn(batch, 1, dim, device=DEVICE)).bfloat16()
+    gate = torch.randn(batch, 1, dim, device=DEVICE).bfloat16()
+    residual = (torch.randn(shape, device=DEVICE) * 5).bfloat16()
+
+    reference = _fp64_rmsnorm(x, weight) * (1 + scale.double())
+    eager = F.rms_norm(x, (dim,), weight, EPS) * (1 + scale)
+    fused = rmsnorm_scale(x, weight, scale, EPS, fp32_math=True)
+    assert _rms_error(fused, reference) <= _rms_error(eager, reference)
+
+    reference = residual.double() + torch.tanh(gate.double()) * _fp64_rmsnorm(x, weight)
+    eager = residual + torch.tanh(gate) * F.rms_norm(x, (dim,), weight, EPS)
+    y, z = rmsnorm_tanh_residual(
+        x, gate, residual, weight, EPS, weight2, scale, fp32_math=True
+    )
+    assert _rms_error(y, reference) <= _rms_error(eager, reference)
+    assert torch.equal(
+        y, rmsnorm_tanh_residual(x, gate, residual, weight, EPS, fp32_math=True)
+    )
+    # the next norm reads the stored BF16 residual stream, as the reference does
+    reference = _fp64_rmsnorm(y, weight2) * (1 + scale.double())
+    eager = F.rms_norm(y, (dim,), weight2, EPS) * (1 + scale)
+    assert _rms_error(z, reference) <= _rms_error(eager, reference)
+
+
 # ---------------------------------------------------------------------------
 # Wan VAE channels_last_3d RMSNorm + SiLU
 # ---------------------------------------------------------------------------

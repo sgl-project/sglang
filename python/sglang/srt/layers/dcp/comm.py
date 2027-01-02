@@ -16,12 +16,13 @@
 
 The two LSE-merge variants kept separate (bodies are backend-forced, see
 PR #25090 vs #14194):
-  - cp_lse_ag_out_rs_mha: torch / natural-log logsumexp / all-reduce + head slice
+  - cp_lse_ag_out_rs_mha: torch / selectable LSE log base / all-reduce + head slice
   - cp_lse_ag_out_rs_mla: Triton (log2/exp2) correction / reduce-scatter
 """
 
 import itertools
 import logging
+import math
 from typing import Optional
 
 import torch
@@ -68,14 +69,19 @@ def cp_lse_ag_out_rs_mha(
     cp_attn_lse: torch.Tensor,
     cp_group: GroupCoordinator,
     return_lse: bool = False,
+    is_lse_base_on_e: bool = True,
 ):
     if cp_group.world_size == 1:
         return (cp_attn_out, cp_attn_lse) if return_lse else cp_attn_out
 
     cp_attn_lse = cp_attn_lse.contiguous()
     lses = _ag_lse(cp_attn_lse, cp_group)
-    global_lse = torch.logsumexp(lses, dim=0)
-    scale = torch.exp(cp_attn_lse - global_lse).unsqueeze(-1)
+    if is_lse_base_on_e:
+        global_lse = torch.logsumexp(lses, dim=0)
+        scale = torch.exp(cp_attn_lse - global_lse).unsqueeze(-1)
+    else:
+        global_lse = torch.logsumexp(lses * math.log(2.0), dim=0) * math.log2(math.e)
+        scale = torch.exp2(cp_attn_lse - global_lse).unsqueeze(-1)
     scale = torch.nan_to_num(scale, nan=0.0, posinf=0.0, neginf=0.0)
 
     out = cp_attn_out.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
@@ -592,6 +598,11 @@ def init_dcp_push_combine(cp_group: "GroupCoordinator", num_heads: int) -> None:
         world_size=lease.world_size,
     )
     _PUSH_COMBINE_COMM = lease
+    logger.info(
+        "DCP push-combine: %.1f MB push slots on the %d-rank DCP group",
+        slot_bytes / 2**20,
+        lease.world_size,
+    )
 
 
 def dcp_push_combine_fits(rows: int) -> bool:

@@ -66,6 +66,7 @@ from sglang.srt.layers.moe.utils import (
     has_per_rank_fused_shared_slots,
     is_draft_moe_model,
 )
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.model_executor.forward_context import (
     get_forward_context,
     has_forward_context,
@@ -89,6 +90,7 @@ from sglang.srt.utils import (
     is_gfx942_supported,
     is_gfx1250_supported,
     is_hip,
+    is_mlu,
     is_musa,
     is_npu,
     is_sail,
@@ -112,9 +114,15 @@ _is_cpu = is_cpu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_xpu = is_xpu()
 _is_npu = is_npu()
+_is_mlu = is_mlu()
 _use_aiter = use_aiter()
 _is_musa = is_musa()
 _is_sail = is_sail()
+
+if _is_mlu:
+    import torch_mlu_ops
+
+    from sglang.kernels.ops.moe import round_robin_mlu
 
 
 def _compile_unless_batch_invariant(**compile_kwargs):
@@ -351,6 +359,7 @@ class TopKConfig:
     def num_shared_topk_slots(self) -> int:
         return self.shared_experts.num_shared_topk_slots
 
+    @mark_stage(Stage.WEIGHTS)
     def correction_bias_for_dtype(self, dtype: torch.dtype) -> Optional[torch.Tensor]:
         """Return correction bias in ``dtype``, reusing a per-TopK lazy copy."""
         correction_bias = self.correction_bias
@@ -594,6 +603,7 @@ def _simulate_balanced_routing(
     to_physical_map: Optional[torch.Tensor] = None,
     logical_count: Optional[torch.Tensor] = None,
     ep_rank: int = 0,
+    round_robin_kernel: Optional[Callable] = None,
 ) -> None:
     """Benchmark-only fused override (in place): replace ``topk_ids`` with a
     balanced expert assignment and ``topk_weights`` with ``1/k`` using a single
@@ -654,6 +664,15 @@ def _simulate_balanced_routing(
     deal_offset = (
         (0 if layer_id is None else layer_id) + rank_rotation + expert_rotation
     )
+    if round_robin_kernel is not None:
+        return round_robin_kernel(
+            topk_ids,
+            topk_weights,
+            num_ranks=num_ranks,
+            experts_per_rank=experts_per_rank,
+            deal_offset=deal_offset,
+            weight=weight_scale / k,
+        )
     if random and seed is None:
         seed = _simulate_uniform_seed
         _simulate_uniform_seed += 1
@@ -796,6 +815,9 @@ class TopK(BaseFusedOp):
 
         if use_grouped_topk:
             assert num_expert_group is not None and topk_group is not None
+        # The biased grouped route (biased_grouped_topk) always scores with sigmoid.
+        if use_grouped_topk and scoring_func == "softmax_noaux":
+            raise NotImplementedError("softmax_noaux routing is not grouped")
 
         self.layer_id = layer_id
         self.is_draft = is_draft_moe_model() if is_draft is None else is_draft
@@ -1163,7 +1185,9 @@ def fused_topk_torch_native(
     scoring_func: str = "softmax",
 ):
     def scoring_func_impl(gating_output: torch.Tensor) -> torch.Tensor:
-        if scoring_func == "softmax":
+        # softmax_noaux differs from softmax only in where the bias applies,
+        # which the correction_bias branch below already models.
+        if scoring_func in ("softmax", "softmax_noaux"):
             return gating_output.softmax(dim=-1)
         elif scoring_func == "sigmoid":
             return gating_output.sigmoid()
@@ -1989,6 +2013,9 @@ def is_expert_remapping_enabled() -> bool:
     )
 
 
+# Routers whose correction bias ranks the experts while the weights stay bias-free.
+_BIASED_SCORING_FUNCS = ("sqrtsoftplus", "sigmoid", "softmax_noaux")
+
 # A context variable, so the mark stays with the call that set it: another thread
 # or task routing a fused-MoE layer meanwhile does not see it.
 _megamoe_routing_active = contextvars.ContextVar(
@@ -2028,7 +2055,11 @@ def megamoe_topk_masks_padded_rows(topk_config: TopKConfig) -> bool:
 def _fused_gate_masks_padded_rows(scoring_func: str) -> bool:
     # Sigmoid is excluded: a padding count bypasses moe_fused_gate's radix fast
     # path, and HIP fills padded ids with 0, not -1.
-    return _is_cuda and not _use_aiter and scoring_func == "sqrtsoftplus"
+    return (
+        _is_cuda
+        and not _use_aiter
+        and scoring_func in ("sqrtsoftplus", "softmax_noaux")
+    )
 
 
 def _is_ergo_model() -> bool:
@@ -2122,7 +2153,15 @@ def _mask_topk_ids_padded_region(
         return
     # TODO: let the kernel support other dtypes
     if _is_cuda and topk_ids.dtype == torch.int32 and fill_value == -1:
-        mask_topk_ids(topk_ids, num_token_non_padded)
+        # Shared columns can widen the row beyond MaskKernel's single warp.
+        if topk_ids.shape[1] <= 32:
+            mask_topk_ids(topk_ids, num_token_non_padded)
+        elif not num_token_non_padded.is_cuda:
+            topk_ids[int(num_token_non_padded) :].fill_(fill_value)
+        elif _can_fuse_padded_region(topk_ids):
+            _fill_padded_rows(topk_ids, num_token_non_padded, fill_value)
+        else:
+            topk_ids[_padded_row_mask(topk_ids, num_token_non_padded), :] = fill_value
     elif _is_npu:
         return
     elif _can_fuse_padded_region(topk_ids):
@@ -2472,6 +2511,21 @@ def biased_grouped_topk_gpu(
             apply_routed_scaling_factor_on_output,
         )
         return topk_weights, topk_ids
+    elif _is_mlu and not dynamic_bias:
+        return torch_mlu_ops.moe_sigmoid_topk(
+            input=gating_output,
+            topk=topk,
+            normalize=renormalize,
+            num_expert_group=num_expert_group,
+            topk_group=topk_group,
+            route_scale=(
+                routed_scaling_factor
+                if apply_routed_scaling_factor_on_output
+                and routed_scaling_factor is not None
+                else 1.0
+            ),
+            score_bias=correction_bias,
+        )
     else:
         num_experts = gating_output.shape[1]
         # The JIT triton router (single fused kernel: scoring + bias + topk +
@@ -2746,10 +2800,25 @@ def apply_routing_simulation(
         # column keeps the id and weight the router gave it.
         override_topk_ids = topk_ids[:, :num_routed_topk]
         override_topk_weights = topk_weights[:, :num_routed_topk]
+
+    round_robin_kernel = None
+    if (
+        _is_mlu
+        and not simulate_uniform_experts
+        and round_robin_mlu.is_supported(
+            override_topk_ids,
+            override_topk_weights,
+            num_token_non_padded=num_token_non_padded,
+            to_physical_map=to_physical_map,
+        )
+    ):
+        round_robin_kernel = round_robin_mlu.simulate_round_robin_routing
+
     _simulate_balanced_routing(
         override_topk_ids,
         override_topk_weights,
         num_experts,
+        round_robin_kernel=round_robin_kernel,
         random=simulate_uniform_experts,
         num_ranks=parallel.moe_ep_size,
         layer_id=layer_id,
@@ -2930,10 +2999,12 @@ def _post_process_topk_ids(
             shared_cols = topk_ids[:, -num_shared_topk_slots:]
             routed_cols = topk_ids[:, :-num_shared_topk_slots]
             routed_cols = _biased_grouped_topk_postprocess(
-                routed_cols, expert_location_dispatch_info, num_token_non_padded
+                routed_cols, expert_location_dispatch_info, num_token_non_padded=None
             )
             topk_ids = torch.cat([routed_cols, shared_cols], dim=-1)
+            _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
             # ExpertDistributionRecorder tracks only EPLB physical routed experts.
+            routed_cols = topk_ids[:, :-num_shared_topk_slots]
             recorder_topk_ids = routed_cols
         else:
             cast_to_int64 = _is_sail and _sail_topk_ids_need_int64_masking(topk_ids)
@@ -3370,12 +3441,10 @@ def select_experts(
         # The JIT route depends on GPU-only topk_sigmoid/topk_softmax imports
         _can_use_jit_kernel = not _is_cpu
         fold_scale_after_routing = not (
-            _can_use_jit_kernel and scoring_func in ("sqrtsoftplus", "sigmoid")
+            _can_use_jit_kernel and scoring_func in _BIASED_SCORING_FUNCS
         )
 
-        if _can_use_jit_kernel and (
-            scoring_func == "sqrtsoftplus" or scoring_func == "sigmoid"
-        ):
+        if _can_use_jit_kernel and scoring_func in _BIASED_SCORING_FUNCS:
             _biased_topk = biased_topk_xpu if _is_xpu else biased_topk_jit_kernel_impl
             _packed_kwargs = {}
             if _fused_gate_emits_packed_ids(

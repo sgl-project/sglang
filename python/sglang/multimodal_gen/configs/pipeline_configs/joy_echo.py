@@ -31,6 +31,11 @@ class JoyEchoPipelineConfig(LTX2PipelineConfig):
     """Pipeline configuration for JoyEcho long-video generation."""
 
     task_type: ModelTaskType = ModelTaskType.T2V
+    # Fixed 9-point DMD sigmas ignore warmup step caps, warmup accumulates
+    # state in PairedAudioVideoMemoryBank across probes, and
+    # JoyEchoMemoryBankFetchStage encodes with the VAE outside component
+    # residency declarations.
+    supports_auto_residency: bool = False
     dit_config: JoyEchoConfig = field(default_factory=JoyEchoConfig)
     vae_config: LTXVideoVAEConfig = field(default_factory=_default_joy_echo_vae_config)
 
@@ -74,4 +79,7 @@ def register():
                 and "image-edit" not in hf_id.lower()
             ),
         ],
+        pipeline_config_registry_entries={
+            "JoyEchoPipeline": (JoyEchoPipelineConfig, JoyEchoSamplingParams),
+        },
     )
