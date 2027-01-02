@@ -1913,6 +1913,77 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         Ok(Tensor::cat(&prefix_chunks, 0))
     }
 
+    /// Apply a no-op insert's bookkeeping to an already cached FULL-only path.
+    pub fn refresh_cached_path(
+        &mut self,
+        node_id: NodeId,
+        key_len: usize,
+        priority: i64,
+        rotation_base: Option<i64>,
+        inserted_len: usize,
+    ) -> Result<bool, NodeAccessError> {
+        // Auxiliary components commit per insert and a walk hit can schedule a
+        // HiCache backup; leave both to the full insert.
+        if self.enable_hicache || self.components.len() != 1 || key_len == 0 {
+            return Ok(false);
+        }
+        let node_idx = self.arena.resolve(node_id)?;
+        if rotation_base.is_some() && self.arena.node(node_idx).rotation_base != rotation_base {
+            return Ok(false);
+        }
+        let mut path = Vec::new();
+        let mut total_len = 0;
+        let mut cursor = node_idx;
+        while !self.arena.node(cursor).is_root() {
+            let node = self.arena.node(cursor);
+            if node.evicted() {
+                return Ok(false);
+            }
+            path.push(cursor);
+            total_len += node.key.atom_len();
+            cursor = node.parent();
+        }
+        if total_len != key_len {
+            return Ok(false);
+        }
+        // Decline before mutating when any hit would cross write_through_threshold
+        // so the full insert emits BackupKV without double-counting hit_count.
+        if self.enable_external_cache_linker && !self.is_write_back {
+            let mut node_end = 0;
+            for &path_node_idx in path.iter().rev() {
+                let node = self.arena.node(path_node_idx);
+                node_end += node.key.atom_len();
+                if node_end > inserted_len
+                    && Self::needs_external_linker_offload_(node)
+                    && node.hit_count + 1 >= self.write_through_threshold
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        // Same order and effects as the insert walk over a fully matched key.
+        let root_id = cursor;
+        self.touch_node_(root_id);
+        {
+            let root = self.arena.node_mut(root_id);
+            root.priority = root.priority.max(priority);
+        }
+        let mut node_end = 0;
+        for &path_node_idx in path.iter().rev() {
+            self.touch_node_(path_node_idx);
+            let key_atoms = {
+                let node = self.arena.node_mut(path_node_idx);
+                node.priority = node.priority.max(priority);
+                node.key.atom_len()
+            };
+            node_end += key_atoms;
+            if node_end > inserted_len {
+                self.inc_hit_count_and_check_(path_node_idx);
+            }
+        }
+        Ok(true)
+    }
+
     /// Refresh a node's access tick and component LRU positions.
     pub(crate) fn touch_node_(&mut self, node_id: NodeIdx_) {
         let tick = self.arena.get_and_bump_access_counter();

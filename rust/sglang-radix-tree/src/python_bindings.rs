@@ -1257,6 +1257,23 @@ macro_rules! __tree_core_methods {
                 MatchResultBinding::from_match_result(py, result)
             }
 
+            /// Apply a no-op insert's bookkeeping to an already cached path.
+            fn refresh_cached_path(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                key_len: usize,
+                priority: i64,
+                rotation_base: Option<i64>,
+                inserted_len: usize,
+            ) -> PyResult<bool> {
+                py.detach(|| {
+                    self.core()
+                        .refresh_cached_path(node_id, key_len, priority, rotation_base, inserted_len)
+                })
+                .map_err(node_access_error)
+            }
+
 
             /// Insert device values into the tree per the provided key.
             fn insert(
@@ -2976,6 +2993,29 @@ macro_rules! tree_core_binding {
             /// The empty match result anchored at the root.
             fn empty_match_result(&self, py: Python<'_>) -> PyResult<MatchResultBinding> {
                 catch_native_panic(|| self.inner.empty_match_result(py))
+            }
+
+            /// Apply a no-op insert's bookkeeping to an already cached path.
+            #[pyo3(signature = (node_id, key_len, priority, rotation_base = None, inserted_len = 0))]
+            fn refresh_cached_path(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                key_len: usize,
+                priority: i64,
+                rotation_base: Option<i64>,
+                inserted_len: usize,
+            ) -> PyResult<bool> {
+                catch_native_panic(|| {
+                    self.inner.refresh_cached_path(
+                        py,
+                        node_id,
+                        key_len,
+                        priority,
+                        rotation_base,
+                        inserted_len,
+                    )
+                })
             }
 
             /// Insert device values into the tree per the provided key.

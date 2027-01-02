@@ -5008,5 +5008,39 @@ def test_finished_request_prompt_priority_saturates_at_int64_max(priority):
     assert torch.equal(cache.path_device_indices(match.last_device_node), indices)
 
 
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_refresh_cached_path_parity_and_linker_threshold(backend):
+    """refresh_cached_path updates hit_count/priority/recency identically and declines at write-through threshold."""
+    core = _tree_core(backend=backend, page_size=2)
+    core.write_through_threshold = 2
+    _pump_insert(
+        core,
+        InsertParams(
+            key=_key([1, 2]),
+            value=torch.tensor([10, 11], dtype=torch.int64),
+            rotation_base=2,
+        ),
+    )
+    leaf = _pump_insert(
+        core,
+        InsertParams(
+            key=_key([1, 2, 3, 4]),
+            value=torch.tensor([10, 11, 12, 13], dtype=torch.int64),
+            rotation_base=2,
+        ),
+    ).last_device_node
+
+    assert not core.refresh_cached_path(leaf, 0, 5, 2)
+    assert not core.refresh_cached_path(leaf, 2, 5, 2)
+    assert not core.refresh_cached_path(leaf, 4, 5, 1)
+    assert core.refresh_cached_path(leaf, 4, 7, 2, inserted_len=2)
+
+    core.enable_external_cache_linker = True
+    # Next hit on the un-offloaded leaf reaches write_through_threshold=2 -> decline.
+    assert not core.refresh_cached_path(leaf, 4, 9, 2, inserted_len=0)
+    core.mark_external_cache_stored_path(leaf, core.empty_match_result.last_device_node)
+    assert core.refresh_cached_path(leaf, 4, 9, 2, inserted_len=0)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

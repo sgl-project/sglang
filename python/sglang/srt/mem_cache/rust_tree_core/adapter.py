@@ -765,6 +765,23 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         )
         return _inc_lock_ref_result_from_binding(result, self._ids)
 
+    def refresh_cached_path(
+        self,
+        node_id: NodeId,
+        key_len: int,
+        priority: int,
+        rotation_base: Optional[int],
+        *,
+        inserted_len: int = 0,
+    ) -> bool:
+        return self._binding.refresh_cached_path(
+            node_id,
+            key_len,
+            0 if priority is None else priority,
+            rotation_base,
+            inserted_len,
+        )
+
     def dec_lock_ref(
         self,
         node_id: NodeId,

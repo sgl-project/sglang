@@ -1288,6 +1288,59 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         prefix_chunks.reverse()
         return torch.cat(prefix_chunks)
 
+    def refresh_cached_path(
+        self,
+        node_id: NodeId,
+        key_len: int,
+        priority: int,
+        rotation_base: Optional[int],
+        *,
+        inserted_len: int = 0,
+    ) -> bool:
+        # Auxiliary components commit per insert and a walk hit can schedule a
+        # HiCache backup; leave both to the full insert.
+        if self.enable_hicache or len(self.components) != 1 or key_len <= 0:
+            return False
+        leaf = self.node_by_id(node_id)
+        if rotation_base is not None and leaf.rotation_base != rotation_base:
+            return False
+        path: list[UnifiedTreeNode] = []
+        total = 0
+        cur = leaf
+        while cur is not self.root_node:
+            if cur.evicted:
+                return False
+            path.append(cur)
+            total += len(cur.key)
+            cur = cur.parent
+        if total != key_len:
+            return False
+        if self.enable_external_cache_linker and not self.is_write_back:
+            # Decline before mutating when any hit would cross write_through_threshold
+            # so the full insert emits BackupKV without double-counting hit_count.
+            node_end = 0
+            for path_node in reversed(path):
+                node_end += len(path_node.key)
+                if (
+                    node_end > inserted_len
+                    and self._needs_external_linker_offload(path_node)
+                    and path_node.hit_count + 1 >= self.write_through_threshold
+                ):
+                    return False
+        if priority is None:
+            priority = 0
+        # Same order and effects as the insert walk over a fully matched key.
+        self._touch_node(self.root_node)
+        self.root_node.priority = max(self.root_node.priority, priority)
+        node_end = 0
+        for node in reversed(path):
+            self._touch_node(node)
+            node.priority = max(node.priority, priority)
+            node_end += len(node.key)
+            if node_end > inserted_len:
+                self._inc_hit_count_and_check(node)
+        return True
+
     def _touch_node(self, node: UnifiedTreeNode):
         node.last_access_time = get_and_increase_time_counter()
         if node != self.root_node:

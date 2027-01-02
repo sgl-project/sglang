@@ -10564,3 +10564,60 @@ fn access_events_skip_the_host_only_child_of_a_dropped_subtree() {
         vec![(last_access, 2)]
     );
 }
+
+#[test]
+fn refresh_cached_path_updates_live_full_path_and_respects_guards() {
+    let mut tc = UnifiedTreeCore::new(
+        CacheInitParams {
+            page_size: 2,
+            ..Default::default()
+        },
+        vec![FULL],
+    );
+    let prefix = vec![1, 2];
+    let full = vec![1, 2, 3, 4];
+    tc.insert(&InsertParams {
+        rotation_base: Some(2),
+        ..insert_params(&prefix, &[10, 11])
+    });
+    let res = tc.insert(&InsertParams {
+        rotation_base: Some(2),
+        ..insert_params(&full, &[10, 11, 12, 13])
+    });
+    let leaf_id = res.last_device_node_id.unwrap();
+    let leaf_idx = tc.arena.resolve(leaf_id).unwrap();
+    let parent_idx = tc.arena.node(leaf_idx).parent();
+    let parent_hits_before = tc.arena.node(parent_idx).hit_count;
+    let leaf_hits_before = tc.arena.node(leaf_idx).hit_count;
+    let leaf_access_before = tc.arena.node(leaf_idx).last_access_counter;
+
+    // Decline on zero length, length mismatch, or rotation mismatch without mutating.
+    assert!(!tc.refresh_cached_path(leaf_id, 0, 5, Some(2), 0).unwrap());
+    assert!(!tc.refresh_cached_path(leaf_id, 2, 5, Some(2), 0).unwrap());
+    assert!(!tc.refresh_cached_path(leaf_id, 4, 5, Some(1), 0).unwrap());
+    assert_eq!(tc.arena.node(parent_idx).hit_count, parent_hits_before);
+    assert_eq!(tc.arena.node(leaf_idx).hit_count, leaf_hits_before);
+    assert_eq!(tc.arena.node(leaf_idx).priority, 0);
+
+    // Refresh with inserted_len=2 skips parent hit_count and increments only leaf.
+    assert!(tc.refresh_cached_path(leaf_id, 4, 7, Some(2), 2).unwrap());
+    assert_eq!(tc.arena.node(parent_idx).hit_count, parent_hits_before);
+    assert_eq!(tc.arena.node(leaf_idx).hit_count, leaf_hits_before + 1);
+    assert_eq!(tc.arena.node(parent_idx).priority, 7);
+    assert_eq!(tc.arena.node(leaf_idx).priority, 7);
+    assert!(tc.arena.node(leaf_idx).last_access_counter > leaf_access_before);
+
+    // External cache linker guard: decline without mutating when next hit reaches threshold.
+    tc.set_enable_external_cache_linker(true).unwrap();
+    tc.set_write_through_threshold(leaf_hits_before + 2);
+    assert!(!tc.refresh_cached_path(leaf_id, 4, 99, Some(2), 0).unwrap());
+    assert_eq!(tc.arena.node(leaf_idx).hit_count, leaf_hits_before + 1);
+    assert_eq!(tc.arena.node(leaf_idx).priority, 7);
+
+    // Once marked stored externally, refresh_cached_path succeeds again.
+    tc.mark_external_cache_stored_path(leaf_id, tc.arena.node(tc.arena.root()).id)
+        .unwrap();
+    assert!(tc.refresh_cached_path(leaf_id, 4, 9, Some(2), 0).unwrap());
+    assert_eq!(tc.arena.node(leaf_idx).hit_count, leaf_hits_before + 2);
+    assert_eq!(tc.arena.node(leaf_idx).priority, 9);
+}
