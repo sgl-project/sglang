@@ -1,4 +1,5 @@
 import copy
+import pickle
 import re
 import unittest
 import weakref
@@ -219,6 +220,27 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
 
     def _round_trip_mm_inputs(self, mm_inputs):
         return self._round_trip_generate(mm_inputs).mm_inputs
+
+    def test_text_frame_preserves_distinct_mutable_prefixes(self):
+        """A difference outside sampled windows must survive the broadcast."""
+        from sglang.srt.managers.scheduler_components.request_frame import (
+            _pack_text_prefixes,
+        )
+
+        req = self._round_trip_generate(None)
+        ids = array("q", range(16384))
+        collision = ids[:]
+        collision[512] += 1
+        prompts = [ids, collision, ids + array("q", [7])]
+        rows = [msgspec.structs.replace(req, input_ids=p) for p in prompts]
+
+        packed = pickle.dumps(_pack_text_prefixes(rows))
+        self.assertLess(len(packed), len(pickle.dumps(rows)))
+        restored = pickle.loads(packed)
+        self.assertEqual([r.input_ids for r in rows], prompts)
+        self.assertEqual([r.input_ids for r in restored], prompts)
+        restored[2].input_ids[0] += 1
+        self.assertEqual(restored[0].input_ids, ids)
 
     def test_wire_for_split_encoder_roles(self):
         from sglang.srt.runtime_context import get_context
