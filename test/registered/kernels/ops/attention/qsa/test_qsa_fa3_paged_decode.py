@@ -259,7 +259,7 @@ def test_fa3_paged_graph_replay_matches_eager():
 
 
 def _spy_paths(monkeypatch):
-    calls = {"fa3": 0, "packed": 0}
+    calls = {"fa3": 0, "splitk": 0, "packed": 0}
 
     def spy(name, key):
         original = getattr(qsa_backend_module, name)
@@ -271,6 +271,7 @@ def _spy_paths(monkeypatch):
         monkeypatch.setattr(qsa_backend_module, name, wrapper)
 
     spy("qwen_sparse_fa3_page_table_triton", "fa3")
+    spy("sparse_gqa_decode_splitk_triton", "splitk")
     spy("qwen_sparse_kv_extraction_compact_triton", "packed")
     return calls
 
@@ -279,7 +280,7 @@ def _spy_paths(monkeypatch):
     "case,expected",
     [
         ("bf16", "fa3"),
-        ("fp8_kv", "packed"),
+        ("fp8_kv", "splitk"),
     ],
 )
 def test_fa3_paged_gate(monkeypatch, case, expected):
