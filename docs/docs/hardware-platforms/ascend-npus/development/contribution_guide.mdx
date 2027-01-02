@@ -57,7 +57,11 @@ The CI `extra-a-test-npu` suite runs on a CPU-only hosted runner. Tests that nee
 are skipped there. The suite also includes CPU-only configuration checks from the E2E tree, for example
 `test/registered/npu/basic_function/memory_and_scheduling/test_npu_swa_prefix_tails.py`.
 
-The remaining unit tests run directly on NPU.
+For a CPU example, [`test_moe_runner_ascend.py`](https://github.com/sgl-project/sglang/blob/main/test/registered/unit/npu/moe/test_moe_runner_ascend.py)
+checks MoE runner logic with CPU tensors and mocks and calls `maybe_stub_npu()` before importing the NPU-dependent layers.
+
+Some unit tests run directly on an NPU. [`test_npu_routing.py`](https://github.com/sgl-project/sglang/blob/main/test/registered/unit/npu/moe/test_npu_routing.py)
+runs MoE routing kernels on Ascend tensors. It registers in `extra-b-test-1-npu-a3` and in `nightly-test-1-npu-a3` with `nightly=True`.
 
 ```text
 npu/
@@ -79,7 +83,7 @@ New NPU unit tests admitted under [`.claude/rules/unit-test-admission.md`](https
 #### End-to-end tests
 
 See
-[`test_npu_sampling_backend.py`](https://github.com/sgl-project/sglang/tree/main/test/registered/npu/basic_function/backends/test_npu_sampling_backend.py)
+[`test_npu_sampling_backend.py`](https://github.com/sgl-project/sglang/blob/main/test/registered/npu/basic_function/backends/test_npu_sampling_backend.py)
 for a complete E2E example. Key steps:
 
 1. Place your E2E test file in the appropriate directory under `test/registered/npu/`.
@@ -106,16 +110,26 @@ in `extra-a-test-npu` must follow the import-stubbing guidance above:
 ```python
 from sglang.test.ci.ci_register import register_npu_ci
 
-register_npu_ci(est_time=5, suite="extra-a-test-npu")
+register_npu_ci(est_time=8, suite="extra-a-test-npu")
 ```
 
 ### Running tests locally
+
+From the repository root, run the MoE runner unit test in a CPU environment with SGLang's test dependencies installed.
+
+```bash
+pytest test/registered/unit/npu/moe/test_moe_runner_ascend.py -v
+```
+
+Run the [Qwen3-0.6B E2E test](https://github.com/sgl-project/sglang/blob/main/test/registered/npu/llm_models/test_npu_qwen3_0_6b.py)
+in an Ascend NPU environment with the model weights at `QWEN3_0_6B_WEIGHTS_PATH` as defined in
+`python/sglang/test/ascend/test_ascend_utils.py`. This test registers in `full-test-1-npu-a3` with `nightly=True`.
 
 ```bash
 pytest test/registered/npu/llm_models/test_npu_qwen3_0_6b.py -v
 ```
 
-For detailed instructions, refer to [test/README.md](https://github.com/sgl-project/sglang/tree/main/test/README.md).
+For detailed instructions, refer to [test/README.md](https://github.com/sgl-project/sglang/blob/main/test/README.md).
 
 ### Register models for CI
 
