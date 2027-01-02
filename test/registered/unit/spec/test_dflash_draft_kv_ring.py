@@ -467,6 +467,38 @@ class TestPagedDraftKVRing(CustomTestCase):
         self.assertEqual(rel.tolist(), [50, 0, 40])
         self.assertEqual(rel.dtype, torch.int64)
 
+    def test_host_bound_subtracts_only_the_floors_it_recorded(self):
+        pool = ReqToTokenPool(
+            size=3, row_width=8, device="cpu", enable_memory_saver=False
+        )
+        ring = _paged_ring()
+        slots = torch.tensor(pool.alloc_rows(2), dtype=torch.int64)
+        reqs = [SimpleNamespace(kv=SimpleNamespace(req_pool_idx=int(s))) for s in slots]
+        seq_lens_cpu = torch.tensor([5300, 4000], dtype=torch.int32)
+
+        def bound():
+            return ring.max_relative_seq_len_host(
+                slots, seq_lens_cpu, pool.req_generation
+            )
+
+        # No extend has set a floor yet.
+        self.assertEqual(bound(), 5300)
+        # The longest request is not the one that reads the most keys.
+        ring.record_floors(reqs, [5000, 3000], pool.req_generation)
+        self.assertEqual(bound(), 1000)
+        rel = ring.relative_seq_lens(slots, seq_lens_cpu)
+        self.assertEqual(int(rel.max()), 1000)
+        # The first slot's next request has a floor only the device holds, as
+        # on PD decode.
+        first = int(slots[0])
+        pool.free_rows([first])
+        self.assertEqual(pool.alloc_rows(1), [first])
+        ring.reset_floor(first, 5200)
+        self.assertEqual(bound(), 5300)
+        # A batch inside the window skips the floors.
+        seq_lens_cpu.fill_(MHA_WINDOW_LEFT)
+        self.assertEqual(bound(), MHA_WINDOW_LEFT)
+
     def test_extend_starts_at_the_floor(self):
         ring = _paged_ring()
         reqs = torch.tensor([2])

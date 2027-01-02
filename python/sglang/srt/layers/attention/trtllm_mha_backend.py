@@ -13,6 +13,7 @@ Sliding window and attention sink features are supported.
 """
 
 import contextlib
+import functools
 import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
@@ -44,6 +45,7 @@ from sglang.srt.layers.attention.flashinfer_backend import (
     FlashInferAttnBackend,
     FlashInferMultiStepDraftBackend,
 )
+from sglang.srt.layers.attention.graph_variants import SeqLenBucketGraphVariants
 from sglang.srt.layers.attention.trtllm_mha_decode_groups import (
     DecodeGroupPlans,
     run_planned_groups,
@@ -78,6 +80,9 @@ from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.capture_mode import (
+    get_capture_attention_variant,
+)
 from sglang.srt.runtime_context import (
     get_buffer,
     get_exec,
@@ -121,6 +126,34 @@ _PRIMS_TS_SWA_MAX_BATCH_SIZE = 64
 _PRIMS_TS_TARGET_MULTI_KV_HEAD_MIN_HEADS = 4
 # TRT-LLM GenMHA decode rejects GQA groups above 128 query heads per KV head.
 _TRTLLM_GEN_MAX_GQA_GROUP = 128
+# TARGET_VERIFY graphs of a draft with bidirectional sliding-window layers: one
+# decode call while no KV in the batch is longer than the window, else one call
+# per block position.
+VERIFY_SHARED_WINDOW = "shared_window"
+VERIFY_PER_POSITION_WINDOW = "per_position_window"
+
+
+@functools.lru_cache(maxsize=None)
+def _verify_window_graph_variants(
+    window: Optional[int], block: int
+) -> Optional[SeqLenBucketGraphVariants]:
+    """The verify graphs of a draft whose narrowest bidirectional sliding
+    window is ``window``, or None when every batch takes the per-position calls.
+
+    One shared window reads what the per-position windows read while the KV,
+    prefix plus block, is at most ``window + 1`` keys. The host lengths bound
+    the prefix: a compact draft's and a DSpark batch's leave out the block, so
+    the limit leaves room for it. Under a draft KV ring the DFlash worker
+    passes the bound above the ring's floors as ``max_seq_len_host``.
+    """
+    if window is None or block <= 1 or window + 1 <= block:
+        return None
+    return SeqLenBucketGraphVariants(
+        graph_limits=((VERIFY_SHARED_WINDOW, window + 1 - block),),
+        fallback_label=VERIFY_PER_POSITION_WINDOW,
+        uses_max_seq_len_host=True,
+    )
+
 
 # Reuse this workspace buffer across all TRTLLM MHA wrappers
 
@@ -261,6 +294,9 @@ class TRTLLMMHAMetadata:
     encoder_cache_seqlens: torch.Tensor = None
     encoder_page_table: torch.Tensor = None
     encoder_row_map: torch.Tensor = None
+    # No KV in the batch is longer than a bidirectional sliding-window layer's
+    # window, so one window serves the whole verify block.
+    shares_verify_window: bool = False
     # Prefix before trailing one-token requests; -1 means there is no decode tail.
     mixed_prefill_reqs: int = -1
     mixed_prefill_tokens: int = 0
@@ -290,6 +326,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     _draft_kv_ring: Optional[DFlashDraftKVRing] = None
     _ring_page_cols: Optional[torch.Tensor] = None
     _encoder_only_reads_swa: bool = False
+    # Set in __init__ from the model's ENCODER_ONLY layers.
+    _per_position_verify_window: Optional[int] = None
+    _expands_every_encoder_only_verify: bool = True
     _prims_ts: Optional[PrimsTSVerifyAttention] = None
 
     def physical_rows(self, batch, *, sub_pool: str = IdSpaceKind.FULL):
@@ -467,12 +506,31 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         # CUDA graph state
         self.decode_cuda_graph_metadata = {}
 
+        encoder_only_windows = [
+            module.sliding_window_size
+            for module in model_runner.model.modules()
+            if getattr(module, "attn_type", None) == AttentionType.ENCODER_ONLY
+        ]
         # True iff ENCODER_ONLY (bidirectional) layers need the expanded
         # TARGET_VERIFY metadata (TRTLLMMHAMetadata.encoder_*). GenMHA with
         # FP8/BF16 output folds the verify window into the GQA group unless
         # the folded per-TP-rank Q/KV ratio exceeds GenMHA's 128-head limit.
         self.expand_encoder_only_verify = self._should_expand_encoder_only_verify(
             model_runner.model
+        )
+        # A bidirectional sliding-window layer verifies a block with one decode
+        # call per position (_decode_bidirectional_window_verify) once a KV
+        # outgrows its window, except on native FP4 output.
+        per_position_windows = [
+            window
+            for window in encoder_only_windows
+            if window > -1 and not self.uses_trtllm_gen_native_fp4
+        ]
+        self._per_position_verify_window = min(per_position_windows, default=None)
+        # When every ENCODER_ONLY layer does, only a shared-window verify reads
+        # the expanded rows.
+        self._expands_every_encoder_only_verify = len(per_position_windows) < len(
+            encoder_only_windows
         )
 
         # SWA hybrid models split the KV cache into full and SWA pools with
@@ -1081,6 +1139,63 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         if buf is not None:
             metadata.swa_page_table = buf[:bs, :]
 
+    def get_decode_graph_variants(
+        self, capture_forward_mode: ForwardMode, captured_req_width: int
+    ) -> Optional[SeqLenBucketGraphVariants]:
+        if capture_forward_mode != ForwardMode.TARGET_VERIFY:
+            return None
+        return _verify_window_graph_variants(
+            self._per_position_verify_window, captured_req_width
+        )
+
+    def _decode_bidirectional_window_verify(
+        self,
+        q: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        *,
+        kv_cache,
+        page_table: torch.Tensor,
+        bmm1_scale,
+        bmm2_scale,
+        sinks,
+    ) -> torch.Tensor:
+        """Verify a block on a bidirectional sliding-window layer.
+
+        The kernel takes one window per call, counted back from the end of the
+        KV, while position i of the block reads its own window plus the rest of
+        the block: ``window_left + block - 1 - i`` keys before the last one. So
+        each block position takes its own call.
+        """
+        assert not self.forward_metadata.is_ragged_verify, (
+            "ENCODER_ONLY target_verify does not support ragged verify layouts"
+        )
+        bs = forward_batch.batch_size
+        block = self.forward_metadata.max_seq_len_q
+        q = q.view(bs, block, layer.tp_q_head_num, layer.head_dim)
+        outputs = [
+            flashinfer.decode.trtllm_batch_decode_with_kv_cache(
+                query=q[:, i].contiguous(),
+                kv_cache=kv_cache,
+                workspace_buffer=self.workspace_buffer,
+                block_tables=page_table,
+                seq_lens=self.forward_metadata.cache_seqlens_int32,
+                max_seq_len=self.max_kv_len,
+                bmm1_scale=bmm1_scale,
+                bmm2_scale=bmm2_scale,
+                window_left=layer.sliding_window_size + block - 1 - i,
+                sinks=sinks,
+                skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
+                out_dtype=self.q_data_type,
+                q_len_per_req=1,
+                multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
+            )
+            for i in range(block)
+        ]
+        return torch.stack(outputs, dim=1).view(
+            bs * block, layer.tp_q_head_num, layer.head_dim
+        )
+
     def _get_layer_page_table(
         self, layer: RadixAttention, forward_batch: ForwardBatch
     ) -> torch.Tensor:
@@ -1378,6 +1493,10 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 if metadata.is_ragged_verify
                 else num_tokens // bs
             )
+            # The graph serves every batch of its variant, so the label decides.
+            metadata.shares_verify_window = (
+                get_capture_attention_variant() == VERIFY_SHARED_WINDOW
+            )
             metadata.page_table = self.target_verify_metadata["page_table"][:bs, :]
             self._bind_swa_page_table(
                 metadata,
@@ -1443,6 +1562,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             self.expand_encoder_only_verify
             and forward_mode.is_target_verify()
             and not metadata.is_ragged_verify
+            and (
+                self._expands_every_encoder_only_verify or metadata.shares_verify_window
+            )
         )
 
     def _capture_translated_decode(
@@ -1921,6 +2043,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 tokens_per_req = forward_batch.input_ids.shape[0] // batch_size
                 if self._prims_ts is not None:
                     self._prims_ts.prepare(batch_size, tokens_per_req)
+                verify_variants = _verify_window_graph_variants(
+                    self._per_position_verify_window, tokens_per_req
+                )
+                metadata.shares_verify_window = (
+                    verify_variants is not None
+                    and verify_variants.select(forward_batch) == VERIFY_SHARED_WINDOW
+                )
                 metadata.cache_seqlens_int32 = (seqlens_in_batch + tokens_per_req).to(
                     torch.int32
                 )
@@ -2585,10 +2714,27 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         if o is not None:
             pass
         elif uses_decode_kernel:
-            if (
+            bidirectional_verify = (
                 forward_batch.forward_mode.is_target_verify()
                 and layer.attn_type == AttentionType.ENCODER_ONLY
+            )
+            if (
+                bidirectional_verify
+                and layer.sliding_window_size > -1
+                and not uses_native_fp4
+                and not self.forward_metadata.shares_verify_window
             ):
+                o = self._decode_bidirectional_window_verify(
+                    q,
+                    layer,
+                    forward_batch,
+                    kv_cache=kv_cache,
+                    page_table=page_table,
+                    bmm1_scale=bmm1_scale,
+                    bmm2_scale=bmm2_scale,
+                    sinks=attention_sink,
+                )
+            elif bidirectional_verify:
                 # ENCODER_ONLY layers need bidirectional attention over the
                 # verify window; the spec-decode kernel is causal in-window, so
                 # run single-token rows over the full window instead (the

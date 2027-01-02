@@ -350,6 +350,8 @@ class DFlashDraftKVRing:
             )
         # The req_generation each slot's floor was recorded at.
         self._floor_generation = torch.full((req_to_token_rows,), -1, dtype=torch.int64)
+        # Host copy of the floors record_floors set.
+        self._min_pos_host = torch.zeros(req_to_token_rows, dtype=torch.int32)
 
     def locs(
         self, req_pool_indices: torch.Tensor, positions: torch.Tensor
@@ -449,10 +451,29 @@ class DFlashDraftKVRing:
         slots = slots[fresh]
         self._floor_generation[slots] = generation[fresh]
         floors = torch.tensor([int(p) for p in prefix_lens], dtype=torch.int32)[fresh]
+        self._min_pos_host[slots] = floors
         device = self.min_pos.device
         self.min_pos[slots.to(device, non_blocking=True)] = floors.to(
             device, non_blocking=True
         )
+
+    def max_relative_seq_len_host(
+        self,
+        req_pool_indices_cpu: torch.Tensor,
+        seq_lens_cpu: torch.Tensor,
+        req_generation: torch.Tensor,
+    ) -> int:
+        """Host bound on the batch's longest ``relative_seq_lens``. A floor
+        record_floors did not set for the slot's current request, as on PD
+        decode, counts as 0."""
+        bound = int(seq_lens_cpu.max())
+        if bound <= self.window_left:
+            # Inside the window whatever the floors are.
+            return bound
+        slots = req_pool_indices_cpu
+        known = self._floor_generation[slots] == req_generation[slots]
+        floors = self._min_pos_host[slots] * known
+        return int((seq_lens_cpu - floors).max())
 
     def transfer_rows(self, req_pool_idx: int, seq_len: int) -> np.ndarray:
         """This rank's ring rows of the last window before ``seq_len``, in
