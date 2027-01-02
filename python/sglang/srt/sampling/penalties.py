@@ -17,6 +17,7 @@ its penalty index.
 
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import msgspec
@@ -36,9 +37,18 @@ if TYPE_CHECKING:
     from sglang.srt.sampling.verify_rows import VerifyRows
 
 _is_cuda = is_cuda()
-# The verify kernel stages rows with cp.async, which needs sm_80.
+# Both kernels require sm_80: verify uses cp.async; penalties includes type.cuh (bf16).
+_has_penalty_kernel = _is_cuda and get_device_sm() >= 80
 _has_verify_kernel = _is_cuda and get_device_sm() >= 80
 _is_npu = is_npu()
+
+
+@functools.cache
+def _get_penalty_kernel():
+    from sglang.kernels.ops.sampling import penalties
+
+    return penalties
+
 
 _FREQUENCY = 1
 _PRESENCE = 2
@@ -432,6 +442,22 @@ class PenaltyRows(msgspec.Struct, eq=False):
         return self._logit_penalties
 
     def apply(self, logits: torch.Tensor) -> None:
+        if _has_penalty_kernel and self._logit_penalties is None:
+            kernel = _get_penalty_kernel()
+            if kernel.can_apply_penalties(logits):
+                tables = self.pool.live_tables()
+                if tables is None:
+                    # Every request of the step has exited.
+                    return
+                kernel.apply_penalties(
+                    logits,
+                    self.rows,
+                    self.penalty_indices,
+                    tables.counts,
+                    tables.lens,
+                    *self._params(tables),
+                )
+                return
         additive, scaling = self.logit_penalties()
         if additive is not None:
             logits.add_(additive)
