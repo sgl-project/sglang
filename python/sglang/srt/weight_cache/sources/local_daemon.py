@@ -94,7 +94,9 @@ class LocalDaemonSource(SnapshotSource):
                 # Older single-rank daemons support only fetch_state. Snapshots
                 # still send metadata alone until the reader passes preflight.
                 spec = get_spec()
-                reply = self._request_state(sock, spec, accept_snapshot=True)
+                reply = self._request_state(
+                    sock, spec, accept_snapshot=True, backend=backend
+                )
                 snapshot = "manifest" in reply
                 backend = self._check_backend(reply, backend, spec)
 
@@ -136,7 +138,9 @@ class LocalDaemonSource(SnapshotSource):
                 announced = handshake_with_daemon(conn, expected_publication=version)
                 if announced != backend:
                     raise RuntimeError("Daemon changed transport after selection")
-                state = self._request_state(conn, spec, accept_snapshot=False)
+                state = self._request_state(
+                    conn, spec, accept_snapshot=False, backend=announced
+                )
                 self._check_backend(state, announced, spec)
                 if "manifest" in state:
                     raise RuntimeError("Daemon changed snapshot format after selection")
@@ -154,16 +158,18 @@ class LocalDaemonSource(SnapshotSource):
                 f"Daemon config mismatch, field: (daemon, engine): {differences}"
             )
 
-    def _request_state(self, sock, spec, *, accept_snapshot):
-        send_msg(
-            sock,
-            {
-                "type": "fetch_state",
-                "accept_snapshot": accept_snapshot,
-                "protocol_version": PROTOCOL_VERSION,
-                "config": msgspec.to_builtins(spec),
-            },
-        )
+    def _request_state(self, sock, spec, *, accept_snapshot, backend=None):
+        fetch_req = {
+            "type": "fetch_state",
+            "accept_snapshot": accept_snapshot,
+            "protocol_version": PROTOCOL_VERSION,
+            "config": msgspec.to_builtins(spec),
+        }
+        if current_platform.is_npu() and backend == VMM_FD_BACKEND:
+            from ..npu_vmm import get_npu_bare_tgid
+
+            fetch_req["client_tgid"] = get_npu_bare_tgid()
+        send_msg(sock, fetch_req)
         reply = recv_msg(sock)
         if reply.get("status") not in ("ok", "mismatch"):
             raise RuntimeError(f"Daemon error: {reply.get('message')}")
@@ -357,7 +363,7 @@ class LegacyIpcPublisher:
                 and not spec.quant_method
             )
         )
-        if isinstance(self._backend, VmmFdTransportBackend):
+        if self.backend_name == VMM_FD_BACKEND:
             # The caching allocator excludes VMM allocations but may still
             # hold originals that were referenced elsewhere.
             current_platform.empty_cache()
@@ -396,7 +402,7 @@ class LegacyIpcPublisher:
             if name not in state_tensors
         )
 
-        if isinstance(self._backend, VmmFdTransportBackend):
+        if self.backend_name == VMM_FD_BACKEND:
             _release_vmm_model(self)
         self.state_entries = self._backend.prepare_export(state_tensors)
         if preserve_aiter_shuffle:
@@ -404,13 +410,22 @@ class LegacyIpcPublisher:
                 if param_flags.get(name):
                     entry["aiter_shuffled"] = True
 
-    def send_state(self, conn: socket.socket, *, config: dict) -> None:
+    def send_state(
+        self, conn: socket.socket, *, config: dict, client_tgid: int | None = None
+    ) -> None:
+        extra = {}
+        if current_platform.is_npu():
+            from ..npu_vmm import NpuVmmTransportBackend
+
+            if isinstance(self._backend, NpuVmmTransportBackend):
+                extra["client_tgid"] = client_tgid
         self._backend.send_fetch_state_response(
             conn,
             config=config,
             entries=self.state_entries,
             pid=os.getpid(),
             preloaded_weights_bytes=self.preloaded_weights_bytes,
+            **extra,
         )
 
     def close(self) -> None:

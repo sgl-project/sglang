@@ -752,7 +752,9 @@ class WeightCacheDaemon:
                 )
                 return
 
-            publisher.send_state(conn, config=self.config)
+            publisher.send_state(
+                conn, config=self.config, client_tgid=req.get("client_tgid")
+            )
 
         elif req.get("type") == "ping":
             send_msg(conn, {"status": "ok"})
