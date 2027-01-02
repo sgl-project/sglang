@@ -7,7 +7,7 @@ import logging
 import threading
 from enum import Enum
 from functools import cached_property
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, FrozenSet, List, Optional, Tuple
 
 import torch
 from torch.nn.parameter import UninitializedParameter
@@ -1430,6 +1430,46 @@ class FusedMoE(torch.nn.Module):
                 shard_id=shard_id,
                 expert_id=local_expert_id,
             )
+
+    def stored_checkpoint_expert_ids(self) -> Optional[FrozenSet[int]]:
+        """Ids of the checkpoint's routed experts whose weights this rank stores,
+        or None if that is all of them or the loader must read all of them.
+
+        The other experts' tensors may reach ``weight_loader`` as views of the
+        mapped checkpoint, which it drops or copies; keeping one would keep its
+        whole shard mapped."""
+        params = list(self.parameters(recurse=False))
+        if isinstance(self.quant_method, KTEPWrapperMethod):
+            return None
+        # A loader other than ours (paged experts keep a host table of every
+        # expert) needs them all.
+        if any(getattr(p, "weight_loader", None) != self.weight_loader for p in params):
+            return None
+        # A tensor that holds every expert, such as ModelOpt NVFP4's input
+        # scales, still gets the other experts' tensors and copies them.
+        params = [
+            p for p in params if not getattr(p, "_sglang_require_global_experts", False)
+        ]
+        if not params:
+            return None
+        metadata = (
+            get_global_expert_location_metadata() if self.uses_expert_location else None
+        )
+        num_experts = (
+            metadata.num_logical_experts
+            if metadata is not None
+            else self._num_global_routed
+        )
+        stored = frozenset(
+            expert_id
+            for expert_id in range(num_experts)
+            if next(
+                self._weight_loader_expert_ids(param=params[0], expert_id=expert_id),
+                None,
+            )
+            is not None
+        )
+        return None if len(stored) == num_experts else stored
 
     def _weight_loader_expert_ids(self, param: torch.nn.Parameter, expert_id: int):
         """Resolve destinations before online loaders allocate a source tensor."""
