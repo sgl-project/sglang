@@ -295,6 +295,24 @@ class TestGitRange(unittest.TestCase):
             self.assertEqual(bisect._range_specs("b", "c", "a"), ["a..c"])
             self.assertEqual(bisect._range_specs("b", "c"), ["b~1..c", "b..c"])
 
+    def test_pickaxe_falls_back_to_next_range_spec(self):
+        calls = []
+
+        def fake_git(args, timeout=30):
+            calls.append(args)
+            if args[-1] == "b~1..b":
+                return unittest.mock.Mock(returncode=128, stdout="")
+            return unittest.mock.Mock(returncode=0, stdout="deadbeef fix\n")
+
+        with (
+            unittest.mock.patch.object(bisect, "resolve_sha", lambda sha: sha),
+            unittest.mock.patch.object(bisect, "_git", side_effect=fake_git),
+        ):
+            hits = bisect.get_pickaxe_commits("b", "c", ["is_lora_marlin"])
+
+        self.assertEqual(hits, {"is_lora_marlin": ["deadbeef fix"]})
+        self.assertEqual([c[-1] for c in calls], ["b~1..b", "b..b"])
+
 
 LORA_ERR = (
     "2026-12-04T11:12:01.1Z Traceback (most recent call last):\n"
@@ -418,6 +436,26 @@ class TestVerdictMemory(unittest.TestCase):
         first = _target(test_file="test_a.py")
         second = _target(test_file="test_b.py", first_failure_sha="f1")
         key = "extra-test-1-gpu-xpu|test_b.py|abc"
+        output = self._run(
+            [first, second], lambda *a: {key: {"first_failure_sha": "f1"}}
+        )
+        self.assertEqual(len(output["results"]), 1)
+        self.assertIn(key, output["memory"])
+
+    def test_job_level_failure_does_not_keep_stale_record_across_pass(self):
+        job_fail = _target(last_pass_sha="pass0000", first_failure_sha="new0fail")
+        key = "extra-test-1-gpu-xpu|test_b.py|abc"
+        output = self._run(
+            [job_fail], lambda *a: {key: {"first_failure_sha": "old0fail"}}
+        )
+        self.assertNotIn(key, output["memory"])
+
+    def test_job_level_failure_past_limit_keeps_same_streak_record(self):
+        first = _target(test_file="test_a.py")
+        second = _target(
+            job_name="other-job", last_pass_sha="pass0000", first_failure_sha="f1"
+        )
+        key = "other-job|test_b.py|abc"
         output = self._run(
             [first, second], lambda *a: {key: {"first_failure_sha": "f1"}}
         )
