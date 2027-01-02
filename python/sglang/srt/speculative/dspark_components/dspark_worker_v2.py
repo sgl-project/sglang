@@ -137,6 +137,7 @@ from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
+    from sglang.srt.models.dspark import BaseDSparkMarkovHead
 
 logger = logging.getLogger(__name__)
 
@@ -182,6 +183,29 @@ def _draft_requires_dp_sync(draft_spec: DraftParallelSpec) -> bool:
     return (
         get_parallel().attn_dp_enabled
         and draft_spec.tp_execution is DraftTPExecution.TARGET_LAYOUT
+    )
+
+
+def should_use_sharded_accept(
+    *,
+    greedy_draft: bool,
+    acceptance_estimator: Optional[OnlineAcceptanceEstimator],
+    markov_head: Optional[BaseDSparkMarkovHead],
+    target_vocab_size: int,
+    vp_sharded: bool = False,
+) -> bool:
+    if (
+        greedy_draft
+        or acceptance_estimator is not None
+        or markov_head is None
+        or markov_head.vocab_shard is None
+    ):
+        return False
+    # DsparkVpShard.enable_verify makes the remaining checks for a VP-sharded lm_head.
+    return vp_sharded or (
+        is_hip()
+        and not block_accept_estimate_enabled()
+        and markov_head.vocab_size == target_vocab_size
     )
 
 
@@ -555,12 +579,12 @@ class DSparkWorkerV2(BaseSpecWorker):
                 markov_head=markov_head,
                 prefill_coordination=self.enable_dp_spec_prefill_coordination,
             )
-        self._sharded_accept = (
-            (is_hip() or self._vp_shard is not None)
-            and not self._greedy_draft
-            and self._acceptance_estimator is None
-            and markov_head is not None
-            and markov_head.vocab_shard is not None
+        self._sharded_accept = should_use_sharded_accept(
+            greedy_draft=self._greedy_draft,
+            acceptance_estimator=self._acceptance_estimator,
+            markov_head=markov_head,
+            target_vocab_size=target_model_config.vocab_size,
+            vp_sharded=self._vp_shard is not None,
         )
         if self._sharded_accept and self._vp_shard is not None:
             self._sharded_accept = self._vp_shard.enable_verify(
