@@ -89,16 +89,20 @@ class AsyncDynamicbatchTokenizer:
                         if elapsed >= self.batch_wait_timeout_s:
                             break
 
-                        remaining_time = self.batch_wait_timeout_s - elapsed
                         try:
-                            prompt, kwargs, result_future = await asyncio.wait_for(
-                                self._queue.get(), remaining_time
-                            )
-                            prompts.append(prompt)
-                            kwargs_list.append(kwargs)
-                            result_futures.append(result_future)
-                        except asyncio.TimeoutError:
-                            break
+                            item = self._queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            remaining_time = self.batch_wait_timeout_s - elapsed
+                            try:
+                                item = await asyncio.wait_for(
+                                    self._queue.get(), remaining_time
+                                )
+                            except asyncio.TimeoutError:
+                                break
+                        prompt, kwargs, result_future = item
+                        prompts.append(prompt)
+                        kwargs_list.append(kwargs)
+                        result_futures.append(result_future)
 
                 # Log dynamic batch information
                 logger.debug(

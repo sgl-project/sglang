@@ -71,6 +71,50 @@ class TestAsyncDynamicbatchTokenizer:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "n, sizes, waits", [(1, [1], 0), (2, [2], 1), (5, [4, 1], 0)]
+    )
+    async def test_backlog_drain(self, async_tokenizer, monkeypatch, n, sizes, waits):
+        loop = asyncio.get_running_loop()
+        tokenizer = async_tokenizer
+        tokenizer._queue = asyncio.Queue()
+        batches, timeouts = [], []
+        wait_for = asyncio.wait_for
+
+        async def timed_get(coro, timeout):
+            timeouts.append(timeout)
+            return await wait_for(coro, timeout)
+
+        async def collect(prompts, kwargs, futures):
+            batches.append(list(zip(prompts, kwargs)))
+            for future in futures:
+                if not future.done():
+                    future.set_result(None)
+
+        monkeypatch.setattr(asyncio, "wait_for", timed_get)
+        monkeypatch.setattr(tokenizer, "_process_dynamic_batch", collect)
+        task = asyncio.create_task(tokenizer._dynamic_batch_loop())
+        try:
+            await asyncio.sleep(0)
+            assert not task.done() and not batches
+            entries = [(str(i), {"flag": i % 2}) for i in range(n)]
+            futures = [loop.create_future() for _ in entries]
+            if n > 1:
+                futures[0].cancel()
+            for (prompt, kwargs), future in zip(entries, futures):
+                tokenizer._queue.put_nowait((prompt, kwargs, future))
+            await wait_for(futures[-1], 2)
+            assert futures[0].cancelled() == (n > 1)
+            assert list(map(len, batches)) == sizes
+            assert [item for batch in batches for item in batch] == entries
+            assert len(timeouts) == waits
+            assert all(0 < t <= tokenizer.batch_wait_timeout_s for t in timeouts)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    @pytest.mark.asyncio
     async def test_single_request(self, async_tokenizer):
         """Test tokenizing a single request."""
         text = "hello world"
