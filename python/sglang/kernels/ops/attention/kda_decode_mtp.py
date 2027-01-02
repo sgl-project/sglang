@@ -202,7 +202,6 @@ def kda_decode_mtp_kernel(
     warp_idx = cute.arch.warp_idx()
     warp_idx = cute.arch.make_warp_uniform(warp_idx)
     i_hv, i_n, _ = cute.arch.block_idx()
-    _, n_grid, _ = cute.arch.grid_dim()
     head_off = i_hv * HEAD_DIM
     T_LOOP = 1 + NUM_SPEC
     # Conv-precompute warp budget: q/k/g each get P1_JOB_WARPS warps and split
@@ -299,6 +298,7 @@ def kda_decode_mtp_kernel(
     if slot < 0:
         cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(IS_RAGGED):
+            _, n_grid, _ = cute.arch.grid_dim()
             pad_bos = cu_seqlens[i_n]
             pad_eos = cu_seqlens[i_n + 1]
             pad_n = pad_eos - pad_bos
@@ -376,6 +376,7 @@ def kda_decode_mtp_kernel(
 
     if cutlass.const_expr(IS_RAGGED):
         # Cooperatively zero any uncovered tail in [cu_seqlens[N], T).
+        _, n_grid, _ = cute.arch.grid_dim()
         t_tail = cu_seqlens[n_grid] + i_n
         while t_tail < o.shape[1]:
             if tidx < HEAD_DIM:
@@ -936,9 +937,10 @@ def kda_decode_mtp_kernel(
                     raw_o = sOall[i_t * HEAD_DIM + v_idx]
                     gate = sOnormGate[i_t * HEAD_DIM + v_idx]
                     weight = sOnormWeight[v_idx]
-                    o[0, bos + i_t, i_hv, v_idx] = cutlass.BFloat16(
-                        raw_o * rms * weight * gate
-                    )
+                    if cutlass.const_expr(IS_RAGGED) or i_t < n_tok:
+                        o[0, bos + i_t, i_hv, v_idx] = cutlass.BFloat16(
+                            raw_o * rms * weight * gate
+                        )
 
 
 @cute.jit
