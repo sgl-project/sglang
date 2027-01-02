@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use dynamo_tokenizers::{traits::Encoder as _, FastTikTokenTokenizer};
 use serde_json::{json, Value};
 use sgl_router::config::{TokenizerBackend, TokenizerConfig};
 use sgl_router::tokenizer::{adapter, chat_formatter::ChatFormatter, stats::EncodeBackend};
+use sglang_processor::dynamo_tokenizers::{traits::Encoder as _, FastTikTokenTokenizer};
 use sha2::{Digest, Sha256};
 
 #[path = "../../fixtures/kimi_k3.rs"]

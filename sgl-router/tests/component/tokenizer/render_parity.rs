@@ -185,9 +185,11 @@ fn chat_render_parity_matrix() {
             if tokens.ids != case.expected_token_ids {
                 // Decode with special tokens kept, so a difference in them still fails.
                 let tokenizer = reg.get(&fixture.model_id).unwrap();
-                let rendered = adapter::decode_complete(&tokenizer, &tokens.ids, false).unwrap();
+                let rendered =
+                    sglang_processor::decode_complete(&tokenizer, &tokens.ids, false).unwrap();
                 let expected =
-                    adapter::decode_complete(&tokenizer, &case.expected_token_ids, false).unwrap();
+                    sglang_processor::decode_complete(&tokenizer, &case.expected_token_ids, false)
+                        .unwrap();
                 assert_eq!(
                     mask_dates(&rendered),
                     mask_dates(&expected),
@@ -249,7 +251,7 @@ fn check_image_chat(
         .collect();
     assert_eq!(images.len(), expected_images, "{name}: image placeholders");
     let tokenizer = reg.get(model).unwrap();
-    let decode = |ids: &[u32]| adapter::decode_complete(&tokenizer, ids, false).unwrap();
+    let decode = |ids: &[u32]| sglang_processor::decode_complete(&tokenizer, ids, false).unwrap();
     let glm_wrapped =
         chat_template.is_some_and(|t| t.contains("<|begin_of_image|><|image|><|end_of_image|>"));
     let glm_template = chat_template.is_some_and(|t| t.contains("<|image|>"));
