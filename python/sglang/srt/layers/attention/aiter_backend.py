@@ -3067,8 +3067,7 @@ class AiterAttnBackend(AttentionBackend):
         if bs == 0:
             return kv_indptr.zero_()
 
-        # Bound each repeated prefix reduction to one copy tile. Larger
-        # batches already have enough rows to parallelize the gather.
+        # Each copy block repeats the prefix scan, so limit it to one tile.
         if bs > KV_INDICES_BLOCK_SIZE:
             torch.cumsum(seq_lens, dim=0, out=kv_indptr[1:])
             indptr_block_size = 0
@@ -3076,8 +3075,8 @@ class AiterAttnBackend(AttentionBackend):
         else:
             indptr_block_size = triton.next_power_of_2(bs)
             width = self.max_kv_len if batch_max_kv_len is None else batch_max_kv_len
-            # Target at most 1024 programs across the batch. The device loop
-            # uses the live lengths even when a graph reuses a smaller grid.
+            # 1024 is a heuristic for a few programs per CU on MI300.
+            # The strided loop covers longer rows on a fixed replay grid.
             num_blocks = max(
                 1, min(triton.cdiv(width, KV_INDICES_BLOCK_SIZE), 1024 // bs)
             )
