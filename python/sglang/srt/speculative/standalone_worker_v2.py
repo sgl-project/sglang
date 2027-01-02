@@ -1,14 +1,9 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
-
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.runtime_context import get_spec
 from sglang.srt.speculative.draft_parallel import resolve_draft_parallel_layout
 from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
-
-if TYPE_CHECKING:
-    from sglang.srt.speculative.adaptive_runtime_state import AdaptiveController
 
 
 class StandaloneWorkerV2(EAGLEWorkerV2):
@@ -56,10 +51,6 @@ class StandaloneWorkerV2(EAGLEWorkerV2):
         self._validate_vocab_compatibility(
             target_vocab_size=self.target_worker.model_runner.model_config.vocab_size,
         )
-
-    def _init_adaptive_controller(self) -> Optional[AdaptiveController]:
-        # TODO: Adaptive speculative
-        return None
 
     def _validate_vocab_compatibility(
         self,
