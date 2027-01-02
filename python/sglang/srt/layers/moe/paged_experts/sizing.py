@@ -73,7 +73,9 @@ def static_budget_bytes(kv_configurator, pre_model_load_memory: float) -> int:
     from sglang.srt.utils.device import get_available_gpu_memory
 
     gc.collect()
-    free_gb = get_available_gpu_memory(kv_configurator.device, kv_configurator.gpu_id)
+    free_gb = get_available_gpu_memory(
+        kv_configurator.device, kv_configurator.gpu_id, for_sizing=True
+    )
     slack_gb = pre_model_load_memory * (1 - get_schedule().mem_fraction_static)
     mm_gb = mm_runtime_reservation_gb(
         is_multimodal=kv_configurator.model_config.is_multimodal,

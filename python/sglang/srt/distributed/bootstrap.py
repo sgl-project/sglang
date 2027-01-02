@@ -36,6 +36,7 @@ from sglang.srt.runtime_context import (
     get_device,
     get_exec,
     get_parallel,
+    get_resources,
     get_serving,
     should_use_elastic_mooncake_ep,
 )
@@ -220,11 +221,16 @@ def measure_pre_model_load_memory(*, device: str, is_draft_worker: bool) -> floa
 
     Call after parallel initialization and before allocating model weights.
     """
-    before_avail_memory = get_available_gpu_memory(device, get_device().gpu_id)
+    gpu_id = get_device().gpu_id
+    before_avail_memory = get_available_gpu_memory(device, gpu_id)
 
     maybe_wait_for_gated_launch(
         host=get_serving().host, port=get_parallel().gated_launch_port
     )
+
+    # Draft workers share the target's pre-load host budget.
+    if not is_draft_worker:
+        get_resources().integrated_gpu_reserve_bytes.pop(gpu_id, None)
 
     # Draft workers reuse the target pool config and may exist on only one PP
     # stage; including them in this WORLD reduction would deadlock on absent
@@ -232,19 +238,22 @@ def measure_pre_model_load_memory(*, device: str, is_draft_worker: bool) -> floa
     solo = get_exec().moe.is_ep_offset_joiner  # Solo boot: no WORLD peers yet.
     pre_model_load_memory = get_available_gpu_memory(
         device,
-        get_device().gpu_id,
+        gpu_id,
         distributed=get_world_group().world_size > 1 and not (is_draft_worker or solo),
         cpu_group=get_world_group().cpu_group,
+        for_sizing=True,
     )
-    local_gpu_memory = get_available_gpu_memory(device, get_device().gpu_id)
+    after_avail_memory = get_available_gpu_memory(device, gpu_id)
     if get_parallel().tp_size > 1 and not is_draft_worker:
         _check_tp_memory_balance(
             pre_model_load_memory=pre_model_load_memory,
-            local_gpu_memory=local_gpu_memory,
+            local_gpu_memory=get_available_gpu_memory(
+                device, gpu_id, empty_cache=False, for_sizing=True
+            ),
         )
     logger.info(
         f"Memory baseline taken. mem usage="
-        f"{(before_avail_memory - local_gpu_memory):.2f} GB"
+        f"{(before_avail_memory - after_avail_memory):.2f} GB"
     )
     return pre_model_load_memory
 

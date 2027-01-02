@@ -4,13 +4,16 @@ import subprocess
 import sys
 import unittest
 from array import array
+from contextlib import contextmanager
 from unittest import mock
 
 import numpy as np
 import torch
 from PIL import ExifTags, Image, ImageOps
 
+from sglang.srt.model_executor.graph_memory_usage import measure_graph_capture
 from sglang.srt.multimodal.media_io import _load_image, load_image
+from sglang.srt.runtime_context import get_resources
 from sglang.srt.utils.common import flatten_arrays_to_int64_tensor
 from sglang.srt.utils.device import (
     _get_device_sm_via_nvml,
@@ -275,7 +278,8 @@ class TestGetDeviceSmViaNvml(CustomTestCase):
 class TestAvailableGpuMemory(CustomTestCase):
     """Ranks sharing host RAM must respect both host and device headroom."""
 
-    def _available(
+    @contextmanager
+    def _memory(
         self,
         *,
         host,
@@ -291,6 +295,7 @@ class TestAvailableGpuMemory(CustomTestCase):
             probe.cache_clear()
             self.addCleanup(probe.cache_clear)
         with (
+            get_resources().override(integrated_gpu_reserve_bytes={}),
             mock.patch.object(torch.version, "hip", hip),
             mock.patch.object(torch, "cuda") as cuda,
             mock.patch("psutil.virtual_memory") as memory,
@@ -302,11 +307,33 @@ class TestAvailableGpuMemory(CustomTestCase):
             cuda.get_device_properties.side_effect = lambda i: mock.Mock(
                 is_integrated=integrated[i], total_memory=128 * gib
             )
-            cuda.mem_get_info.return_value = (free * gib, 128 * gib)
-            cuda.memory_allocated.return_value = allocated * gib
-            memory.return_value.available = host * gib
             kfd.return_value.glob.return_value = nodes
-            return get_available_gpu_memory("cuda", gpu_id, empty_cache=False)
+
+            def set_memory(*, host, free, allocated=0):
+                cuda.mem_get_info.return_value = (free * gib, 128 * gib)
+                cuda.memory_allocated.return_value = allocated * gib
+                memory.return_value.available = host * gib
+
+            set_memory(host=host, free=free, allocated=allocated)
+            yield set_memory
+
+    def _available(self, *, gpu_id=0, **kwargs):
+        with self._memory(gpu_id=gpu_id, **kwargs):
+            return get_available_gpu_memory("cuda", gpu_id, for_sizing=True)
+
+    def test_local_allocations_count_in_full(self):
+        """Host pressure can limit the budget without changing the measured allocation."""
+        for host, remaining in ((384, 84), (400, 84), (300, 75)):
+            with (
+                self.subTest(host=host),
+                self._memory(host=400, free=120, integrated=[True] * 4) as set_memory,
+            ):
+                before = get_available_gpu_memory("cuda", 0, for_sizing=True)
+                with measure_graph_capture("decode", "cuda", 0) as capture:
+                    set_memory(host=host, free=104)
+                after = get_available_gpu_memory("cuda", 0, for_sizing=True)
+                self.assertEqual(capture.usage.memory_gb, 16)
+                self.assertEqual((before, after), (100, remaining))
 
     def test_single_soc_includes_reclaimable_cache(self):
         self.assertEqual(self._available(hip=None, host=110, free=40), 110)

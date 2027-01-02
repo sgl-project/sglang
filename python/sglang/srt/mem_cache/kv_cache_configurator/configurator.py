@@ -3888,6 +3888,7 @@ class KVCacheConfigurator:
             self.gpu_id,
             distributed=not solo_join and get_parallel().launch_world_size > 1,
             cpu_group=get_parallel().world_group.cpu_group,
+            for_sizing=True,
         )
 
         slack_gb = pre_model_load_memory * (1 - get_schedule().mem_fraction_static)

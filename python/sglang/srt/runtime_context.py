@@ -704,6 +704,7 @@ class Resources(_FlagGroupBase):
     semantics kept in the owning modules' accessors (which are thin shims
     over these slots)."""
 
+    integrated_gpu_reserve_bytes: dict[int, int] = msgspec.field(default_factory=dict)
     # CUDA graph memory pool shared across the prefill and decode graph
     # backends (created lazily by model_executor.runner_utils.pool).
     graph_memory_pool: Any = None

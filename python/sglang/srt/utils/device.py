@@ -35,7 +35,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import get_platform, get_resources
 from sglang.srt.utils.common import check_pkg_version_at_least, get_bool_env_var, is_mlu
 
 logger = logging.getLogger(__name__)
@@ -481,12 +481,30 @@ def _integrated_gpu_count(num_gpus: int) -> int:
     return max(visible, len(ids)) if len(set(ids)) == 1 else visible
 
 
+def _integrated_gpu_budget(*, gpu_id: int, num_apus: int, free_bytes: int) -> int:
+    host_share = psutil.virtual_memory().available // num_apus
+    if num_apus == 1:
+        return min(free_bytes, host_share)
+
+    # Keep the initial gap between device free and its host share fixed.
+    # Each byte allocated locally then costs one byte of the original share.
+    reserve = get_resources().integrated_gpu_reserve_bytes.setdefault(
+        gpu_id, max(0, free_bytes - host_share)
+    )
+    return max(0, min(free_bytes - reserve, host_share))
+
+
 def get_available_gpu_memory(
-    device, gpu_id, distributed=False, empty_cache=True, cpu_group=None
+    device,
+    gpu_id,
+    distributed=False,
+    empty_cache=True,
+    cpu_group=None,
+    *,
+    for_sizing: bool = False,
 ):
-    """
-    Get available memory for cuda:gpu_id device.
-    When distributed is True, the available memory is the minimum available memory of all GPUs.
+    """Return free GiB, optionally reduced to the group minimum.
+    Set for_sizing to apply the shared host budget before reduction.
     """
     if device == "cuda":
         num_gpus = torch.cuda.device_count()
@@ -503,9 +521,10 @@ def get_available_gpu_memory(
         if empty_cache:
             empty_device_cache(torch.cuda)
         props = torch.cuda.get_device_properties(gpu_id)
-        if props.is_integrated and not is_hip():
+        num_apus = _integrated_gpu_count(num_gpus) if props.is_integrated else 0
+        if num_apus == 1 and not is_hip():
             # Jetson and DGX Spark can reclaim page cache omitted by mem_get_info.
-            free_gpu_memory = math.inf
+            free_gpu_memory = psutil.virtual_memory().available
         else:
             free_gpu_memory, total_gpu_memory = torch.cuda.mem_get_info(gpu_id)
             if is_hip():
@@ -524,11 +543,10 @@ def get_available_gpu_memory(
                     float(free_gpu_memory),
                     max(0.0, float(total_gpu_memory) - used_memory),
                 )
-        if props.is_integrated:
-            # HIP tracks the device pool, but host pressure is node-wide.
-            num_apus = _integrated_gpu_count(num_gpus)
-            host_share = psutil.virtual_memory().available // num_apus
-            free_gpu_memory = min(free_gpu_memory, host_share)
+            if num_apus and for_sizing:
+                free_gpu_memory = _integrated_gpu_budget(
+                    gpu_id=gpu_id, num_apus=num_apus, free_bytes=int(free_gpu_memory)
+                )
 
     elif device == "mlu":
         num_gpus = torch.mlu.device_count()

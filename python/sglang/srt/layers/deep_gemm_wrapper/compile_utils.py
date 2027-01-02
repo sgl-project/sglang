@@ -262,7 +262,7 @@ def _compile_deep_gemm_one_type_all(
 
         # Here the precompilation is only run on the first rank, so gpu_id should be 0
         memory_budget = get_available_gpu_memory(
-            device="cuda", gpu_id=torch.cuda.current_device()
+            device="cuda", gpu_id=torch.cuda.current_device(), for_sizing=True
         )
 
         # If the memory budget is less memory requirement, we need to reduce max_m to avoid out of memory, which might further cause hanging during warmup

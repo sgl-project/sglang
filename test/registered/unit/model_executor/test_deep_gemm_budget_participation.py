@@ -60,7 +60,7 @@ class TestDeepGemmBudgetParticipation(CustomTestCase):
         budgets = []
         budget_seen_by_draft = []
 
-        def available_memory(device, gpu_id, *, distributed, cpu_group):
+        def available_memory(device, gpu_id, *, distributed, cpu_group, for_sizing):
             if distributed:
                 reductions.append("world")
             return free_gb[0]

@@ -108,7 +108,7 @@ def handle_pd_role_switch(
             )
         try:
             available_graph_gb = get_available_gpu_memory(
-                scheduler.device, get_device().gpu_id
+                scheduler.device, get_device().gpu_id, for_sizing=True
             )
         except Exception as e:
             return _fail(

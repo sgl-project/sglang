@@ -180,6 +180,7 @@ def compute_post_capture_kv_resize(
         model_runner.gpu_id,
         distributed=not solo_join and get_parallel().launch_world_size > 1,
         cpu_group=get_parallel().world_group.cpu_group,
+        for_sizing=True,
     )
     # The free reading empties the cache first; keep the replay growth plus margin.
     headroom_gb = (

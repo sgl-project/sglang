@@ -369,6 +369,7 @@ def refresh_deep_gemm_layout_memory_budget(
         model_runner.gpu_id,
         distributed=not solo_join and get_parallel().launch_world_size > 1,
         cpu_group=world_group.cpu_group,
+        for_sizing=True,
     )
     budget_bytes = set_masked_standard_layout_memory_budget(
         int(available_memory_gb * (1 << 30)), all_rank=not solo_join

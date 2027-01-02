@@ -153,13 +153,14 @@ class SpecTpSync:
         return values
 
     def available_memory_gb(self, site: SpecTpSyncSite, device, gpu_id, *, group):
-        """Free GPU memory, reduced to the group minimum when ``site`` is on."""
+        """Graph budget in GiB, reduced to the group minimum when ``site`` is on."""
         distributed = self.enabled(site) and group.world_size > 1
         return get_available_gpu_memory(
             device,
             gpu_id,
             distributed=distributed,
             cpu_group=group.cpu_group if distributed else None,
+            for_sizing=True,
         )
 
     def group_all(self, site: SpecTpSyncSite, flag: bool, *, group) -> bool:
