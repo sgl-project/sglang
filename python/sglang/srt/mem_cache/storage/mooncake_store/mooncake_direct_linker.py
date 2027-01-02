@@ -33,6 +33,11 @@ from sglang.srt.mem_cache.hybrid_cache.linker_staging import (
     DEFAULT_STAGING_MB,
     LinkerPageStaging,
 )
+from sglang.srt.mem_cache.storage.mooncake_store.mooncake_cp_load import (
+    CPStripedLoad,
+    cp_load_plans_match,
+    cp_load_topology,
+)
 from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
     LinkerMLADedupBroadcaster,
 )
@@ -174,6 +179,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
     supports_batched_lookup = True
     # Set when this rank's KV objects are several head groups per page.
     page_staging: LinkerPageStaging | None = None
+    cp_group = None
 
     def __init__(
         self,
@@ -214,6 +220,18 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             1, int(extra_config.get("linker_load_threads", DEFAULT_LOAD_THREADS))
         )
         self.load_mode = extra_config.pop("load_mode", "layer_wise")
+        self.cp_loads: dict[int, CPStripedLoad] = {}
+        striped = extra_config.pop("cp_striped_load", False)
+        if not isinstance(striped, bool):
+            raise ValueError("cp_striped_load must be a boolean.")
+        if striped:
+            self.cp_group, self.cp_layout = cp_load_topology(
+                params,
+                self.pools,
+                tp_size=tp_size,
+                load_mode=self.load_mode,
+                staged=int(extra_config.get("linker_load_staging_mb", 0)) > 0,
+            )
         self.prefetch_async_lookup = extra_config.pop("prefetch_async_lookup", False)
         # A rank holding several head groups moves pages through GPU staging:
         # one range per object instead of one per (layer, K/V, token).
@@ -369,10 +387,12 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             logger.info(
                 "MLA linker rank-0 loading enabled: tp_rank=%d/%d", tp_rank, tp_size
             )
-        self.layer_done_counter = LayerWiseLoadCounter(
-            self.num_layers,
-            self._broadcast_loaded_layers if self.mla_broadcaster else None,
-        )
+        on_ready = None
+        if self.mla_broadcaster is not None:
+            on_ready = self._broadcast_loaded_layers
+        elif self.cp_group is not None:
+            on_ready = self._gather_cp_layers
+        self.layer_done_counter = LayerWiseLoadCounter(self.num_layers, on_ready)
         self.pending_loads: dict[str, list[PoolTransfer]] = {}
         self.gc_frozen = False
         self.lookup_queue: Queue[
@@ -699,9 +719,19 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         return self.pending_loads.pop(rid, None) is not None
 
     def finish_layer_wise_loading(self, counter_index: int) -> bool:
+        if self.cp_group is not None and counter_index in self.cp_loads:
+            # The forward may not touch the last sparse layers.
+            self._gather_cp_layers(counter_index, self.num_layers - 1)
+            cp_load = self.cp_loads.pop(counter_index)
+            return self.layer_done_counter.finish(counter_index) and not cp_load.failed
         # An MLA dedup peer's layers complete at start; its data arrives through
         # the broadcast on the forward stream, ordered before any later reuse.
         return self.layer_done_counter.finish(counter_index)
+
+    def _gather_cp_layers(self, index: int, threshold: int) -> None:
+        cp_load = self.cp_loads.get(index)
+        if cp_load is not None:
+            cp_load.gather_through(threshold, self.layer_done_counter.futures[index])
 
     def freeze_gc_once(self) -> None:
         if self.gc_frozen:
@@ -713,20 +743,32 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
 
     def start_layer_wise_loading(self) -> int:
         broadcaster = self.mla_broadcaster
-        if broadcaster is not None:
-            # Compare the logical load order (not local slots), including empty
-            # batches, before deciding collectively whether this batch can
-            # broadcast.
+        cp_group = self.cp_group
+        if broadcaster is not None or cp_group is not None:
+            # Compare logical load order including empty batches. Local slots
+            # may differ, but the collective shapes and order must match.
             plan = [
                 (rid, [(t.name, list(t.keys)) for t in transfers])
                 for rid, transfers in self.pending_loads.items()
             ]
-            digest = hashlib.sha256(repr(plan).encode()).digest()
-            digests = [None] * torch.distributed.get_world_size(self.tp_group)
-            torch.distributed.all_gather_object(digests, digest, group=self.tp_group)
-            if any(other != digest for other in digests):
-                logger.warning("MLA linker load plans differ; using all-rank reads.")
+            signature = (
+                (plan, self.num_layers, self.load_layer_group, self.cp_layout)
+                if cp_group is not None
+                else plan
+            )
+            digest = hashlib.sha256(repr(signature).encode()).digest()
+            if cp_group is not None:
+                matches = cp_load_plans_match(cp_group, digest)
+            else:
+                digests = [None] * torch.distributed.get_world_size(self.tp_group)
+                torch.distributed.all_gather_object(
+                    digests, digest, group=self.tp_group
+                )
+                matches = all(other == digest for other in digests)
+            if not matches:
+                logger.warning("Linker load plans differ; using all-rank reads.")
                 broadcaster = None
+                cp_group = None
         if not self.pending_loads:
             return -1
         self.freeze_gc_once()
@@ -734,6 +776,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.pending_loads = {}
 
         counter_index = self.layer_done_counter.update_producer()
+        if cp_group is not None and any(
+            t.name in self.cp_layout for batch in pending.values() for t in batch
+        ):
+            self.cp_loads[counter_index] = CPStripedLoad(cp_group, self.pools)
         if broadcaster is not None:
             indices = {}
             for transfers in pending.values():
@@ -865,6 +911,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 num_layers=self.num_layers, layer_group=self.load_layer_group
             )
             reads = [[] for _ in groups]
+            if self.cp_group is not None and counter_index in self.cp_loads:
+                self.cp_loads[counter_index].partition(batches, groups)
             if self.staging is None and self.page_staging is None:
                 reads = [
                     [
@@ -1217,6 +1265,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.load_queue.join()
         self.offload_queue.join()
         self.broadcast_loads.clear()
+        if self.cp_group is not None:
+            self.cp_loads.clear()
         while True:
             try:
                 self.offload_results.get_nowait()
