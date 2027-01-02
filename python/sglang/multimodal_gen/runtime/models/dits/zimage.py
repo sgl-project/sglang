@@ -308,7 +308,7 @@ class FeedForward(nn.Module):
         if (
             type(self.act) is SiluAndMul
             and FUSED_LINEAR_SWIGLU.is_enabled(self)
-            and can_use_linear_swiglu(self.w13, x)
+            and can_use_linear_swiglu(self.w13, x, activation=self.act)
         ):
             from sglang.multimodal_gen.runtime.layers.lora.linear import (
                 BaseLayerWithLoRA,

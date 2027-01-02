@@ -622,7 +622,7 @@ class Flux2FeedForward(nn.Module):
         if (
             type(self.act_fn) is Flux2SwiGLU
             and FUSED_LINEAR_SWIGLU.is_enabled(self)
-            and can_use_linear_swiglu(self.linear_in, x)
+            and can_use_linear_swiglu(self.linear_in, x, activation=self.act_fn)
         ):
             from sglang.multimodal_gen.runtime.layers.lora.linear import (
                 BaseLayerWithLoRA,

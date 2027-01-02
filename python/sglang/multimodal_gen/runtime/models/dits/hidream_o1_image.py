@@ -155,7 +155,7 @@ class HiDreamO1MLP(nn.Module):
         if (
             type(self.act_fn) is SiluAndMul
             and FUSED_LINEAR_SWIGLU.is_enabled(self)
-            and can_use_linear_swiglu(self.gate_up_proj, x)
+            and can_use_linear_swiglu(self.gate_up_proj, x, activation=self.act_fn)
         ):
             from sglang.multimodal_gen.runtime.layers.lora.linear import (
                 BaseLayerWithLoRA,

@@ -321,6 +321,15 @@ def test_dit_swiglu_sites_mount_cuda_graph_and_custom_act_bypass(site_kind: str)
         assert calls == 1
         torch.testing.assert_close(fused_out, exact_out, rtol=2e-2, atol=2e-2)
 
+        # Activation hooks can replace the input or output even on a stock module.
+        orig_act = getattr(mlp, act_attr)
+        with orig_act.register_forward_pre_hook(
+            lambda _m, args: torch.zeros_like(args[0])
+        ):
+            assert torch.count_nonzero(mlp(x)) == 0
+        with orig_act.register_forward_hook(lambda _m, _i, out: torch.zeros_like(out)):
+            assert torch.count_nonzero(mlp(x)) == 0
+
         # CUDA graph capture + replay matches eager fused output bit-for-bit.
         x_buf = x.clone()
         g = torch.cuda.CUDAGraph()
@@ -336,7 +345,6 @@ def test_dit_swiglu_sites_mount_cuda_graph_and_custom_act_bypass(site_kind: str)
                 a, b = t.chunk(2, dim=-1)
                 return F.silu(a) * b
 
-        orig_act = getattr(mlp, act_attr)
         setattr(mlp, act_attr, _CustomAct())
         try:
             with patch(

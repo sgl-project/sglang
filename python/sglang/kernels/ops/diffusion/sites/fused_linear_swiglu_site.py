@@ -263,7 +263,13 @@ def _input_independent_ok(linear: Any) -> bool:
     return can_use_linear_swiglu_static(linear)
 
 
-def can_use_linear_swiglu(linear: Any, x: torch.Tensor) -> bool:
+def _has_forward_hooks(module: nn.Module) -> bool:
+    return bool(module._forward_hooks or module._forward_pre_hooks)
+
+
+def can_use_linear_swiglu(
+    linear: nn.Module, x: torch.Tensor, *, activation: nn.Module | None = None
+) -> bool:
     """Whether ``silu(gate) * up`` of ``linear(x)`` can use the fused CuTe-DSL GEMM."""
     from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
 
@@ -278,19 +284,19 @@ def can_use_linear_swiglu(linear: Any, x: torch.Tensor) -> bool:
     cap = _supported_device_capacity()
     if cap is None:
         return False
+    if (
+        nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_forward_pre_hooks
+        or _has_forward_hooks(linear)
+        or (activation is not None and _has_forward_hooks(activation))
+    ):
+        return False
     if isinstance(linear, BaseLayerWithLoRA):
-        if linear.lora_active:
+        if linear.lora_active or _has_forward_hooks(linear.base_layer):
             return False
         base = linear.base_layer
     else:
         base = linear
-    if (
-        getattr(linear, "_forward_hooks", None)
-        or getattr(linear, "_forward_pre_hooks", None)
-        or getattr(base, "_forward_hooks", None)
-        or getattr(base, "_forward_pre_hooks", None)
-    ):
-        return False
     weight = getattr(base, "weight", None)
     if (
         weight is None
