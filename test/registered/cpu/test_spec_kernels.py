@@ -1060,6 +1060,7 @@ class TestAssignCacheLocKernels(CustomTestCase):
         torch.testing.assert_close(out_cache_loc, ref, atol=0, rtol=0)
 
     def test_assign_req_to_token_pool(self):
+        """Scatters slots into per-request rows; duplicate pool rows must raise, not silently alias."""
         bs, pool_len, num_reqs = 3, 32, 5
         req_pool_indices = torch.tensor([2, 4, 1], dtype=torch.int32)
         req_to_token = torch.zeros((num_reqs, pool_len), dtype=torch.int32)
@@ -1085,6 +1086,25 @@ class TestAssignCacheLocKernels(CustomTestCase):
             ] = out_cache_loc[offset : offset + length].to(torch.int32)
             offset += length
         torch.testing.assert_close(req_to_token, req_to_token_ref, atol=0, rtol=0)
+
+        # Duplicate req_pool_indices must be rejected before any scatter,
+        # leaving req_to_token untouched (issue #61259).
+        dup_indices = torch.tensor([1, 1], dtype=torch.int32)
+        dup_start = start_offset[:2]
+        dup_end = end_offset[:2]
+        dup_total = int((dup_end - dup_start).sum())
+        snapshot = req_to_token.clone()
+        for indices in (dup_indices, dup_indices.to(torch.int64)):
+            with self.assertRaises(RuntimeError):
+                torch.ops.sgl_kernel.assign_req_to_token_pool_cpu(
+                    indices,
+                    req_to_token,
+                    dup_start,
+                    dup_end,
+                    out_cache_loc[:dup_total],
+                    pool_len,
+                )
+            torch.testing.assert_close(req_to_token, snapshot, atol=0, rtol=0)
 
 
 class TestCopyAllLayerKvCache(CustomTestCase):
