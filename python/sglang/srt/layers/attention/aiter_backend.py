@@ -4973,6 +4973,9 @@ class AiterAttnBackend(AttentionBackend):
         forward_batch: ForwardBatch,
         save_kv_cache=True,
         sinks=None,
+        # DCP MLA already returns (output, LSE); callers pass this so the
+        # prefill graph wrapper knows to expect the pair.
+        return_lse: bool = False,
     ):
         self.logits_soft_cap = layer.logit_cap
 
@@ -6308,6 +6311,9 @@ class AiterAttnBackend(AttentionBackend):
         forward_batch: ForwardBatch,
         save_kv_cache=True,
         sinks=None,
+        # DCP MLA already returns (output, LSE); callers pass this so the
+        # prefill graph wrapper knows to expect the pair.
+        return_lse: bool = False,
     ):
         # fp8 Q here is the fused rope kernel's padded asm-decode input; a
         # reshape would copy it out of its padded rows.

@@ -3306,6 +3306,7 @@ class DeepseekSparseAttnBackend(
         llama_4_scaling: Optional[torch.Tensor] = None,
         attn_sink: Optional[torch.Tensor] = None,
         asm_q8: bool = False,
+        return_lse: bool = False,
     ) -> torch.Tensor:
         causal = not layer.is_cross_attention
         metadata = self.forward_metadata
@@ -3755,6 +3756,7 @@ class DeepseekSparseAttnBackend(
         llama_4_scaling: Optional[torch.Tensor] = None,
         attn_sink: Optional[torch.Tensor] = None,
         asm_q8: bool = False,
+        return_lse: bool = False,
     ) -> torch.Tensor:
         causal = not layer.is_cross_attention
         metadata = self.forward_metadata

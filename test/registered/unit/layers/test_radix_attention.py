@@ -221,6 +221,38 @@ def breakable_capture_scope(batch, backend):
         yield
 
 
+def test_breakable_replay_returns_lse_requested_by_keyword():
+    """DCP requests the pair without setting the batch's MHA flag."""
+    layer = RadixAttention(2, 3, 1.0, 2, 0)
+    q = torch.zeros(4, 2, 3)
+    captured_batch = make_state_batch()
+    live_batch = make_state_batch()
+    live_batch.global_num_token_non_padded_cpu = 1
+    capture = _FakeCapture()
+
+    def attention(query, key, value, actual_layer, batch, save_kv_cache, **kwargs):
+        assert batch is live_batch and not batch.mha_return_lse
+        assert kwargs["return_lse"] is True
+        return torch.ones_like(query), torch.full((query.shape[0], 2), 2.0)
+
+    backend = SimpleNamespace(forward=attention)
+    with (
+        breakable_capture_scope(captured_batch, backend),
+        record_prefill_attention_breaks() as breaks,
+        use_breakable_capture_recorder(capture),
+    ):
+        output, lse = layer(q, q, q, captured_batch, return_lse=True)
+
+    (replay_break,) = capture.breaks
+    with (
+        attention_scope(live_batch, backend, raw_num_tokens=1),
+        replay_prefill_attention_breaks(breaks, "graph 4"),
+    ):
+        replay_break()
+    assert torch.all(output[:1] == 1) and torch.count_nonzero(output[1:]) == 0
+    assert torch.all(lse[:1] == 2) and torch.count_nonzero(lse[1:]) == 0
+
+
 def test_breakable_replay_restores_each_captured_break_in_order():
     """Capture records the state at each break it registers, per layer in order;
     replay restores it at that break, so a layer that breaks twice in different
