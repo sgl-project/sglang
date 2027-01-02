@@ -656,6 +656,7 @@ class _ThinkToolCallDetector(BaseReasoningFormatDetector):
     """In these formats a tool call ends thinking for the rest of this turn."""
 
     _tool_start_tail = ""
+    _tool_before_opener = False
 
     def _detect_and_parse_impl(self, text: str) -> StreamingParseResult:
         # A first opener after the tool boundary belongs to the call. It
@@ -676,6 +677,7 @@ class _ThinkToolCallDetector(BaseReasoningFormatDetector):
             self._tool_start_tail = pending[1 - len(self.tool_start_token) :]
             tool = self._find_tool_start(pending)
             if tool != -1 and self.think_start_token not in pending[:tool]:
+                self._tool_before_opener = True
                 self.stripped_think_start = True
         return super()._parse_streaming_increment_impl(new_text)
 
@@ -1517,7 +1519,7 @@ class Nemotron3Detector(_ThinkToolCallDetector):
         )
 
 
-class GraniteThinkingDetector(BaseReasoningFormatDetector):
+class GraniteThinkingDetector(_ThinkToolCallDetector):
     """Detector for Granite 4.2 thinking models (ibm-granite/granite-4.2-*).
 
     Strips leading newlines from content after </think> — the Granite chat
@@ -1549,7 +1551,8 @@ class GraniteThinkingDetector(BaseReasoningFormatDetector):
 
     def detect_and_parse(self, text: str) -> StreamingParseResult:
         ret = self._detect_and_parse_impl(text)
-        think_end_present = self.think_end_token in text
+        before_call = text.partition(self.tool_start_token)[0]
+        think_end_present = self.think_end_token in before_call
         # HF plugin swaps when parsed content is absent (text ends at </think>);
         # newline-only content the plugin strips itself, without swapping.
         content_absent = think_end_present and not ret.normal_text
@@ -1571,7 +1574,7 @@ class GraniteThinkingDetector(BaseReasoningFormatDetector):
         if (
             was_in_reasoning
             or self._in_reasoning
-            or self.stripped_think_start
+            or (self.stripped_think_start and not self._tool_before_opener)
             or ret.reasoning_text
         ):
             self._reasoning_seen = True

@@ -1581,6 +1581,27 @@ class TestGraniteThinkingDetector(CustomTestCase):
     def setUp(self):
         self.detector = GraniteThinkingDetector()
 
+    def test_literal_think_tags_in_tool_argument(self):
+        """Only a reasoning block before the call can consume a leading newline."""
+        call = (
+            "<tool_call>\n<function=caption>\n"
+            "<parameter=text>x<think>y</think>z</parameter>\n"
+            "</function>\n</tool_call>"
+        )
+        for forced, prefix, expected in (
+            (False, "\n", ("", "\n" + call)),
+            (True, "A</think>\n", ("A", call)),
+        ):
+            text = prefix + call
+            with self.subTest(forced=forced):
+                detector = GraniteThinkingDetector(force_reasoning=forced)
+                result = detector.detect_and_parse(text)
+                self.assertEqual((result.reasoning_text, result.normal_text), expected)
+            for chunks in ([text], list(text)):
+                with self.subTest(forced=forced, chunks=len(chunks)):
+                    detector = GraniteThinkingDetector(force_reasoning=forced)
+                    self.assertEqual(_stream_detector(detector, chunks), expected)
+
     def test_leading_newline_stripped(self):
         text = "<think>reasoning</think>\nHello"
         result = self.detector.detect_and_parse(text)
