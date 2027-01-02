@@ -190,7 +190,7 @@ def _mqa_logits_row_chunks(
 
 
 class IndexerKPool(MultiPlatformOp):
-    # gfx942: the prefill logits inputs FlyDSL is built for at load; None: Triton
+    # gfx950 / gfx942: the prefill logits inputs FlyDSL is built for at load; None: Triton
     _flydsl_logits_inputs: Optional[FlyDSLLogitsInputs] = None
 
     def __init__(
@@ -303,7 +303,7 @@ class IndexerKPool(MultiPlatformOp):
         self.block_size = block_size
         self.scale_fmt = scale_fmt
         self.softmax_scale = self.head_dim**-0.5
-        if is_gfx942_supported():
+        if is_gfx95_supported() or is_gfx942_supported():
             from sglang.srt.layers.attention.dsa import dsa_indexer_hip
 
             self._flydsl_logits_inputs = dsa_indexer_hip.kpool_flydsl_logits_inputs(
@@ -1090,25 +1090,25 @@ class IndexerKPool(MultiPlatformOp):
         flydsl_inputs: Optional[FlyDSLLogitsInputs] = None,
     ) -> torch.Tensor:
         """Ragged MQA logits: DeepGEMM on CUDA; on ROCm AITER's Triton kernel,
-        or its FlyDSL one for inputs as ``flydsl_inputs`` (gfx942)."""
+        or its FlyDSL one for inputs as ``flydsl_inputs`` (gfx950 / gfx942)."""
         if is_hip():
-            from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
-
-            logits_fn = fp8_mqa_logits
+            logits_fn = None
             if flydsl_inputs is not None:
                 from sglang.srt.layers.attention.dsa import dsa_indexer_hip
 
-                logits_fn = (
-                    dsa_indexer_hip.flydsl_prefill_logits_fn(
-                        inputs=flydsl_inputs,
-                        q=q_fp8,
-                        kv=k_fp8,
-                        weights=weights,
-                        ks=starts,
-                        ke=ends,
-                    )
-                    or fp8_mqa_logits
+                logits_fn = dsa_indexer_hip.flydsl_prefill_logits_fn(
+                    inputs=flydsl_inputs,
+                    q=q_fp8,
+                    kv=k_fp8,
+                    k_scale=k_scale,
+                    weights=weights,
+                    ks=starts,
+                    ke=ends,
                 )
+            if logits_fn is None:
+                from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
+
+                logits_fn = fp8_mqa_logits
             # above 2 GiB of fp32 logits the Triton kernel abort()s (ROCm/aiter#5114);
             # rows are independent, so block the queries, FlyDSL's along with them
             num_q, num_k = q_fp8.shape[0], k_fp8.shape[0]

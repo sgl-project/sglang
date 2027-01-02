@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 from typing import TYPE_CHECKING, Any, Callable, Optional, Tuple
 
 import msgspec
@@ -893,55 +894,89 @@ def warmup_flydsl_prefill_logits(
     clean_logits: bool,
     device: Optional[torch.device] = None,
 ) -> bool:
-    """gfx942: False when FlyDSL fp8_mqa_logits cannot score ``inputs``;
+    """gfx950 / gfx942: False when FlyDSL fp8_mqa_logits cannot score ``inputs``;
     else it is built now, as each variant JIT-compiles at its first launch."""
-    return _build_flydsl_prefill_logits(inputs, clean_logits, device)
+    if not (_is_gfx95 or _is_gfx942):
+        return False
+    if device is None or (device.type == "cuda" and device.index is None):
+        device = torch.device("cuda", torch.cuda.current_device())
+    forced_variant = os.environ.get("FLYDSL_FP8_MQA_LOGITS_VARIANT") or None
+    return _build_flydsl_prefill_logits(inputs, clean_logits, device, forced_variant)
+
+
+def _is_positive_pow2(n: int) -> bool:
+    return n > 0 and (n & (n - 1)) == 0
 
 
 # positional: functools.cache keys keyword arguments by the order a call writes them
 @functools.cache
 def _build_flydsl_prefill_logits(
-    inputs: FlyDSLLogitsInputs, clean_logits: bool, device: Optional[torch.device]
+    inputs: FlyDSLLogitsInputs,
+    clean_logits: bool,
+    device: torch.device,
+    forced_variant: Optional[str],
 ) -> bool:
-    if not _is_gfx942:
-        return False
     logits_fn = _prefill_mqa_logits_fn()
     if logits_fn.__name__ != "flydsl_fp8_mqa_logits":
         return False
-    device = device or torch.device("cuda", torch.cuda.current_device())
     config = f"{inputs}, clean_logits={clean_logits} on {device}"
-    # the gfx942 kernel's 16x16x32 MFMA tiles 16 heads and 32 dims
-    if inputs.num_heads % 16 or inputs.head_dim % 32:
+    # AITER FlyDSL auto-picks 32x32x64 e4m3fn MFMA on gfx950 and 16x16x32 on gfx942.
+    supported = (
+        _is_positive_pow2(inputs.num_heads)
+        and _is_positive_pow2(inputs.head_dim)
+        and (
+            inputs.num_heads >= (16 if forced_variant else 32)
+            and inputs.head_dim in (64, 128)
+            and inputs.q_dtype == torch.float8_e4m3fn
+            and inputs.kv_dtype == torch.float8_e4m3fn
+            if _is_gfx95
+            else inputs.num_heads >= 16 and inputs.head_dim >= 32
+        )
+    )
+    if not supported:
         logger.info(
-            "DSA indexer: FlyDSL prefill logits not used for %s: shape not tiled.",
+            "DSA indexer: FlyDSL prefill logits not used for %s: shape or dtype unsupported.",
             config,
         )
         return False
-    variant = "none launched"
+    label = "none launched"
     try:
-        from aiter.ops.flydsl.fp8_mqa_logits_kernels import KERNEL_VARIANTS
+        if _is_gfx95:
+            # gfx950 KERNEL_VARIANTS holds 30 tuning kernels; _auto_variant only
+            # switches on streaming (keys > 2 * rows) vs non-streaming.
+            launches = (
+                ((4, 8192, None),)
+                if forced_variant
+                else ((4, 8192, None), (64, 128, None))
+            )
+        else:
+            from aiter.ops.flydsl.fp8_mqa_logits_kernels import KERNEL_VARIANTS
 
-        # keys: twice AITER's _SplitPolicy.min_seq_len_kv for gfx942 (4096),
-        # so the launch also splits the keys over the CUs and queries the device once
-        rows, keys = 4, 8192
+            # keys: twice AITER's _SplitPolicy.min_seq_len_kv for gfx942 (4096),
+            # so the launch also splits the keys over the CUs and queries the device once
+            launches = (*((4, 8192, v) for v in KERNEL_VARIANTS), (4, 8192, None))
+        max_rows = max(r for r, _, _ in launches)
+        max_keys = max(k for _, k, _ in launches)
         q = torch.zeros(
-            (rows, inputs.num_heads, inputs.head_dim), dtype=torch.uint8, device=device
+            (max_rows, inputs.num_heads, inputs.head_dim),
+            dtype=torch.uint8,
+            device=device,
         )
-        kv = torch.zeros((keys, inputs.head_dim), dtype=torch.uint8, device=device)
-        scale = torch.ones(keys, dtype=torch.float32, device=device)
+        kv = torch.zeros((max_keys, inputs.head_dim), dtype=torch.uint8, device=device)
+        scale = torch.ones(max_keys, dtype=torch.float32, device=device)
         weights = torch.ones(
-            (rows, inputs.num_heads), dtype=torch.float32, device=device
+            (max_rows, inputs.num_heads), dtype=torch.float32, device=device
         )
-        starts = torch.zeros(rows, dtype=torch.int32, device=device)
-        ends = torch.full((rows,), keys, dtype=torch.int32, device=device)
-        # None last: AITER's own choice, which raises when it has no variant to launch
-        for variant in (*KERNEL_VARIANTS, None):
+        starts = torch.zeros(max_rows, dtype=torch.int32, device=device)
+        for rows, keys, variant in launches:
+            label = f"{variant or 'auto'} ({rows}x{keys})"
+            ends = torch.full((rows,), keys, dtype=torch.int32, device=device)
             logits_fn(
-                q.view(inputs.q_dtype),
-                kv.view(inputs.kv_dtype),
-                scale,
-                weights,
-                starts,
+                q[:rows].view(inputs.q_dtype),
+                kv[:keys].view(inputs.kv_dtype),
+                scale[:keys],
+                weights[:rows],
+                starts[:rows],
                 ends,
                 clean_logits=clean_logits,
                 variant=variant,
@@ -952,7 +987,7 @@ def _build_flydsl_prefill_logits(
             "DSA indexer: FlyDSL prefill logits warmup failed for %s (variant: %s); "
             "keeping Triton.",
             config,
-            variant or "AITER's own choice",
+            label,
             exc_info=True,
         )
         return False
@@ -963,7 +998,7 @@ def _build_flydsl_prefill_logits(
 def kpool_flydsl_logits_inputs(
     *, num_heads: int, head_dim: int
 ) -> Optional[FlyDSLLogitsInputs]:
-    """gfx942: the k-pool indexer's prefill logits inputs, built for FlyDSL now;
+    """gfx950 / gfx942: the k-pool indexer's prefill logits inputs, built for FlyDSL now;
     None when the build is refused or fails (the indexer keeps Triton)."""
     from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
 
@@ -983,27 +1018,38 @@ def flydsl_prefill_logits_fn(
     inputs: FlyDSLLogitsInputs,
     q: torch.Tensor,
     kv: torch.Tensor,
+    k_scale: torch.Tensor,
     weights: torch.Tensor,
     ks: torch.Tensor,
     ke: torch.Tensor,
 ) -> Optional[Callable]:
     """FlyDSL fp8_mqa_logits, or None for rows other than ``inputs`` built at load;
-    it reads weights and windows by raw pointer: contiguous fp32 and int32, or None."""
+    it reads scales, weights and windows by raw pointer: contiguous fp32 and int32, or None."""
+    if (
+        q.shape[1] == inputs.num_heads
+        and q.shape[2] == inputs.head_dim
+        and q.dtype == inputs.q_dtype
+        and kv.dtype == inputs.kv_dtype
+        and k_scale.dtype == torch.float32
+        and k_scale.is_contiguous()
+        and weights.dtype == torch.float32
+        and weights.shape == (q.shape[0], inputs.num_heads)
+        and weights.is_contiguous()
+        and ks.dtype == torch.int32
+        and ks.is_contiguous()
+        and ke.dtype == torch.int32
+        and ke.is_contiguous()
+    ):
+        return _prefill_mqa_logits_fn()
     given = FlyDSLLogitsInputs(
         num_heads=q.shape[1], head_dim=q.shape[2], q_dtype=q.dtype, kv_dtype=kv.dtype
     )
-    if (
-        given == inputs
-        and weights.dtype == torch.float32
-        and weights.is_contiguous()
-        and ks.dtype == torch.int32
-        and ke.dtype == torch.int32
-    ):
-        return _prefill_mqa_logits_fn()
     print_info_once(
         f"DSA indexer: FlyDSL prefill logits built for {inputs} skipped, keeping "
-        f"Triton: got {given}, weights {weights.dtype} (contiguous: "
-        f"{weights.is_contiguous()}), windows {ks.dtype} / {ke.dtype}"
+        f"Triton: got {given}, k_scale {k_scale.dtype} (contiguous: "
+        f"{k_scale.is_contiguous()}), weights {weights.dtype} {tuple(weights.shape)} "
+        f"(contiguous: {weights.is_contiguous()}), windows {ks.dtype}/{ke.dtype} "
+        f"(contiguous: {ks.is_contiguous()}/{ke.is_contiguous()})"
     )
     return None
 
