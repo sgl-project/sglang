@@ -159,9 +159,13 @@ def list_models(keyword: str | None) -> None:
     if keyword and keyword.strip() and not key:
         print(f"No Cookbook model matches {keyword}.")
         return
+    models = load_models()
     by_page = defaultdict(list)
-    for model in load_models():
+    for model in models:
         if key in "".join(_words(model.path)) or key in "".join(_words(model.series)):
+            by_page[model.page].append(model)
+    if keyword and not by_page:
+        for model in _match_base(keyword, models, known_quants(models)):
             by_page[model.page].append(model)
     if not by_page:
         print(f"No Cookbook model matches {keyword}.")
