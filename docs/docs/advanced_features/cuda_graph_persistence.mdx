@@ -100,3 +100,37 @@ RuntimeError: [Foundry] could not reserve the allocation region at base_addr=<ba
 ```
 
 The first two are followed by the CUDA out-of-memory error of the allocation that failed.
+
+## Muse Spark
+
+Muse Spark (NVFP4) with the DFlash2 draft on 8x H200, TP 8 / EP 8, with the flags of the [cookbook's](/cookbook/autoregressive/Meta/MuseSparkOpen) "H200 / Low Latency / NVFP4" command. Breakable prefill graphs and the target / draft verify graphs are persisted.
+
+Set these on every start (plain, `save` and `load` alike):
+
+```bash
+# Muse Spark's launch defaults turn these on; persistence supports none of them.
+export SGLANG_ENABLE_CUDA_GRAPH_DEDUP=0
+export SGLANG_ENABLE_GRAPH_POOL_BORROW=0
+export SGLANG_ENABLE_GRAPH_POOL_PRECARVE=0
+export SGLANG_ENABLE_POST_CAPTURE_KV_SIZING=0
+export NCCL_CUMEM_ENABLE=0
+# Pinned by Foundry on save / load; set them on the plain start too.
+export TORCHDYNAMO_DISABLE=1
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+```
+
+```bash
+# First start: capture and write the archive.
+python -m sglang.launch_server \
+  --model-path <Muse Spark NVFP4 checkpoint> \
+  --speculative-algorithm DFLASH --speculative-draft-model-path <DFlash2 draft> \
+  --trust-remote-code --tp-size 8 --ep-size 8 \
+  --reasoning-parser muse --tool-call-parser muse \
+  --cuda-graph-backend-prefill breakable \
+  --disable-custom-all-reduce --enable-torch-symm-mem \
+  --cuda-graph-persistence save --cuda-graph-persistence-config muse_foundry.toml
+
+# Later starts: the same command with --cuda-graph-persistence load.
+```
+
+`muse_foundry.toml` sets `region_size = "256GB"` and `workspace_root`. The cookbook's `--enable-hierarchical-cache --hicache-size 200` is left out: HiCache disables persistence. `--disable-custom-all-reduce --enable-torch-symm-mem` are what Foundry pins on `save` / `load`.

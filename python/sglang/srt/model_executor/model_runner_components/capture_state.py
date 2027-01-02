@@ -21,8 +21,9 @@ def prepare_capture_state(
     is_draft_worker: bool,
     is_ep_scale_joiner: bool,
 ) -> None:
-    """Build the MoE dispatchers' buffers / expert maps and the logits all-gather state;
-    without persistence the first warmup forward builds the same objects."""
+    """Build the MoE dispatchers' buffers / expert maps, the logits all-gather state and
+    the model's weight-derived caches; without persistence the first warmup forward
+    builds the same objects."""
     from sglang.srt.layers.logits_processor import prebuild_lm_head_vp_gathers
 
     # Their workspaces are finalized next, with or without persistence.
@@ -42,12 +43,30 @@ def prepare_capture_state(
         0 if is_draft_worker else prebuild_logits_gatherers(model, dtype=dtype)
     )
     _probe_flashinfer_norm_cluster_size()
-    if num_dispatchers or num_gatherers:
+    model_state = _model_state(model, "prebuild_capture_state")
+    if num_dispatchers or num_gatherers or any(model_state.values()):
         log_info_on_rank0(
             logger,
             f"Prebuilt capture state: {num_dispatchers} MoE dispatchers, "
-            f"{num_gatherers} logits gatherers.",
+            f"{num_gatherers} logits gatherers{_described(model_state)}.",
         )
+
+
+def _model_state(model: nn.Module, hook: str) -> dict[str, int]:
+    # One protocol for new support: a module whose first forward creates state lazily
+    # builds it in this optional method, under the rule its forward uses, and returns
+    # {what: how many} for the log. Modules the configuration did not build are absent.
+    state: dict[str, int] = {}
+    for module in model.modules():
+        prebuild = getattr(module, hook, None)
+        if prebuild is not None:
+            for what, count in prebuild().items():
+                state[what] = state.get(what, 0) + count
+    return state
+
+
+def _described(state: dict[str, int]) -> str:
+    return "".join(f", {count} {what}" for what, count in state.items())
 
 
 def _probe_flashinfer_norm_cluster_size() -> None:

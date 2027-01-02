@@ -173,6 +173,14 @@ def _norm_quant_op(comm: WorkspaceLease, n: int, eps: float):
     return _NORM_QUANT_OP
 
 
+def prebuild_gemm_ag_norm_fp4_quant(
+    comm: WorkspaceLease, *, n: int, eps: float
+) -> None:
+    """Build and compile the op :func:`gemm_ag_norm_fp4_quant` runs for an ``n``-wide
+    projection; its first call does the same, collectively on every rank."""
+    _norm_quant_op(comm, n, eps)
+
+
 def gemm_ag_norm_fp4_quant(
     comm: WorkspaceLease,
     x: torch.Tensor,
