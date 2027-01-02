@@ -23,6 +23,7 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
+from sglang.srt.function_call.utils import convert_string_union_value
 
 logger = logging.getLogger(__name__)
 
@@ -56,23 +57,129 @@ def _iter_tool_names(tools: Sequence[Tool]) -> List[str]:
     return sorted(names, key=len, reverse=True)
 
 
+def _schema_string_state(
+    schema: Any, defs: Mapping[str, Any], depth: int = 0
+) -> bool | None:
+    # Optional[str] arrives as anyOf [{type: string}, {type: null}] (the
+    # shape Pydantic generates), so resolve through schema compositions
+    # and local refs, skipping the null alternative. Returns None when
+    # the schema carries no type information (e.g. a description-only
+    # allOf entry), so the caller can look at the next alternative
+    # instead of treating it as a non-string type.
+    if not isinstance(schema, Mapping) or depth > 10:
+        return None
+    arg_type = schema.get("type")
+    if isinstance(arg_type, str):
+        return arg_type == "string"
+    if isinstance(arg_type, (list, tuple)):
+        return "string" in arg_type if arg_type else None
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/$defs/"):
+        return _schema_string_state(defs.get(ref.rsplit("/", 1)[-1]), defs, depth + 1)
+    for keyword in ("anyOf", "oneOf", "allOf"):
+        alternatives = schema.get(keyword)
+        if not isinstance(alternatives, (list, tuple)):
+            continue
+        for alternative in alternatives:
+            if _schema_is_null(alternative, defs, depth + 1):
+                continue
+            state = _schema_string_state(alternative, defs, depth + 1)
+            if state is not None:
+                return state
+    return None
+
+
+def _schema_is_string(schema: Any, defs: Mapping[str, Any], depth: int = 0) -> bool:
+    return _schema_string_state(schema, defs, depth) is True
+
+
+def _resolve_union_schema(
+    schema: Any, defs: Mapping[str, Any], depth: int = 0
+) -> Mapping[str, Any]:
+    # A union can hide behind a $ref ({"$ref": "#/$defs/MaybeStr"}) or an
+    # allOf wrapper; _schema_is_string follows both, so the union checks
+    # must resolve through them too, or a null/list/object spelling would
+    # be kept as text. Returns the schema carrying anyOf/oneOf, or the
+    # innermost schema reached when there is no union.
+    if not isinstance(schema, Mapping) or depth > 10:
+        return {}
+    if "anyOf" in schema or "oneOf" in schema:
+        return schema
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/$defs/"):
+        target = defs.get(ref.rsplit("/", 1)[-1])
+        if isinstance(target, Mapping):
+            return _resolve_union_schema(target, defs, depth + 1)
+        return schema
+    alternatives = schema.get("allOf")
+    if isinstance(alternatives, (list, tuple)):
+        for alternative in alternatives:
+            resolved = _resolve_union_schema(alternative, defs, depth + 1)
+            if "anyOf" in resolved or "oneOf" in resolved:
+                return resolved
+    return schema
+
+
+def _schema_is_null(schema: Any, defs: Mapping[str, Any], depth: int = 0) -> bool:
+    if not isinstance(schema, Mapping) or depth > 10:
+        return False
+    arg_type = schema.get("type")
+    if arg_type == "null":
+        return True
+    if isinstance(arg_type, (list, tuple)) and arg_type:
+        return all(item == "null" for item in arg_type)
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/$defs/"):
+        return _schema_is_null(defs.get(ref.rsplit("/", 1)[-1]), defs, depth + 1)
+    alternatives = schema.get("allOf")
+    if isinstance(alternatives, (list, tuple)):
+        return any(
+            _schema_is_null(alternative, defs, depth + 1)
+            for alternative in alternatives
+        )
+    return False
+
+
 def _is_string_type(tool_name: str, arg_name: str, tools: Sequence[Tool]) -> bool:
     for tool in tools:
         if tool.function.name != tool_name:
             continue
-        properties = _tool_parameters(tool).get("properties", {})
+        parameters = _tool_parameters(tool)
+        properties = parameters.get("properties", {})
         if not isinstance(properties, Mapping):
             return False
-        arg_schema = properties.get(arg_name, {})
-        if not isinstance(arg_schema, Mapping):
-            return False
-        arg_type = arg_schema.get("type")
-        if isinstance(arg_type, str):
-            return arg_type == "string"
-        if isinstance(arg_type, Sequence):
-            return "string" in arg_type
-        return False
+        defs = parameters.get("$defs", {})
+        if not isinstance(defs, Mapping):
+            defs = {}
+        return _schema_is_string(properties.get(arg_name, {}), defs)
     return False
+
+
+def _string_or_union_value(
+    value: str, tool_name: str, arg_name: str, tools: Sequence[Tool]
+) -> Any:
+    """Keep the text, unless a union also allows the null, list or object
+    it spells (the template writes non-strings with ``tojson``)."""
+    for tool in tools:
+        if tool.function.name != tool_name:
+            continue
+        parameters = _tool_parameters(tool)
+        properties = parameters.get("properties", {})
+        if not isinstance(properties, Mapping):
+            return value
+        defs = parameters.get("$defs", {})
+        if not isinstance(defs, Mapping):
+            defs = {}
+        schema = _resolve_union_schema(properties.get(arg_name, {}), defs)
+        alternatives = schema.get("anyOf") or schema.get("oneOf") or ()
+        if not isinstance(alternatives, (list, tuple)):
+            alternatives = ()
+        if value == "null" and any(
+            _schema_is_null(item, defs) for item in alternatives
+        ):
+            return None
+        return convert_string_union_value(value, dict(schema), dict(parameters))
+    return value
 
 
 def _deserialize(value: str) -> Any:
@@ -145,10 +252,15 @@ def _parse_payload(payload: str, tools: Sequence[Tool]) -> tuple[str, Dict[str, 
 
     for key, value in PARAM_REGEX.findall(params_text):
         arg_key = key.strip()
-        arg_val = value.strip()
-        if not _is_string_type(tool_name, arg_key, tools):
-            arg_val = _deserialize(arg_val)
-        arguments[arg_key] = arg_val
+        # The template writes string values with nothing around them, so
+        # their whitespace is part of the value; trim only before parsing
+        # a non-string.
+        if _is_string_type(tool_name, arg_key, tools):
+            arguments[arg_key] = _string_or_union_value(
+                value, tool_name, arg_key, tools
+            )
+        else:
+            arguments[arg_key] = _deserialize(value.strip())
 
     return tool_name, arguments
 

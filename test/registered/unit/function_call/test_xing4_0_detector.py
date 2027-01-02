@@ -101,6 +101,154 @@ class TestXing4_0DetectorNonStream(CustomTestCase):
 
         self.assertEqual(json.loads(result.calls[0].parameters), {"city": "123"})
 
+    def test_string_argument_keeps_its_whitespace(self):
+        # The template writes string values with nothing around them, so
+        # leading indentation and a final newline belong to the value.
+        city = "    Paris\n"
+        text = _tag_call("get_weather", [("city", city), ("count", " 42 ")])
+
+        result = Xing4_0Detector().detect_and_parse(text, self.tools)
+        _, streamed = _stream(text, self.tools, chunked=True)
+
+        for calls in (result.calls, streamed):
+            self.assertEqual(
+                json.loads(calls[0].parameters), {"city": city, "count": 42}
+            )
+
+        # Optional[str] arrives as anyOf string/null; same preservation.
+        tools = _tools()
+        tools[0].function.parameters["properties"]["city"] = {
+            "anyOf": [{"type": "string"}, {"type": "null"}]
+        }
+        result = Xing4_0Detector().detect_and_parse(text, tools)
+        self.assertEqual(
+            json.loads(result.calls[0].parameters), {"city": city, "count": 42}
+        )
+
+    def test_string_union_keeps_null_list_and_object_values(self):
+        # The template writes non-strings with tojson, so a union member
+        # spelled null/[...]/ {...} must not come back as a string.
+        cases = [
+            (
+                {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                "null",
+                None,
+            ),
+            (
+                {
+                    "anyOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string"}},
+                    ]
+                },
+                '["a", "b"]',
+                ["a", "b"],
+            ),
+            (
+                {"anyOf": [{"type": "string"}, {"type": "object"}]},
+                '{"k": "v"}',
+                {"k": "v"},
+            ),
+        ]
+        for schema, raw, expected in cases:
+            tools = _tools()
+            tools[0].function.parameters["properties"]["city"] = schema
+            text = _tag_call("get_weather", [("city", raw)])
+            result = Xing4_0Detector().detect_and_parse(text, tools)
+            self.assertEqual(json.loads(result.calls[0].parameters), {"city": expected})
+
+    def test_string_union_behind_ref_or_all_of_keeps_non_string_values(self):
+        # The union can hide behind a $ref or an allOf wrapper; the
+        # null/list/object spellings must still decode, and a string
+        # member must still keep its whitespace.
+        maybe_str = {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        str_or_list = {
+            "anyOf": [
+                {"type": "string"},
+                {"type": "array", "items": {"type": "string"}},
+            ]
+        }
+        str_or_dict = {"anyOf": [{"type": "string"}, {"type": "object"}]}
+        cases = [
+            ({"$ref": "#/$defs/MaybeStr"}, {"MaybeStr": maybe_str}, "null", None),
+            (
+                {"allOf": [{"$ref": "#/$defs/MaybeStr"}]},
+                {"MaybeStr": maybe_str},
+                "null",
+                None,
+            ),
+            ({"allOf": [maybe_str]}, None, "null", None),
+            (
+                {"$ref": "#/$defs/StrOrList"},
+                {"StrOrList": str_or_list},
+                '["a", "b"]',
+                ["a", "b"],
+            ),
+            (
+                {"allOf": [{"$ref": "#/$defs/StrOrList"}]},
+                {"StrOrList": str_or_list},
+                '["a", "b"]',
+                ["a", "b"],
+            ),
+            ({"allOf": [str_or_dict]}, None, '{"k": "v"}', {"k": "v"}),
+            (
+                {"anyOf": [{"type": "string"}, {"$ref": "#/$defs/Null"}]},
+                {"Null": {"type": "null"}},
+                "null",
+                None,
+            ),
+            (
+                {"$ref": "#/$defs/MaybeStr"},
+                {"MaybeStr": maybe_str},
+                "    Paris\n",
+                "    Paris\n",
+            ),
+            # A $ref to a null type listed before the string member, and
+            # a description-only allOf entry, must not mask the string
+            # type (whitespace stripped) either.
+            (
+                {"anyOf": [{"$ref": "#/$defs/Null"}, {"type": "string"}]},
+                {"Null": {"type": "null"}},
+                "    Paris\n",
+                "    Paris\n",
+            ),
+            (
+                {"anyOf": [{"$ref": "#/$defs/Null"}, {"type": "string"}]},
+                {"Null": {"type": "null"}},
+                "null",
+                None,
+            ),
+            (
+                {"allOf": [{"description": "city name"}, {"type": "string"}]},
+                None,
+                "    Paris\n",
+                "    Paris\n",
+            ),
+            (
+                {
+                    "allOf": [
+                        {"description": "city name"},
+                        {"$ref": "#/$defs/MaybeStr"},
+                    ]
+                },
+                {"MaybeStr": maybe_str},
+                "null",
+                None,
+            ),
+        ]
+        for schema, defs, raw, expected in cases:
+            with self.subTest(schema=schema, raw=raw):
+                tools = _tools()
+                parameters = tools[0].function.parameters
+                parameters["properties"]["city"] = schema
+                if defs is not None:
+                    parameters["$defs"] = defs
+                text = _tag_call("get_weather", [("city", raw)])
+                result = Xing4_0Detector().detect_and_parse(text, tools)
+                self.assertEqual(
+                    json.loads(result.calls[0].parameters), {"city": expected}
+                )
+
     def test_json_format_is_supported(self):
         text = _json_call("get_time", {"timezone": "UTC"})
 
