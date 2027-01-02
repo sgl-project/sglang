@@ -366,6 +366,99 @@ class TestMinimaxM3Streaming(CustomTestCase):
         self.assertEqual(sorted({c.tool_index for c in all_calls}), [0, 1])
 
 
+class TestMinimaxM3RepeatedParameter(CustomTestCase):
+    """A repeated parameter name keeps its first value in both parse modes;
+    streamed arguments never contain duplicate JSON members."""
+
+    _EXPECTED = {"city": "London", "unit": "C"}
+
+    def setUp(self):
+        self.tools = [
+            function_tool(
+                name="get_weather",
+                description="Get weather information",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "unit": {"type": "string"},
+                    },
+                },
+            )
+        ]
+
+    def test_repeated_param_keeps_first_value_in_both_modes(self):
+        segments = (
+            _WEATHER_SEGMENTS[0],
+            '<invoke name="get_weather">',
+            "<city>London",
+            "</city>",
+            "<city>Tokyo",
+            "</city>",
+            "<unit>C",
+            "</unit>",
+            "</invoke>",
+            _WEATHER_SEGMENTS[-1],
+        )
+        calls, _ = _parse_segments(segments, self.tools)
+        self.assertEqual(calls[0]["args"], self._EXPECTED)
+        self.assertEqual(_stream_segments(segments, self.tools), calls)
+
+        wire = _wire(*segments)
+        for size in (1, 7, len(wire)):
+            with self.subTest(chunk_size=size):
+                detector = MinimaxM3Detector()
+                all_calls = []
+                for i in range(0, len(wire), size):
+                    all_calls += detector.parse_streaming_increment(
+                        wire[i : i + size], self.tools
+                    ).calls
+                raw = _collect_streamed_tool_calls(all_calls)[0]["parameters"]
+                pairs = json.loads(raw, object_pairs_hook=list)
+                self.assertEqual(dict(pairs), self._EXPECTED)
+                self.assertEqual(len(pairs), len({k for k, _ in pairs}))
+
+    def test_skipped_duplicate_at_end_emits_no_comma(self):
+        """A duplicate in final position leaves no dangling comma behind."""
+        segments = (
+            _WEATHER_SEGMENTS[0],
+            '<invoke name="get_weather">',
+            "<city>London",
+            "</city>",
+            "<unit>C",
+            "</unit>",
+            "<city>Tokyo",
+            "</city>",
+            "</invoke>",
+            _WEATHER_SEGMENTS[-1],
+        )
+        calls, _ = _parse_segments(segments, self.tools)
+        self.assertEqual(calls[0]["args"], self._EXPECTED)
+        self.assertEqual(_stream_segments(segments, self.tools), calls)
+
+    def test_param_name_reusable_across_invokes(self):
+        """The duplicate tracker resets per invoke; a later call may repeat
+        an earlier call's parameter names."""
+        segments = (
+            _WEATHER_SEGMENTS[0],
+            '<invoke name="get_weather">',
+            "<city>Beijing",
+            "</city>",
+            "<city>Shanghai",
+            "</city>",
+            "</invoke>",
+            '<invoke name="get_weather">',
+            "<city>Tokyo",
+            "</city>",
+            "</invoke>",
+            _WEATHER_SEGMENTS[-1],
+        )
+        calls, _ = _parse_segments(segments, self.tools)
+        args = [c["args"] for c in calls]
+        self.assertEqual(args, [{"city": "Beijing"}, {"city": "Tokyo"}])
+        self.assertEqual(_stream_segments(segments, self.tools), calls)
+
+
 class TestMinimaxM3Malformed(CustomTestCase):
     def setUp(self):
         self.tools = _make_tools()
@@ -533,6 +626,9 @@ class TestMinimaxM3SchemaLessContainers(CustomTestCase):
         )
 
     def test_item_beside_named_children_stays_object(self):
+        """A named sibling keeps an inferred <item> list an object; repeated
+        items fold back into that list in both parse modes. Only repeated
+        invoke parameters are first-wins."""
         segments = self._fetch(
             "<meta>",
             "<item>a",
@@ -542,6 +638,43 @@ class TestMinimaxM3SchemaLessContainers(CustomTestCase):
             "</meta>",
         )
         self._assert_body(segments, {"meta": {"item": "a", "name": "b"}})
+
+        segments = self._fetch(
+            "<meta>",
+            "<item>a",
+            "</item>",
+            "<name>b",
+            "</name>",
+            "<item>c",
+            "</item>",
+            "</meta>",
+        )
+        self._assert_body(
+            segments, {"meta": {"item": ["a", "c"], "name": "b"}}
+        )
+
+        segments = self._fetch(
+            "<item>a",
+            "</item>",
+            "<name>b",
+            "</name>",
+            "<item>c",
+            "</item>",
+        )
+        expected = {"item": ["a", "c"], "name": "b"}
+        self._assert_body(segments, expected)
+
+        wire = _wire(*segments)
+        for size in (1, 7, len(wire)):
+            with self.subTest(chunk_size=size):
+                detector = MinimaxM3Detector()
+                all_calls = []
+                for i in range(0, len(wire), size):
+                    all_calls += detector.parse_streaming_increment(
+                        wire[i : i + size], self.tools
+                    ).calls
+                raw = _collect_streamed_tool_calls(all_calls)[0]["parameters"]
+                self.assertEqual(json.loads(raw)["body"], expected)
 
     def test_array_of_bare_objects(self):
         segments = (
