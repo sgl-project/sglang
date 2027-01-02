@@ -562,6 +562,9 @@ class SchedulerBatchResultProcessor:
             next_token_ids = next_token_ids.tolist()
             self.move_logprobs_to_cpu(batch=batch, logits_output=logits_output)
             self.materialize_sampling_mask_output(batch.reqs, logits_output)
+            empty_sampling_rows = self._materialize_empty_sampling_rows(
+                logits_output, result
+            )
             materialize_typed_customized_info(logits_output)
 
             self._validate_pp_skip_output_comm(batch, result, still_in_batch_rows)
@@ -600,6 +603,14 @@ class SchedulerBatchResultProcessor:
                     discard_finish_reason = self.get_sampling_mask_finish_reason(
                         status=status
                     )
+                if (
+                    should_commit_output
+                    and discard_finish_reason is None
+                    and empty_sampling_rows is not None
+                    and i < len(empty_sampling_rows)
+                    and empty_sampling_rows[i]
+                ):
+                    discard_finish_reason = self.get_empty_sampling_row_finish_reason()
                 if (
                     batch.return_hidden_states
                     and logits_output.hidden_states is not None
@@ -1235,6 +1246,9 @@ class SchedulerBatchResultProcessor:
             )
         if result.copy_done is not None:
             result.copy_done.synchronize()
+        empty_sampling_rows = self._materialize_empty_sampling_rows(
+            result.logits_output, result
+        )
         next_token_ids = result.next_token_ids
         # CUDA workers return a tensor, MLX a host list[int].
         if torch.is_tensor(next_token_ids):
@@ -1250,6 +1264,13 @@ class SchedulerBatchResultProcessor:
                 accept_lens = result.accept_lens_cpu = result.accept_lens.tolist()
                 stride = _get_speculative_output_stride(result)
             for i, req in enumerate(batch.reqs):
+                if (
+                    empty_sampling_rows is not None
+                    and i < len(empty_sampling_rows)
+                    and empty_sampling_rows[i]
+                ):
+                    output_ids.append([])
+                    continue
                 run = next_token_ids[i * stride : i * stride + accept_lens[i]]
                 # The beam coordinator commits a beam row's tokens.
                 if (
@@ -1264,6 +1285,13 @@ class SchedulerBatchResultProcessor:
         else:
             for i, req in enumerate(batch.reqs):
                 if req is batch.chunked_req:
+                    output_ids.append([])
+                    continue
+                if (
+                    empty_sampling_rows is not None
+                    and i < len(empty_sampling_rows)
+                    and empty_sampling_rows[i]
+                ):
                     output_ids.append([])
                     continue
                 if req.grammar is not None and still_in_batch_rows[i]:
@@ -1347,6 +1375,11 @@ class SchedulerBatchResultProcessor:
             return
         if result.copy_done is not None:
             result.copy_done.synchronize()
+        empty_sampling_rows = self._materialize_empty_sampling_rows(
+            result.logits_output, result
+        )
+        if empty_sampling_rows is not None and any(empty_sampling_rows):
+            return
         still_in_batch_rows = self._rows_still_in_batch(batch)
         auxiliary_output_starts = self.snapshot_auxiliary_output_starts(batch, result)
         logits_output = result.logits_output
@@ -1474,6 +1507,9 @@ class SchedulerBatchResultProcessor:
             result.can_run_cuda_graph,
         )
         self.materialize_sampling_mask_output(batch.reqs, logits_output)
+        empty_sampling_rows = self._materialize_empty_sampling_rows(
+            logits_output, result
+        )
         if not result.output_emitted:
             materialize_typed_customized_info(logits_output)
 
@@ -1559,6 +1595,14 @@ class SchedulerBatchResultProcessor:
                 sampling_mask_finish_reason = self.get_sampling_mask_finish_reason(
                     status=status
                 )
+            elif (
+                empty_sampling_rows is not None
+                and i < len(empty_sampling_rows)
+                and empty_sampling_rows[i]
+            ):
+                sampling_mask_finish_reason = (
+                    self.get_empty_sampling_row_finish_reason()
+                )
             if sampling_mask_finish_reason is not None:
                 req.request_finish(sampling_mask_finish_reason)
                 new_accept_len = 0
@@ -1572,7 +1616,9 @@ class SchedulerBatchResultProcessor:
             # longer than its tokens under overlap, so no checkpoint.
             grammar_rejected = not is_spec and result.grammar_rejected_rows[i]
             if sampling_mask_finish_reason is not None or grammar_rejected:
-                if grammar_rejected:
+                if grammar_rejected or (
+                    sampling_mask_finish_reason is not None and req.grammar is not None
+                ):
                     req.grammar.finished = req.finished()
                 num_uncommitted_tokens += (
                     result.num_correct_drafts_per_req_cpu[i]
@@ -1878,6 +1924,30 @@ class SchedulerBatchResultProcessor:
         return FINISH_ABORT(
             "The sampling backend selected a token outside its captured sampling "
             "support.",
+            HTTPStatus.INTERNAL_SERVER_ERROR,
+            "InternalServerError",
+        )
+
+    @staticmethod
+    def _materialize_empty_sampling_rows(
+        logits_output: Optional[LogitsProcessorOutput],
+        result: Optional[GenerationBatchResult] = None,
+    ) -> Optional[List[bool]]:
+        if result is not None and result.empty_sampling_rows is not None:
+            return result.empty_sampling_rows
+        if logits_output is None or logits_output.empty_sampling_rows is None:
+            return None
+        raw = logits_output.empty_sampling_rows
+        rows = [bool(x) for x in (raw.tolist() if torch.is_tensor(raw) else raw)]
+        logits_output.empty_sampling_rows = None
+        if result is not None:
+            result.empty_sampling_rows = rows
+        return rows
+
+    @staticmethod
+    def get_empty_sampling_row_finish_reason() -> FINISH_ABORT:
+        return FINISH_ABORT(
+            "All tokens were masked out during sampling.",
             HTTPStatus.INTERNAL_SERVER_ERROR,
             "InternalServerError",
         )

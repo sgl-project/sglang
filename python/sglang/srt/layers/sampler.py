@@ -191,6 +191,12 @@ class Sampler(nn.Module):
             sampling_info.sampling_support_logprobs_capture_indices
         )
         sampling_mask_capture = None
+        empty_sampling_rows: Optional[torch.Tensor] = None
+        if sampling_info.facts.edits_logits:
+            empty_sampling_rows = (~(logits > float("-inf")).any(dim=-1)).to(
+                torch.uint8
+            )
+        logits_output.empty_sampling_rows = empty_sampling_rows
 
         if sampling_info.facts.all_greedy:
             if _use_aiter and not _disable_aiter_greedy_sample:
@@ -334,6 +340,8 @@ class Sampler(nn.Module):
             logprob_result.write_output_to(logits_output)
 
         self._sync_token_ids_across_tp(batch_next_token_ids, sampling_info)
+        if empty_sampling_rows is not None:
+            self._sync_empty_rows_across_tp(empty_sampling_rows, sampling_info)
 
         if return_sampling_mask:
             assert sampling_mask_batch_indices is not None
@@ -343,6 +351,7 @@ class Sampler(nn.Module):
                         sampling_mask_batch_indices,
                         batch_next_token_ids,
                         sampling_support_logprobs_capture_indices,
+                        empty_sampling_rows=empty_sampling_rows,
                     )
                 )
             else:
@@ -525,14 +534,29 @@ class Sampler(nn.Module):
         batch_indices: torch.Tensor,
         batch_next_token_ids: torch.Tensor,
         support_capture_indices: Optional[torch.Tensor],
+        *,
+        empty_sampling_rows: Optional[torch.Tensor] = None,
     ) -> SamplingMaskOutput:
         token_ids = batch_next_token_ids.index_select(0, batch_indices).to(torch.int32)
         num_requests = batch_indices.numel()
+        lengths = torch.ones(num_requests, dtype=torch.int32, device=token_ids.device)
+        statuses = torch.full(
+            (num_requests,),
+            SamplingMaskStatus.OK,
+            dtype=torch.int32,
+            device=token_ids.device,
+        )
+        if empty_sampling_rows is not None:
+            captured_empty = empty_sampling_rows.index_select(0, batch_indices) != 0
+            lengths = torch.where(captured_empty, torch.zeros_like(lengths), lengths)
+            statuses = torch.where(
+                captured_empty,
+                torch.full_like(statuses, SamplingMaskStatus.INVALID),
+                statuses,
+            )
         return SamplingMaskOutput(
             token_ids=token_ids.view(-1, 1),
-            lengths=torch.ones(
-                num_requests, dtype=torch.int32, device=token_ids.device
-            ),
+            lengths=lengths,
             selected_logprobs=torch.zeros(
                 num_requests, dtype=torch.float32, device=token_ids.device
             ),
@@ -545,12 +569,7 @@ class Sampler(nn.Module):
                 if support_capture_indices is not None
                 else None
             ),
-            statuses=torch.full(
-                (num_requests,),
-                SamplingMaskStatus.OK,
-                dtype=torch.int32,
-                device=token_ids.device,
-            ),
+            statuses=statuses,
         )
 
     def _build_sampling_mask_output(
@@ -857,6 +876,28 @@ class Sampler(nn.Module):
                     group=self.tp_sync_group,
                 )
 
+    def _sync_empty_rows_across_tp(
+        self, empty_sampling_rows: torch.Tensor, sampling_info: SamplingBatchInfo
+    ):
+        if (
+            SYNC_TOKEN_IDS_ACROSS_TP or sampling_info.grammars
+        ) and dist.is_initialized():
+            if dist.get_world_size(self.tp_sync_group) > 1:
+                dist.all_reduce(
+                    empty_sampling_rows,
+                    op=dist.ReduceOp.MAX,
+                    group=self.tp_sync_group,
+                )
+            if (
+                self.cp_sync_group is not None
+                and dist.get_world_size(self.cp_sync_group) > 1
+            ):
+                dist.all_reduce(
+                    empty_sampling_rows,
+                    op=dist.ReduceOp.MAX,
+                    group=self.cp_sync_group,
+                )
+
     def compute_logprobs_only(
         self,
         logits_output: LogitsProcessorOutput,
@@ -909,6 +950,30 @@ def create_sampler(backend: Optional[str] = None) -> Sampler:
     raise ValueError(
         f"Unknown sampling backend '{backend}'. Register it via register_sampler_backend()."
     )
+
+
+def _sanitize_sampling_probs(probs: torch.Tensor) -> torch.Tensor:
+    """Replace non-finite and negative probability entries with 0.0 in place."""
+    return probs.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0).clamp_min_(0.0)
+
+
+def _multinomial_with_empty_row_fallback(
+    weights: torch.Tensor, *, preserve_weights: bool = False
+) -> torch.Tensor:
+    """Sample 1 column per row via torch.multinomial without triggering a
+    device-side assert when all tokens in a row have been masked out."""
+    _sanitize_sampling_probs(weights)
+    empty_rows = ~(weights.sum(dim=-1) > 0)
+    col0 = weights[:, 0].clone() if preserve_weights else weights[:, 0]
+    weights[:, 0] = torch.where(
+        empty_rows,
+        torch.ones((), dtype=weights.dtype, device=weights.device),
+        col0,
+    )
+    sampled_index = torch.multinomial(weights, num_samples=1)
+    if preserve_weights:
+        weights[:, 0] = col0
+    return sampled_index
 
 
 def top_k_top_p_min_p_filter_sorted_probs_torch(
@@ -974,7 +1039,9 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
     )
 
     if sampling_seeds is None:
-        sampled_index = torch.multinomial(probs_sort, num_samples=1)
+        sampled_index = _multinomial_with_empty_row_fallback(
+            probs_sort, preserve_weights=return_filtered_probs
+        )
     else:
         # NOTE: when using top-k/top-p/min-p sampling, we need to modify probs before we
         # apply log to get logprobs. Therefore, we cannot use log_softmax directly.
@@ -985,6 +1052,8 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
             del probs_sort
         logprobs.log_()
         sampled_index = multinomial_with_seed(logprobs, sampling_seeds, positions)
+        if return_filtered_probs:
+            _sanitize_sampling_probs(probs_sort)
 
     if return_filtered_probs:
         selected_weight = torch.gather(probs_sort, 1, sampled_index).view(-1)
@@ -1157,7 +1226,9 @@ def sampling_from_probs_torch(
             q.clamp_min_(torch.finfo(torch.float32).tiny)
             sampled_index = (probs.float() / q).argmax(dim=-1, keepdim=True)
         else:
-            sampled_index = torch.multinomial(probs, num_samples=1)
+            sampled_index = _multinomial_with_empty_row_fallback(
+                probs, preserve_weights=True
+            )
     else:
         # Deterministic sampling: convert probs to logprobs and use gumbel trick
         if probs.device.type == "mlu":
