@@ -27,9 +27,15 @@ def get_hf_cache_dir() -> str:
     if HF_HUB_AVAILABLE:
         return constants.HF_HUB_CACHE
 
-    # Fallback to environment variable or default
-    hf_home = os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface"))
-    return os.path.join(hf_home, "hub")
+    # Honor Hub's cache precedence; empty overrides are not cache paths.
+    cache_home = os.environ.get("XDG_CACHE_HOME") or "~/.cache"
+    hf_home = os.environ.get("HF_HOME") or os.path.join(cache_home, "huggingface")
+    hub = (
+        os.environ.get("HF_HUB_CACHE")
+        or os.environ.get("HUGGINGFACE_HUB_CACHE")
+        or os.path.join(hf_home, "hub")
+    )
+    return os.path.expandvars(os.path.expanduser(hub))
 
 
 def find_stale_artifacts(cache_dir: str) -> List[Path]:
