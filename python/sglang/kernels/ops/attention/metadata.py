@@ -292,15 +292,27 @@ def _fused_decode_metadata_kernel(
     pid_b = tl.program_id(0)
     pid_c = tl.program_id(1)
 
-    # One block computes the sequence lengths and prefix sum.
+    # One block computes the sequence lengths and prefix sum. The cumsum is
+    # vectorized in 256-row chunks so arbitrary batch sizes stay exact.
     if pid_b == 0 and pid_c == 0:
         acc = 0
-        for idx in range(B):
-            seq = tl.load(seq_lens + idx * seq_lens_stride_0)
-            val = (seq + SEQ_LEN_DELTA).to(tl.int32)
-            tl.store(cache_seqlens_int32 + idx * cache_seqlens_int32_stride_0, val)
-            tl.store(cu_seqlens_k + idx * cu_seqlens_k_stride_0, acc)
-            acc += val
+        for chunk_start in range(0, B, 256):
+            idx = chunk_start + tl.arange(0, 256)
+            chunk_mask = idx < B
+            seq = tl.load(seq_lens + idx * seq_lens_stride_0, mask=chunk_mask, other=0)
+            val = tl.where(chunk_mask, (seq + SEQ_LEN_DELTA).to(tl.int32), 0)
+            tl.store(
+                cache_seqlens_int32 + idx * cache_seqlens_int32_stride_0,
+                val,
+                mask=chunk_mask,
+            )
+            prefix = tl.cumsum(val) - val + acc
+            tl.store(
+                cu_seqlens_k + idx * cu_seqlens_k_stride_0,
+                prefix,
+                mask=chunk_mask,
+            )
+            acc += tl.sum(val, 0)
         tl.store(cu_seqlens_k + B * cu_seqlens_k_stride_0, acc)
 
     if SKIP_PAGE_TABLE:
@@ -312,49 +324,53 @@ def _fused_decode_metadata_kernel(
     num_live_pages = tl.minimum(
         tl.cdiv(seq_len + SEQ_LEN_DELTA, PAGE_SIZE), max_seq_pages
     )
-    col_start = pid_c * BLOCK_COLS
-    if not ZERO_TAIL and col_start >= num_live_pages:
-        return
-
-    row_idx = tl.load(req_pool_indices + pid_b * req_pool_indices_stride_0)
-    cols = col_start + tl.arange(0, BLOCK_COLS)
-    live_mask = cols < num_live_pages
-    token_ids = tl.load(
-        req_to_token
-        + row_idx * req_to_token_stride_0
-        + cols * PAGE_SIZE * req_to_token_stride_1,
-        mask=live_mask,
-        other=0,
-        cache_modifier=".cg",
+    num_col_tiles = (
+        tl.cdiv(max_seq_pages, BLOCK_COLS)
+        if ZERO_TAIL
+        else tl.cdiv(num_live_pages, BLOCK_COLS)
     )
-    store_mask = cols < max_seq_pages if ZERO_TAIL else live_mask
-    full_pages = _resolve_metadata_page_ids(
-        token_ids, live_mask, PAGE_SIZE, full_v2p, full_v2p_stride_0
-    )
-    tl.store(
-        page_table + pid_b * page_table_stride_0 + cols * page_table_stride_1,
-        full_pages,
-        mask=store_mask,
-        cache_modifier=".cg",
-    )
-    if swa_page_table is not None:
-        swa_pages = _resolve_metadata_page_ids(
-            token_ids,
-            live_mask,
-            PAGE_SIZE,
-            swa_v2p,
-            swa_v2p_stride_0,
-            full_to_swa_index_mapping,
-            full_to_swa_mapping_stride_0,
+    offs_b = pid_b.to(tl.int64)
+    row_idx = tl.load(req_pool_indices + pid_b * req_pool_indices_stride_0).to(tl.int64)
+    for col_tile in range(pid_c, num_col_tiles, tl.num_programs(1)):
+        col_start = col_tile * BLOCK_COLS
+        cols = col_start + tl.arange(0, BLOCK_COLS)
+        live_mask = cols < num_live_pages
+        token_ids = tl.load(
+            req_to_token
+            + row_idx * req_to_token_stride_0
+            + cols * PAGE_SIZE * req_to_token_stride_1,
+            mask=live_mask,
+            other=0,
+            cache_modifier=".cg",
+        )
+        store_mask = cols < max_seq_pages if ZERO_TAIL else live_mask
+        full_pages = _resolve_metadata_page_ids(
+            token_ids, live_mask, PAGE_SIZE, full_v2p, full_v2p_stride_0
         )
         tl.store(
-            swa_page_table
-            + pid_b * swa_page_table_stride_0
-            + cols * swa_page_table_stride_1,
-            swa_pages,
+            page_table + offs_b * page_table_stride_0 + cols * page_table_stride_1,
+            full_pages,
             mask=store_mask,
             cache_modifier=".cg",
         )
+        if swa_page_table is not None:
+            swa_pages = _resolve_metadata_page_ids(
+                token_ids,
+                live_mask,
+                PAGE_SIZE,
+                swa_v2p,
+                swa_v2p_stride_0,
+                full_to_swa_index_mapping,
+                full_to_swa_mapping_stride_0,
+            )
+            tl.store(
+                swa_page_table
+                + offs_b * swa_page_table_stride_0
+                + cols * swa_page_table_stride_1,
+                swa_pages,
+                mask=store_mask,
+                cache_modifier=".cg",
+            )
 
 
 @triton.jit
@@ -607,6 +623,8 @@ def normal_decode_set_metadata(
         )
 
     batch_size = cache_seqlens_int32.shape[0]
+    if batch_size == 0:
+        return
     # Lengths-only/unmapped token gathers use 256 columns, other gathers 128.
     block_cols = (
         256
@@ -614,10 +632,13 @@ def normal_decode_set_metadata(
         or (page_size == 1 and swa_page_table is None and full_v2p is None)
         else 128
     )
+    # Bound empty CTAs on small batches while B=1 keeps full parallelism.
+    num_col_progs = min(
+        triton.cdiv(max_seq_pages, block_cols),
+        max(16, triton.cdiv(8192, batch_size)),
+    )
     grid = (
-        (1, 1)
-        if skip_page_table or max_seq_pages == 0
-        else (batch_size, triton.cdiv(max_seq_pages, block_cols))
+        (1, 1) if skip_page_table or max_seq_pages == 0 else (batch_size, num_col_progs)
     )
     _fused_decode_metadata_kernel[grid](
         seq_lens,
