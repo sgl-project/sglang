@@ -1934,7 +1934,6 @@ class TestEmbeddingReqInputGetItem(CustomTestCase):
 
 class TestEmbeddingReqInputRid(CustomTestCase):
     def test_expanded_rids_are_zero_padded(self):
-        # The scheduler aborts by rid prefix, so no sub-rid may prefix another.
         req = EmbeddingReqInput(text=["t"] * 12, rid="base")
         req.normalize_batch_and_arguments()
         self.assertEqual(req.rid[0], "base_00")
