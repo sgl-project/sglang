@@ -35,7 +35,7 @@ class CandidateMetadata:
 
 
 class RowShard(msgspec.Struct, frozen=True, kw_only=True):
-    """This rank's share of a prefill chunk's query rows across a group whose
+    """This rank's share of query rows across a group whose
     ranks all hold the same rows.
 
     Each rank scores a contiguous share instead of scoring every row, then
@@ -107,6 +107,8 @@ class PrefillInputs(msgspec.Struct, frozen=True, kw_only=True):
     # Set when this rank scores only its share of the dense rows; backends
     # without a sharded path ignore it and score every row.
     row_shard: Optional[RowShard] = None
+    # Rows in pool index order, ending at each request's newest position.
+    rows_grouped: bool = False
 
     def reset_outputs(self) -> None:
         self.out_raw_indices.fill_(-1)

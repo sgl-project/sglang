@@ -178,7 +178,6 @@ def load_fused(model, routed, shared, *, changed=False, offset=0):
     with (
         loading_override(changed),
         patch.object(inkling, "lora_compatible_layout_enabled", return_value=True),
-        patch.object(inkling, "use_inkling_shared_fused_moe", return_value=True),
     ):
         loaded = model.load_weights(weights)
     assert loaded == {

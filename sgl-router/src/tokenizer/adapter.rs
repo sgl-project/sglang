@@ -115,7 +115,7 @@ pub fn prompt_affixes(source: &str, files: &ModelFiles) -> Result<PromptAffixes>
     );
     let plain = create_tokenizer_from_file(&path)?;
     let ids = |t: &dyn traits::Tokenizer, text: &str| -> Result<Vec<u32>> {
-        Ok(t.encode(text)?.token_ids().to_vec())
+        Ok(t.encode(text)?.into_token_ids())
     };
     let special = |key: &str| -> Result<Option<u32>> {
         let Some(token) = config[key].as_str().or(config[key]["content"].as_str()) else {
@@ -424,6 +424,67 @@ fn download_tokenizer(repo_id: &str) -> Result<std::path::PathBuf> {
     Ok(path)
 }
 
+/// Pure asset-selection logic backing [`ModelFiles::processor_source`].
+fn resolve_processor_source_with<F, C>(
+    local_dir: Option<&Path>,
+    repo_files: Option<&std::collections::HashSet<String>>,
+    cached_tokenizer: C,
+    mut download: F,
+) -> Result<Option<String>>
+where
+    F: FnMut(&str) -> Result<std::path::PathBuf>,
+    C: FnOnce() -> Option<std::path::PathBuf>,
+{
+    if let Some(dir) = local_dir {
+        return Ok(Some(dir.to_string_lossy().into_owned()));
+    }
+    let Some(names) = repo_files else {
+        if let Some(dir) = cached_tokenizer()
+            .and_then(|path| path.parent().map(|dir| dir.to_string_lossy().into_owned()))
+        {
+            return Ok(Some(dir));
+        }
+        tracing::warn!(
+            "HuggingFace repo listing unavailable and no cached tokenizer snapshot found; \
+             omitting shared processor source"
+        );
+        return Ok(None);
+    };
+    let mut snapshot_dir: Option<String> = None;
+    let mut record_dir = |name: &str, path: &Path| {
+        if snapshot_dir.is_none() {
+            let dir = if name.contains('/') {
+                path.parent().and_then(Path::parent)
+            } else {
+                path.parent()
+            };
+            snapshot_dir = dir.map(|dir| dir.to_string_lossy().into_owned());
+        }
+    };
+    for name in [
+        "tokenizer_config.json",
+        "config.json",
+        "chat_template.json",
+        "tokenizer.json",
+        "tiktoken.model",
+    ] {
+        if names.contains(name) {
+            let path = download(name)?;
+            record_dir(name, &path);
+        }
+    }
+    for name in names.iter().filter(|s| {
+        s.ends_with(".jinja")
+            && (!s.contains('/')
+                || s.strip_prefix("additional_chat_templates/")
+                    .is_some_and(|rest| !rest.contains('/')))
+    }) {
+        let path = download(name)?;
+        record_dir(name, &path);
+    }
+    Ok(snapshot_dir)
+}
+
 /// FIPS builds never contact HuggingFace Hub: hf-hub's HTTP client (ureq)
 /// hardcodes ring for TLS, which is not a FIPS-validated module.
 const FIPS_NO_HUB: &str = "FIPS builds do not download from HuggingFace Hub (its TLS client \
@@ -443,9 +504,23 @@ fn download_repo_file(repo_id: &str, file: &str) -> Result<std::path::PathBuf> {
         .with_context(|| format!("download {file} for HuggingFace repo {repo_id:?}"))
 }
 
+/// Look up `file` in the local HuggingFace Hub cache without making network
+/// requests or logging warnings on miss.
+fn cached_repo_file(repo_id: &str, file: &str) -> Option<std::path::PathBuf> {
+    let cache = ["HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"]
+        .iter()
+        .find_map(|var| std::env::var_os(var).filter(|v| !v.is_empty()))
+        .map(|dir| hf_hub::Cache::new(dir.into()))
+        .unwrap_or_else(hf_hub::Cache::from_env);
+    cache
+        .model(repo_id.to_owned())
+        .get(file)
+        .filter(|path| path.is_file())
+}
+
 /// List the files an HF repo ships. `None` (with a warning) when the listing
-/// fails, e.g. offline with a warm cache; the caller then attempts each
-/// download individually, which is cache-first.
+/// fails, e.g. offline with a warm cache; callers fall back to the already
+/// cached snapshot directory or individual cache-first downloads.
 fn list_repo_files(repo_id: &str) -> Option<std::collections::HashSet<String>> {
     use hf_hub::api::sync::ApiBuilder;
     if cfg!(feature = "fips") {
@@ -463,7 +538,7 @@ fn list_repo_files(repo_id: &str) -> Option<std::collections::HashSet<String>> {
         Ok(info) => Some(info.siblings.into_iter().map(|s| s.rfilename).collect()),
         Err(e) => {
             tracing::warn!(repo = %repo_id, error = %format!("{e:#}"),
-                "could not list HuggingFace repo files; trying sibling downloads individually");
+                "could not list HuggingFace repo files; falling back to local cache");
             None
         }
     }
@@ -477,7 +552,7 @@ pub struct ModelFiles {
     source: String,
     /// Directory of a local `tokenizer.json`; `None` for an HF repo id.
     local_dir: Option<std::path::PathBuf>,
-    /// Repo listing; `None` when it failed and downloads are attempted blindly.
+    /// Repo listing; `None` when the Hub listing failed.
     repo_files: Option<std::collections::HashSet<String>>,
 }
 
@@ -524,9 +599,27 @@ impl ModelFiles {
         path.is_file().then_some(path)
     }
 
+    pub(super) fn tokenizer_source(&self) -> &str {
+        &self.source
+    }
+
+    /// Materialize the template assets before the shared, offline selector reads
+    /// the same snapshot as the tokenizer. Local tokenizers already have them.
+    pub(super) fn processor_source(&self) -> Result<Option<String>> {
+        resolve_processor_source_with(
+            self.local_dir.as_deref(),
+            self.repo_files.as_ref(),
+            || {
+                cached_repo_file(&self.source, "tokenizer.json")
+                    .or_else(|| cached_repo_file(&self.source, "tiktoken.model"))
+            },
+            |name| download_repo_file(&self.source, name),
+        )
+    }
+
     /// Fail if the model may ship `file` but it cannot be downloaded,
     /// which the readers below only warn about and report as absent.
-    pub fn ensure_downloaded(&self, file: &str) -> Result<()> {
+    fn ensure_downloaded(&self, file: &str) -> Result<()> {
         if self.local_dir.is_none()
             && self
                 .repo_files
@@ -551,23 +644,11 @@ impl ModelFiles {
             .map(|text| serde_json::from_str(&text).with_context(|| format!("parse {file}")))
             .transpose()
     }
-
-    /// The text of the tokenizer [`load`] builds from: `source` itself when it
-    /// names a local file (whatever it is called), otherwise the HF repo's
-    /// `tokenizer.json`; `None` when the repo ships none.
-    pub fn tokenizer_text(&self) -> Result<Option<String>> {
-        if Path::new(&self.source).is_file() {
-            return std::fs::read_to_string(&self.source)
-                .with_context(|| format!("read {}", self.source))
-                .map(Some);
-        }
-        self.text("tokenizer.json")
-    }
 }
 
 pub fn encode(t: &Tokenizer, text: &str) -> Result<Vec<u32>> {
     let enc = t.encode(text).context("encode")?;
-    Ok(enc.token_ids().to_vec())
+    Ok(enc.into_token_ids())
 }
 
 /// Decode token ids to a complete UTF-8 string.
@@ -632,28 +713,6 @@ mod model_files_tests {
         let error = files.json("config.json").unwrap_err();
         assert!(error.to_string().contains("config.json"));
     }
-
-    /// The tokenizer text is the file `source` names, however it is called,
-    /// never a differently named sibling.
-    #[test]
-    fn tokenizer_text_follows_the_source_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let named = dir.path().join("tiny_tokenizer.json");
-        let sibling = dir.path().join("tokenizer.json");
-        std::fs::write(&named, r#"{"named":true}"#).unwrap();
-        std::fs::write(&sibling, r#"{"sibling":true}"#).unwrap();
-
-        let files = ModelFiles::open(named.to_str().unwrap());
-        assert_eq!(
-            files.tokenizer_text().unwrap().as_deref(),
-            Some(r#"{"named":true}"#)
-        );
-        let files = ModelFiles::open(sibling.to_str().unwrap());
-        assert_eq!(
-            files.tokenizer_text().unwrap().as_deref(),
-            Some(r#"{"sibling":true}"#)
-        );
-    }
 }
 
 #[cfg(test)]
@@ -687,7 +746,9 @@ mod prompt_affix_tests {
 
     #[test]
     fn matches_the_engines_special_tokens() {
-        let template = json!({"type": "TemplateProcessing", "pair": [], "single": [
+        let template = json!({"type": "TemplateProcessing",
+            "pair": [{"Sequence": {"id": "A", "type_id": 0}}, {"Sequence": {"id": "B", "type_id": 1}}],
+            "single": [
             {"SpecialToken": {"id": "<|endoftext|>", "type_id": 0}},
             {"Sequence": {"id": "A", "type_id": 0}}],
             "special_tokens": {"<|endoftext|>": {"id": "<|endoftext|>", "ids": [256], "tokens": ["<|endoftext|>"]}}});
@@ -888,5 +949,80 @@ mod cache_tests {
         let mut cat = added("cat");
         cat["single_word"] = json!(true);
         check(vec![cat], None, "catfish", false);
+    }
+
+    #[test]
+    fn resolve_processor_source_with_selects_listed_assets() {
+        use std::collections::{BTreeSet, HashSet};
+
+        // Missing repo listing falls back to the cached tokenizer snapshot dir when warm,
+        // or returns `Ok(None)` without probing when cold.
+        let warm_offline = resolve_processor_source_with(
+            None,
+            None,
+            || Some(Path::new("/cache/offline/tokenizer.json").to_path_buf()),
+            |_| unreachable!("warm offline cache should not probe downloads"),
+        )
+        .unwrap();
+        assert_eq!(warm_offline.as_deref(), Some("/cache/offline"));
+
+        let cold = resolve_processor_source_with(
+            None,
+            None,
+            || None,
+            |_| unreachable!("missing repo listing should not probe downloads"),
+        )
+        .unwrap();
+        assert_eq!(cold, None);
+
+        // With repo listing (`Some`), downloads only known assets + root/additional `.jinja`.
+        let repo_files: HashSet<String> = [
+            "tokenizer_config.json",
+            "config.json",
+            "custom.jinja",
+            "additional_chat_templates/tool_use.jinja",
+            "additional_chat_templates/nested/deep.jinja",
+            "sub/ignored.jinja",
+            "model.safetensors",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let mut downloaded = BTreeSet::new();
+        let dir = resolve_processor_source_with(
+            None,
+            Some(&repo_files),
+            || None,
+            |name| {
+                downloaded.insert(name.to_owned());
+                Ok(Path::new("/cache/snap").join(name))
+            },
+        )
+        .unwrap();
+        assert_eq!(dir.as_deref(), Some("/cache/snap"));
+        assert_eq!(
+            downloaded,
+            BTreeSet::from([
+                "additional_chat_templates/tool_use.jinja".to_owned(),
+                "config.json".to_owned(),
+                "custom.jinja".to_owned(),
+                "tokenizer_config.json".to_owned(),
+            ])
+        );
+
+        // When only an `additional_chat_templates/*.jinja` file is downloaded, `snapshot_dir`
+        // resolves to the snapshot root rather than the subdirectory.
+        let additional_only: HashSet<String> =
+            ["additional_chat_templates/tool_use.jinja".to_owned()]
+                .into_iter()
+                .collect();
+        let dir = resolve_processor_source_with(
+            None,
+            Some(&additional_only),
+            || None,
+            |name| Ok(Path::new("/cache/snap").join(name)),
+        )
+        .unwrap();
+        assert_eq!(dir.as_deref(), Some("/cache/snap"));
     }
 }

@@ -27,6 +27,7 @@ import dataclasses
 import gc
 import logging
 import multiprocessing as mp
+import multiprocessing.connection
 import os
 import random
 import signal
@@ -141,6 +142,7 @@ from sglang.srt.runtime_context import (
     get_observability,
     get_parallel,
     get_serving,
+    get_spec,
     publish,
     restore_context,
     snapshot_context,
@@ -178,7 +180,7 @@ from sglang.srt.utils.network import (
     is_port_available,
 )
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
-from sglang.srt.utils.watchdog import SubprocessWatchdog
+from sglang.srt.utils.watchdog import SubprocessWatchdog, is_expected_drain_exit
 from sglang.srt.weight_cache.daemon import spawn_weight_cache_daemon
 from sglang.srt.weight_cache.protocol import compute_local_gpu_id, get_ready_path
 from sglang.srt.weight_cache.utils import cleanup_stale_daemon_files
@@ -201,7 +203,7 @@ class SchedulerInitResult:
     scheduler_infos: List[Dict[str, Any]]
     all_child_pids: List[int] = dataclasses.field(default_factory=list)
     wait_for_ready: Callable[[], None] = lambda: None
-    block_until_scheduler_exits: Callable[[], None] = lambda: None
+    block_until_scheduler_exits: Callable[..., None] = lambda *_args, **_kwargs: None
     engine_info_bootstrap_server: Optional[Any] = None
     # Rust-server mode only: a KV bootstrap server the Rust server cannot serve.
     kv_bootstrap_server: Optional[Any] = None
@@ -372,6 +374,11 @@ class Engine(EngineScoreMixin, EngineBase):
             # Python API Engine() runs no HTTP server; release any reserved FD.
             scheduler_init_result.reserved_metrics_socket.close()
             scheduler_init_result.reserved_metrics_socket = None
+        if get_spec().speculative_token_map_record and isinstance(
+            tokenizer_manager, TokenizerManager
+        ):
+            # Engine runs no warm-up request, so the profiling run dumps from here.
+            tokenizer_manager.start_token_map_record_dumps()
         # Engine-spawned weight cache daemons owned by *this* instance (empty
         # unless --weight-cache-mode daemon), so shutdown() reaps exactly what
         # this Engine spawned.
@@ -1038,21 +1045,10 @@ class Engine(EngineScoreMixin, EngineBase):
                     if SCHEDULER_PIDS_ARG in info:
                         all_child_pids.extend(info[SCHEDULER_PIDS_ARG])
 
-        def block_until_scheduler_exits():
-            watchdog = None
-            if prelaunch_dp_schedulers and get_parallel().node_rank > 0:
-                watchdog = SubprocessWatchdog(scheduler_procs)
-                watchdog.start()
-            try:
-                for proc in scheduler_procs:
-                    proc.join()
-                    logger.error(
-                        f"Scheduler or DataParallelController {proc.pid} "
-                        f"terminated with {proc.exitcode}"
-                    )
-            finally:
-                if watchdog is not None:
-                    watchdog.stop()
+        block_until_scheduler_exits = _make_block_until_scheduler_exits(
+            scheduler_procs,
+            prelaunch_dp_schedulers=prelaunch_dp_schedulers,
+        )
 
         return (
             SchedulerInitResult(
@@ -1370,12 +1366,18 @@ class Engine(EngineScoreMixin, EngineBase):
 
                 # With a local Rust listener, `_block_until_follower_schedulers_exit`
                 # relays SIGTERM to it instead. Install before the health server
-                # starts, so a ready follower always handles SIGTERM.
+                # starts, so a ready follower always handles SIGTERM. Any SIGTERM
+                # delivered earlier during startup happens only while the process
+                # is already stopping.
                 if (
                     threading.current_thread() is threading.main_thread()
                     and not scheduler_init_result.rust_listener_procs
                 ):
-                    signal.signal(signal.SIGTERM, cls._handle_follower_sigterm)
+                    follower_sigterm = _install_follower_sigterm_handler(
+                        cls._handle_follower_sigterm
+                    )
+                else:
+                    follower_sigterm = _SigtermFlag()
 
                 # A node-local Rust listener owns the health endpoints when present.
                 rust_server_owns_base_port = (
@@ -1405,6 +1407,7 @@ class Engine(EngineScoreMixin, EngineBase):
                         scheduler_procs,
                         port_args.instance_id,
                         rust_server_owns_base_port,
+                        sigterm_received=follower_sigterm,
                     )
                 if reserved_metrics_socket is not None:
                     reserved_metrics_socket.close()
@@ -1508,6 +1511,8 @@ class Engine(EngineScoreMixin, EngineBase):
                     tokenizer_manager, TokenizerManager
                 ):
                     tokenizer_manager.cuda_vmm_feature_transport.shutdown()
+                    if tokenizer_manager.shm_feature_writer is not None:
+                        tokenizer_manager.shm_feature_writer.shutdown()
 
             scheduler_init_result.reserved_metrics_socket = reserved_metrics_socket
             reserved_metrics_socket = None
@@ -1601,6 +1606,8 @@ class Engine(EngineScoreMixin, EngineBase):
                 if mm_processor is not None:
                     mm_processor.shutdown()
                 self.tokenizer_manager.cuda_vmm_feature_transport.shutdown()
+                if self.tokenizer_manager.shm_feature_writer is not None:
+                    self.tokenizer_manager.shm_feature_writer.shutdown()
             return
         shm = getattr(self, "_multi_tokenizer_shm", None)
         if shm is not None:
@@ -1610,6 +1617,14 @@ class Engine(EngineScoreMixin, EngineBase):
                 pass
             self._multi_tokenizer_shm = None
             unlink_pushed_counts(self.port_args.instance_id)
+        record_error = None
+        if get_spec().speculative_token_map_record and isinstance(
+            self.tokenizer_manager, TokenizerManager
+        ):
+            try:
+                self.tokenizer_manager.finish_token_map_record()
+            except Exception as e:  # Raised after teardown, so no GPU stays held.
+                record_error = e
         try:
             if (
                 self.tokenizer_manager is not None
@@ -1632,6 +1647,10 @@ class Engine(EngineScoreMixin, EngineBase):
                 if mm_processor is not None:
                     mm_processor.shutdown()
                 self.tokenizer_manager.cuda_vmm_feature_transport.shutdown()
+                if self.tokenizer_manager.shm_feature_writer is not None:
+                    self.tokenizer_manager.shm_feature_writer.shutdown()
+        if record_error is not None:
+            raise record_error
 
     def __enter__(self):
         return self
@@ -1649,6 +1668,7 @@ class Engine(EngineScoreMixin, EngineBase):
         session_id: Optional[str] = None,
         streaming: bool = False,
         timeout: Optional[float] = None,
+        attention_eviction: bool = False,
     ) -> str:
         """Open a session for multi-turn conversation with shared context.
 
@@ -1659,6 +1679,8 @@ class Engine(EngineScoreMixin, EngineBase):
             timeout: If set, the session is automatically closed after being inactive
                 for this many seconds. Inactivity is measured from session open or the
                 most recent request submission.
+            attention_eviction: Enable selective full-attention KV eviction while
+                retaining linear-attention recurrent state (requires streaming=True).
 
         Returns:
             The session ID (either the provided one or a newly generated UUID).
@@ -1668,6 +1690,7 @@ class Engine(EngineScoreMixin, EngineBase):
             session_id=session_id,
             streaming=streaming,
             timeout=timeout,
+            attention_eviction=attention_eviction,
         )
         return self.loop.run_until_complete(
             self.tokenizer_manager.open_session(obj, None)
@@ -2066,6 +2089,11 @@ def _set_envs_and_config(server_args: ServerArgs):
     configure_torch_cuda_env(
         borrow_graph_pool=envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
     )
+    if cfg.device == "xpu":
+        # Workaround: the torch XPU static Triton launcher segfaults loading inductor kernels
+        # (compiled repetition penalty); likely pytorch/pytorch#199511, drop once the XPU torch
+        # pin includes that fix. Must be set before workers spawn.
+        os.environ.setdefault("TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER", "0")
 
     if os.environ.get("TRTLLM_ENABLE_PDL", "1") != "0":
         # flashinfer uses this environment variable for various kernels from MoE to quant kernels
@@ -2096,7 +2124,7 @@ def _set_envs_and_config(server_args: ServerArgs):
         ):
             assert_pkg_version(
                 "flashinfer_python",
-                "0.7.7",
+                "0.7.8",
                 "Please uninstall the old version and "
                 "reinstall the latest version by following the instructions "
                 "at https://docs.flashinfer.ai/installation.html.",
@@ -2254,11 +2282,150 @@ def _rank_hosts_rust_listener(pp_rank: int, tp_rank: int) -> bool:
     )
 
 
+_SCHEDULER_WAIT_POLL_SECS = 1.0
+_SCHEDULER_REAP_BACKOFF_SECS = 0.05
+
+
+class _SigtermFlag:
+    """Lock-free flag safe to set from a reentrant SIGTERM handler."""
+
+    def __init__(self) -> None:
+        self.received = False
+
+    def set(self) -> None:
+        self.received = True
+
+
+def _install_follower_sigterm_handler(
+    on_sigterm: Callable[[int, Any], None],
+) -> _SigtermFlag:
+    """Install the follower SIGTERM handler and return its lock-free flag."""
+    flag = _SigtermFlag()
+
+    def _handler(signum, frame) -> None:
+        flag.set()
+        on_sigterm(signum, frame)
+
+    signal.signal(signal.SIGTERM, _handler)
+    return flag
+
+
+def _make_block_until_scheduler_exits(
+    scheduler_procs: List[Any],
+    *,
+    prelaunch_dp_schedulers: bool,
+) -> Callable[..., None]:
+    """Build the follower scheduler-exit waiter bound to ``scheduler_procs``."""
+
+    def block_until_scheduler_exits(
+        sigterm_received: Optional[_SigtermFlag] = None,
+    ) -> None:
+        watchdog = None
+        if prelaunch_dp_schedulers and get_parallel().node_rank > 0:
+            ignore_exits = (
+                (
+                    lambda code: (
+                        sigterm_received.received and is_expected_drain_exit(code)
+                    )
+                )
+                if sigterm_received is not None
+                else None
+            )
+            watchdog = SubprocessWatchdog(scheduler_procs, ignore_exits=ignore_exits)
+        _wait_for_scheduler_procs(
+            scheduler_procs,
+            sigterm_received=sigterm_received,
+            watchdog=watchdog,
+        )
+
+    return block_until_scheduler_exits
+
+
+def _wait_for_scheduler_procs(
+    scheduler_procs: List[Any],
+    *,
+    sigterm_received: Optional[_SigtermFlag] = None,
+    watchdog: Optional[Any] = None,
+) -> None:
+    """Wait concurrently on worker scheduler processes using only non-blocking
+    ``is_alive()`` / ``exitcode`` polling (never ``join(timeout)``, which can
+    block in ``waitpid(pid, 0)`` once a sentinel closes before the child is
+    reapable). Latches the first non-zero exit observed before SIGTERM, as well
+    as fatal-signal exits (other than ``-SIGTERM``) during a SIGTERM drain, and
+    raises immediately so caller cleanup reaps any wedged siblings."""
+    if watchdog is not None:
+        watchdog.start()
+    logged: set[int] = set()
+    latched_failures: List[tuple[Optional[int], Optional[int]]] = []
+    # Sentinels that reported ready while their child was still unreapable;
+    # excluded from blocking wait() so we back off without busy-spinning while
+    # still waking immediately on any other child's exit.
+    unreaped_ready: set[int] = set()
+    try:
+        while True:
+            alive = []
+            for idx, proc in enumerate(scheduler_procs):
+                if idx in logged:
+                    continue
+                if proc.is_alive():
+                    alive.append((idx, proc))
+                    continue
+                # Non-blocking observation: sample SIGTERM fresh at each exit
+                # observation BEFORE logging so (a) a crash observed before
+                # SIGTERM stays latched even if SIGTERM arrives during logging,
+                # and (b) a SIGTERM arriving while logging an earlier clean exit
+                # is visible before observing a later child's exit in this scan.
+                sigterm_now = sigterm_received is not None and sigterm_received.received
+                code = proc.exitcode
+                logged.add(idx)
+                unreaped_ready.discard(idx)
+                if code != 0 and not (sigterm_now and is_expected_drain_exit(code)):
+                    latched_failures.append((proc.pid, code))
+                log = logger.info if code == 0 else logger.error
+                log(
+                    f"Scheduler or DataParallelController {proc.pid} "
+                    f"terminated with {code}"
+                )
+            if latched_failures:
+                break
+            if not alive:
+                break
+            wait_sentinels = [
+                proc.sentinel for idx, proc in alive if idx not in unreaped_ready
+            ]
+            if unreaped_ready:
+                if wait_sentinels:
+                    ready = multiprocessing.connection.wait(
+                        wait_sentinels, timeout=_SCHEDULER_REAP_BACKOFF_SECS
+                    )
+                else:
+                    time.sleep(_SCHEDULER_REAP_BACKOFF_SECS)
+                    ready = []
+            else:
+                ready = multiprocessing.connection.wait(
+                    wait_sentinels, timeout=_SCHEDULER_WAIT_POLL_SECS
+                )
+            if ready:
+                ready_set = set(ready)
+                for idx, proc in alive:
+                    if proc.sentinel in ready_set:
+                        unreaped_ready.add(idx)
+    finally:
+        if watchdog is not None:
+            watchdog.stop()
+    if latched_failures:
+        details = ", ".join(
+            f"pid={pid} exitcode={code}" for pid, code in latched_failures
+        )
+        raise RuntimeError(f"Scheduler process exited non-zero: {details}")
+
+
 def _block_until_follower_schedulers_exit(
     scheduler_init_result: SchedulerInitResult,
     scheduler_procs: List[mp.Process],
     instance_id: str,
     node_hosts_listener: bool,
+    sigterm_received: Optional[_SigtermFlag] = None,
 ) -> None:
     """Block a node >= 1 launcher until its schedulers exit, running the
     ``--sidecar`` module meanwhile (``rust_server_sidecar``).
@@ -2302,7 +2469,9 @@ def _block_until_follower_schedulers_exit(
         return
 
     with rust_server_sidecar(node_hosts_listener):
-        scheduler_init_result.block_until_scheduler_exits()
+        scheduler_init_result.block_until_scheduler_exits(
+            sigterm_received=sigterm_received
+        )
 
 
 def _rust_server_startup_time_sink() -> Callable[[Dict[str, Any]], None]:
