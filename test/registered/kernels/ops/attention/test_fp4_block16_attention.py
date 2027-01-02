@@ -405,6 +405,41 @@ def test_page_size_16_decode_and_identity_extend_match_paged_reference():
     torch.testing.assert_close(o_ext_got, o_ext_ref, rtol=1e-2, atol=1e-2)
 
 
+def test_fp4_tree_verify_matches_dequantized_prefix():
+    """A draft sees its ancestors but never a sibling, even across a partial KV tile."""
+    torch.manual_seed(42)
+    n, w, d, pool = 4097, 12, 128, 8192
+    slots = torch.randperm(pool, device="cuda")[:n]
+    pk, sk, pv, sv, ref_k, ref_v = _make_fp4_mx_pools(pool, 4, d, slots)
+    q = torch.randn(w, 32, d, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(w, 4, d, device="cuda", dtype=q.dtype)
+    v = torch.randn_like(k)
+    tree = torch.eye(w, dtype=torch.bool)
+    for i in range(1, w):
+        tree[i] |= tree[(i - 1) // 2]
+    mask = torch.ones((w, n + w), dtype=torch.uint8, device="cuda")
+    mask[:, n:] = tree
+    qo = torch.tensor([0, w], device="cuda", dtype=torch.int32)
+    kv = torch.tensor([0, n], device="cuda", dtype=torch.int32)
+    mp = torch.tensor([0, mask.numel()], device="cuda", dtype=torch.int64)
+    indices = torch.full((2 * pool,), 1 << 30, device="cuda", dtype=torch.int64)
+    indices[:n] = slots
+
+    def run(kb, vb, **kwargs):
+        out = torch.empty_like(q)
+        metadata = (qo, kv, indices, mask.flatten(), True, mp, w, 1.0, 1.0)
+        extend_attention_fwd(q, k, v, out, kb, vb, *metadata, **kwargs)
+        return out
+
+    expected = run(ref_k, ref_v)
+    actual = run(pk, pv, fp4_scales=(sk, sv))
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    v[1].add_(4096)
+    changed = run(pk, pv, fp4_scales=(sk, sv))
+    assert not torch.equal(changed[1], actual[1])
+    assert torch.equal(changed[2], actual[2])
+
+
 def test_decode_attention_fp4_block16_cuda_graph_replay():
     torch.manual_seed(2)
     q_heads, kv_heads, head_dim = 16, 8, 128
