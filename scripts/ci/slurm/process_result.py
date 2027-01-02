@@ -108,7 +108,10 @@ for key, value in raw.items():
     if key.endswith("_ms"):
         data[key.replace("_ms", "")] = float(value) / 1000.0
     if "tpot" in key:
-        data[key.replace("_ms", "").replace("tpot", "intvty")] = 1000.0 / float(value)
+        tpot_ms = float(value)
+        data[key.replace("_ms", "").replace("tpot", "intvty")] = (
+            1000.0 / tpot_ms if tpot_ms > 0 else None
+        )
 
 out_path = Path(result_filename).parent / f"agg_{Path(result_filename).name}.json"
 with open(out_path, "w") as f:
