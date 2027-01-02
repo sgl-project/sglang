@@ -179,6 +179,11 @@ repos:
         entry: python3 scripts/lint/check_set_embed_device_neutral.py
         language: system
         files: ^python/sglang/srt/models/.*\.py$
+      - id: check-weight-transform-state
+        name: check state written by opted-in weight transforms
+        entry: python3 scripts/lint/check_weight_transform_state.py
+        language: system
+        files: ^python/sglang/srt/models/.*\.py$
       - id: check-srt-utils-imports
         name: reject srt domain imports in sglang.srt.utils and sglang.utils imports in the runtime
         entry: python3 scripts/lint/check_srt_utils_imports.py
