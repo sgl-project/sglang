@@ -13,9 +13,13 @@ from sglang.kernels.ops.attention.dsa.tilelang_kernel import (
     BF16,
     FP32,
     INT32,
+    _is_fp8_fnuz,
     _is_gfx95_supported,
     _pick_inner_iter,
 )
+
+# e4m3fnuz (gfx942) biases the exponent by 8, e4m3fn by 7.
+_FP8_EXP_BIAS = 8 if _is_fp8_fnuz else 7
 
 
 def _build_fp8_combined_view(k_cache: torch.Tensor) -> Tuple[torch.Tensor, int, int]:
@@ -271,7 +275,7 @@ def dpsk_v4_fp8_partial_kernel(
                             exp_e4 = (b_u32 & T.uint32(0x78)) >> T.uint32(3)
                             mant_bf = (b_u32 & T.uint32(0x7)) * T.uint32(0x10)
                             scale_byte = scale_byte_local[bi_i, d_i // NOPE_TILE]
-                            exp_combined = exp_e4 + scale_byte - T.uint32(7)
+                            exp_combined = exp_e4 + scale_byte - T.uint32(_FP8_EXP_BIAS)
                             bf16_bits = (
                                 sign_bf | (exp_combined << T.uint32(7)) | mant_bf
                             )
@@ -414,7 +418,7 @@ def dpsk_v4_fp8_partial_kernel(
                             exp_e4 = (b_u32 & T.uint32(0x78)) >> T.uint32(3)
                             mant_bf = (b_u32 & T.uint32(0x7)) * T.uint32(0x10)
                             scale_byte = scale_byte_local[bi_i, d_i // NOPE_TILE]
-                            exp_combined = exp_e4 + scale_byte - T.uint32(7)
+                            exp_combined = exp_e4 + scale_byte - T.uint32(_FP8_EXP_BIAS)
                             bf16_bits = (
                                 sign_bf | (exp_combined << T.uint32(7)) | mant_bf
                             )
@@ -613,7 +617,7 @@ def dpsk_v4_fp8_partial_kernel(
                     exp_e4 = (b_u32 & T.uint32(0x78)) >> T.uint32(3)
                     mant_bf = (b_u32 & T.uint32(0x7)) * T.uint32(0x10)
                     scale_byte = scale_byte_local[bi_i, d_i // NOPE_TILE]
-                    exp_combined = exp_e4 + scale_byte - T.uint32(7)
+                    exp_combined = exp_e4 + scale_byte - T.uint32(_FP8_EXP_BIAS)
                     bf16_bits = sign_bf | (exp_combined << T.uint32(7)) | mant_bf
                     KV_shared[bi_i, d_i] = T.reinterpret(
                         BF16, T.Cast("uint16", bf16_bits)
