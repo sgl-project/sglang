@@ -635,9 +635,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self.dp_real_rows = (
             torch.empty(self.num_dp_ranks, dtype=torch.int64, device=self.device)
             if self.require_mlp_tp_gather
-            and self.capture_forward_mode.is_decode()
-            and self.captured_req_width == 1
-            and not self.model_runner.spec_algorithm.is_speculative()
+            and (
+                self.capture_forward_mode.is_decode()
+                or self.capture_forward_mode.is_target_verify()
+            )
+            and not self.ragged_verify_mode
             and _dp_tp_moe_skips_pad_rows()
             and _model_skips_dp_pad_rows(self.model_runner)
             else None
@@ -1321,7 +1323,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             buffers.global_num_tokens_gpu.copy_(num_tokens_tensor)
             buffers.global_num_tokens_for_logprob_gpu.copy_(num_tokens_tensor)
             if self.dp_real_rows is not None:
-                self.dp_real_rows.fill_(bs)
+                self.dp_real_rows.fill_(num_tokens)
         else:
             global_dp_buffer_len = None
 
