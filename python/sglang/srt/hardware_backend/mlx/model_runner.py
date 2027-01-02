@@ -255,7 +255,9 @@ class MlxModelRunner:
             self._model_embed, self._model_norm, self._model_lm_head = (
                 self._extract_model_components()
             )
-        self._max_seq_len = 4096  # doubles on overflow
+        # Initial per-request KV capacity in tokens, mlx-lm's KVCache step;
+        # ContiguousAttentionKVCache doubles it on overflow.
+        self._max_seq_len = 256
 
         self._req_caches: dict[str, list[Any]] = {}
         self._req_token_ids: dict[str, list[int]] = {}
