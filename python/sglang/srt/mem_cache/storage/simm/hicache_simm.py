@@ -192,21 +192,36 @@ class HiCacheSiMM(HiCacheStorage):
                 self.model_name = storage_config.model_name
                 self.is_mla_backend = storage_config.is_mla_model
                 self.local_rank = storage_config.tp_rank
+                self.tp_size = storage_config.tp_size
                 self.pp_rank = storage_config.pp_rank
                 self.pp_size = storage_config.pp_size
             else:
                 self.model_name = ""
                 self.is_mla_backend = False
                 self.local_rank = 0
+                self.tp_size = 1
                 self.pp_rank = 0
                 self.pp_size = 1
 
+            # Use the backend tag and model name as a prefix to isolate tenants
+            # and models sharing one SiMM cluster, as MooncakeStore does. The
+            # controller folds the storage format and KV dtype into model_name.
+            prefix_parts = []
+            if self.extra_backend_tag is not None:
+                prefix_parts.append(str(self.extra_backend_tag))
+            if self.model_name:
+                prefix_parts.append("-".join(self.model_name.split("/")))
+            self.config_prefix = "_".join(prefix_parts) if prefix_parts else None
+
             self.enable_pp = self.pp_size > 1
+            # Which KV heads a TP rank holds depends on the TP width: rank 1 of
+            # TP4 and rank 1 of TP8 hold different heads, so MHA keys carry both.
+            mha_shard = f"{self.local_rank}of{self.tp_size}"
             if self.enable_pp:
-                self.mha_suffix = f"{self.local_rank}_{self.pp_rank}"
+                self.mha_suffix = f"{mha_shard}_{self.pp_rank}"
                 self.mla_suffix = f"{self.pp_rank}"
             else:
-                self.mha_suffix = f"{self.local_rank}"
+                self.mha_suffix = mha_shard
                 self.mla_suffix = ""
 
         except ValueError as e:
@@ -258,6 +273,11 @@ class HiCacheSiMM(HiCacheStorage):
         except TypeError as err:
             logger.error("Failed to register buffer to SiMM: %s", err)
             raise TypeError("SiMM Register Buffer Error.") from err
+
+    def _prefix_keys(self, keys: List[str]) -> List[str]:
+        if self.config_prefix is None:
+            return keys
+        return [f"{self.config_prefix}_{key}" for key in keys]
 
     def _get_mha_buffer_meta(self, keys, indices):
         ptr_list, element_size_list = self.mem_pool_host.get_page_buffer_meta(indices)
@@ -318,10 +338,7 @@ class HiCacheSiMM(HiCacheStorage):
         host_indices: torch.Tensor,
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> List[bool]:
-        # Apply extra_backend_tag prefix if available
-        if self.extra_backend_tag is not None:
-            prefix = self.extra_backend_tag
-            keys = [f"{prefix}_{key}" for key in keys]
+        keys = self._prefix_keys(keys)
 
         t1 = time.perf_counter_ns()
         key_strs, buffer_ptrs, buffer_sizes = self._batch_preprocess(keys, host_indices)
@@ -343,10 +360,7 @@ class HiCacheSiMM(HiCacheStorage):
         host_indices: torch.Tensor,
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> List[bool]:
-        # Apply extra_backend_tag prefix if available
-        if self.extra_backend_tag is not None:
-            prefix = self.extra_backend_tag
-            keys = [f"{prefix}_{key}" for key in keys]
+        keys = self._prefix_keys(keys)
 
         t1 = time.perf_counter_ns()
         key_strs, buffer_ptrs, buffer_sizes = self._batch_preprocess(keys, host_indices)
@@ -495,6 +509,7 @@ class HiCacheSiMM(HiCacheStorage):
     def batch_exists(
         self, keys, extra_info: Optional[HiCacheStorageExtraInfo] = None
     ) -> int:
+        keys = self._prefix_keys(keys)
         if self.is_mla_backend:
             query_keys = [f"{key}_{self.mla_suffix}_k" for key in keys]
             key_multiplier = 1
