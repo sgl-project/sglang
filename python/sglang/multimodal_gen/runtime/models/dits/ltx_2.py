@@ -19,10 +19,7 @@ from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
     can_use_fused_rmsnorm_modulation,
     can_use_linear_gelu,
-    can_use_ltx2_gated_resnorm,
-    can_use_ltx2_gated_resnorm_modulate,
     can_use_ltx2_qknorm_split_rope_cuda,
-    can_use_ltx2_res_rmsnorm_dual_modulate,
     can_use_modulate_scale_shift_cuda,
     fused_linear_gelu_tanh,
     fused_ltx2_rms_norm_modulate,
@@ -81,6 +78,7 @@ logger = init_logger(__name__)
 ADALN_NUM_BASE_PARAMS = 6
 ADALN_NUM_CROSS_ATTN_PARAMS = 3
 _LTX2_QKNORM_SPLIT_ROPE_CUDA_DISABLED = False
+_LTX2_RESNORM_SUPPORTED_HIDDEN = (2048, 4096)
 
 
 def _ltx2_try_fused_qknorm_split_rope(
@@ -1299,6 +1297,11 @@ class LTX2TransformerBlock(nn.Module):
         # LTX2.3
         self.cross_attention_adaln = cross_attention_adaln
         self.use_local_av_cross_attention = use_local_av_cross_attention
+        is_cuda = current_arch().cuda is not None
+        self._can_video_resnorm = is_cuda and dim in _LTX2_RESNORM_SUPPORTED_HIDDEN
+        self._can_audio_resnorm = (
+            is_cuda and audio_dim in _LTX2_RESNORM_SUPPORTED_HIDDEN
+        )
 
         # 1. Self-Attention (video and audio)
         self.attn1 = LTX2Attention(
@@ -1508,7 +1511,24 @@ class LTX2TransformerBlock(nn.Module):
         deferred_out: list[tuple[torch.Tensor, torch.Tensor] | None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         batch_size = hidden_states.size(0)
-        fused_resnorm = LTX2_RMS_NORM_MODULATE.is_enabled(self)
+        fused_resnorm = (
+            LTX2_RMS_NORM_MODULATE.is_enabled(self)
+            and not torch.compiler.is_compiling()
+        )
+        fused_video_resnorm = (
+            fused_resnorm
+            and self._can_video_resnorm
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and temb.dtype == torch.bfloat16
+        )
+        fused_audio_resnorm = (
+            fused_resnorm
+            and self._can_audio_resnorm
+            and audio_hidden_states.is_cuda
+            and audio_hidden_states.dtype == torch.bfloat16
+            and temb_audio.dtype == torch.bfloat16
+        )
         video_ada_values = _ltx2_try_fused_ada_values9(
             self.scale_shift_table, batch_size, temb
         )
@@ -1525,9 +1545,7 @@ class LTX2TransformerBlock(nn.Module):
             vshift_msa, vscale_msa, vgate_msa = video_ada_values[0:3]
         if pending_video_residual is not None:
             pv_upd, pv_gate = pending_video_residual
-            if fused_resnorm and can_use_ltx2_gated_resnorm_modulate(
-                hidden_states, pv_upd, pv_gate, vscale_msa, vshift_msa
-            ):
+            if fused_video_resnorm:
                 hidden_states, norm_hidden_states = ltx2_gated_resnorm_modulate(
                     hidden_states,
                     pv_upd,
@@ -1573,9 +1591,7 @@ class LTX2TransformerBlock(nn.Module):
             ashift_msa, ascale_msa, agate_msa = audio_ada_values[0:3]
         if pending_audio_residual is not None:
             pa_upd, pa_gate = pending_audio_residual
-            if fused_resnorm and can_use_ltx2_gated_resnorm_modulate(
-                audio_hidden_states, pa_upd, pa_gate, ascale_msa, ashift_msa
-            ):
+            if fused_audio_resnorm:
                 audio_hidden_states, norm_audio_hidden_states = (
                     ltx2_gated_resnorm_modulate(
                         audio_hidden_states,
@@ -1634,9 +1650,7 @@ class LTX2TransformerBlock(nn.Module):
             v_prompt_shift, v_prompt_scale = self.get_ada_values(
                 self.prompt_scale_shift_table, batch_size, temb_prompt, slice(None)
             )
-            if fused_resnorm and can_use_ltx2_gated_resnorm_modulate(
-                hidden_states, attn_hidden_states, vgate_msa, vscale_q, vshift_q
-            ):
+            if fused_video_resnorm:
                 hidden_states, norm_hidden_states = ltx2_gated_resnorm_modulate(
                     hidden_states,
                     attn_hidden_states,
@@ -1679,13 +1693,7 @@ class LTX2TransformerBlock(nn.Module):
                 temb_audio_prompt,
                 slice(None),
             )
-            if fused_resnorm and can_use_ltx2_gated_resnorm_modulate(
-                audio_hidden_states,
-                attn_audio_hidden_states,
-                agate_msa,
-                ascale_q,
-                ashift_q,
-            ):
+            if fused_audio_resnorm:
                 audio_hidden_states, norm_audio_hidden_states = (
                     ltx2_gated_resnorm_modulate(
                         audio_hidden_states,
@@ -1718,9 +1726,7 @@ class LTX2TransformerBlock(nn.Module):
             )
             audio_attn2_gate = agate_q
         else:
-            if fused_resnorm and can_use_ltx2_gated_resnorm(
-                hidden_states, attn_hidden_states, vgate_msa
-            ):
+            if fused_video_resnorm:
                 hidden_states, norm_hidden_states = ltx2_gated_resnorm(
                     hidden_states, attn_hidden_states, vgate_msa, self.norm_eps
                 )
@@ -1736,9 +1742,7 @@ class LTX2TransformerBlock(nn.Module):
                 context_kv=None if prompt_kv is None else prompt_kv.video,
             )
 
-            if fused_resnorm and can_use_ltx2_gated_resnorm(
-                audio_hidden_states, attn_audio_hidden_states, agate_msa
-            ):
+            if fused_audio_resnorm:
                 audio_hidden_states, norm_audio_hidden_states = ltx2_gated_resnorm(
                     audio_hidden_states,
                     attn_audio_hidden_states,
@@ -1777,15 +1781,7 @@ class LTX2TransformerBlock(nn.Module):
                 temb_ca_audio_scale_shift,
                 slice(None),
             )
-            if fused_resnorm and can_use_ltx2_res_rmsnorm_dual_modulate(
-                hidden_states,
-                attn_hidden_states,
-                video_ca[0],
-                video_ca[1],
-                video_ca[2],
-                video_ca[3],
-                gate=attn2_gate,
-            ):
+            if fused_video_resnorm:
                 hidden_states, video_a2v_q, video_v2a_kv = (
                     ltx2_res_rmsnorm_dual_modulate(
                         hidden_states,
@@ -1808,15 +1804,7 @@ class LTX2TransformerBlock(nn.Module):
                 video_a2v_q = _ltx2_modulate(norm_hidden_states, *video_ca[:2])
                 video_v2a_kv = _ltx2_modulate(norm_hidden_states, *video_ca[2:])
 
-            if fused_resnorm and can_use_ltx2_res_rmsnorm_dual_modulate(
-                audio_hidden_states,
-                attn_audio_hidden_states,
-                audio_ca[0],
-                audio_ca[1],
-                audio_ca[2],
-                audio_ca[3],
-                gate=audio_attn2_gate,
-            ):
+            if fused_audio_resnorm:
                 audio_hidden_states, audio_a2v_kv, audio_v2a_q = (
                     ltx2_res_rmsnorm_dual_modulate(
                         audio_hidden_states,
@@ -1935,13 +1923,7 @@ class LTX2TransformerBlock(nn.Module):
             )
         else:
             vshift_mlp, vscale_mlp, vgate_mlp = video_ada_values[3:6]
-        if (
-            pending_a2v is not None
-            and fused_resnorm
-            and can_use_ltx2_gated_resnorm_modulate(
-                hidden_states, pending_a2v[0], pending_a2v[1], vscale_mlp, vshift_mlp
-            )
-        ):
+        if pending_a2v is not None and fused_video_resnorm:
             hidden_states, norm_hidden_states = ltx2_gated_resnorm_modulate(
                 hidden_states,
                 pending_a2v[0],
@@ -1971,17 +1953,7 @@ class LTX2TransformerBlock(nn.Module):
             )
         else:
             ashift_mlp, ascale_mlp, agate_mlp = audio_ada_values[3:6]
-        if (
-            pending_v2a is not None
-            and fused_resnorm
-            and can_use_ltx2_gated_resnorm_modulate(
-                audio_hidden_states,
-                pending_v2a[0],
-                pending_v2a[1],
-                ascale_mlp,
-                ashift_mlp,
-            )
-        ):
+        if pending_v2a is not None and fused_audio_resnorm:
             audio_hidden_states, norm_audio_hidden_states = ltx2_gated_resnorm_modulate(
                 audio_hidden_states,
                 pending_v2a[0],
@@ -2005,7 +1977,7 @@ class LTX2TransformerBlock(nn.Module):
             )
         audio_ff_output = self.audio_ff(norm_audio_hidden_states)
 
-        if deferred_out is not None and fused_resnorm:
+        if deferred_out is not None and (fused_video_resnorm or fused_audio_resnorm):
             deferred_out[:] = [(ff_output, vgate_mlp), (audio_ff_output, agate_mlp)]
         else:
             hidden_states = residual_gate_add(hidden_states, ff_output, vgate_mlp)
@@ -2765,6 +2737,7 @@ class LTX2VideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             and all(
                 type(b) is LTX2TransformerBlock
                 and LTX2_RMS_NORM_MODULATE.is_enabled(b)
+                and (b._can_video_resnorm or b._can_audio_resnorm)
                 and not b._forward_hooks
                 and not b._forward_pre_hooks
                 for b in self.transformer_blocks

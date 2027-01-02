@@ -502,8 +502,8 @@ def delta_factor_apply(
     Cholesky chain; anything the kernel does not cover falls back to eager.
     """
     A32, B32 = A.float(), B.float()
-    eye = torch.eye(A32.shape[-1], device=A32.device, dtype=_FP32).expand_as(A32)
     if rule == "sana_scaled":
+        eye = torch.eye(A32.shape[-1], device=A32.device, dtype=_FP32).expand_as(A32)
         inv_tokens = 1.0 / tokens_per_frame
         transition = alpha.unsqueeze(-1) * (eye - inv_tokens * A32)
         injection = math.sqrt(inv_tokens) * B32
@@ -514,14 +514,9 @@ def delta_factor_apply(
         B32 = B32 * math.sqrt(inv_tokens)
     elif rule != "vdn_solve":
         raise ValueError(f"unknown delta rule {rule!r}")
-    if fused:
-        A32, B32, alpha32 = (
-            A32.contiguous(),
-            B32.contiguous(),
-            alpha.float().contiguous(),
-        )
-        if can_use_vdn_delta_factors(A32.device, A32.dtype, A32.shape[-1]):
-            return vdn_delta_factors(A32, B32, alpha32)
+    if fused and can_use_vdn_delta_factors(A32.device, A32.dtype, A32.shape[-1]):
+        return vdn_delta_factors(A32, B32, alpha.float())
+    eye = torch.eye(A32.shape[-1], device=A32.device, dtype=_FP32).expand_as(A32)
     chol = torch.linalg.cholesky(A32 + eye)
     # (I+A)^-1 = L^-T L^-1: a batched trsm at 128x128 is far slower than the GEMM
     linv = torch.linalg.solve_triangular(chol, eye, upper=False, left=True)

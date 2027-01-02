@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+#pragma once
+
 #include <sgl_kernel/tensor.h>  // For TensorMatcher and symbolic dimensions
 
 #include <sgl_kernel/utils.cuh>  // For LaunchKernel and BF16 types
@@ -104,36 +106,47 @@ void magi2_qk_norm_rope(
     float q_eps,
     float k_eps) {
   using namespace host;
+  const auto num_modalities = modalities.has_value() ? 3 : 1;
   auto tokens = SymbolicSize{"tokens"};
-  auto weight_size = SymbolicSize{"weight_size"};
   auto device = SymbolicDevice{};
-  TensorMatcher({tokens, kQKVHeads * kHeadWidth}).with_dtype<bf16_t>().with_device<kDLCUDA>(device).verify(qkv);
-  TensorMatcher({tokens, kQHeads, kHeadWidth}).with_dtype<bf16_t>().with_device<kDLCUDA>(device).verify(q_out);
-  TensorMatcher({tokens, kKVHeads, kHeadWidth}).with_dtype<bf16_t>().with_device<kDLCUDA>(device).verify(k_out);
-  TensorMatcher({tokens, 2 * kRotaryHalf}).with_dtype<float>().with_device<kDLCUDA>(device).verify(rope);
-  TensorMatcher({weight_size})
+  device.set_options<kDLCUDA>();
+
+  TensorMatcher({tokens, kQKVHeads * kHeadWidth})  //
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .ensure_alignment(alignof(BFloat4))
+      .verify(qkv);
+  TensorMatcher({tokens, kQHeads, kHeadWidth})  //
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .ensure_alignment(alignof(BFloat4))
+      .verify(q_out);
+  TensorMatcher({tokens, kKVHeads, kHeadWidth})  //
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .ensure_alignment(alignof(BFloat4))
+      .verify(k_out);
+  TensorMatcher({tokens, 2 * kRotaryHalf})  //
+      .with_dtype<float>()
+      .with_device(device)
+      .verify(rope);
+  TensorMatcher({num_modalities * kHeadWidth})  //
       .with_dtype<Weight>()
-      .template with_device<kDLCUDA>(device)
+      .with_device(device)
       .verify(q_gamma)
       .verify(k_gamma);
-  const auto size = weight_size.unwrap();
-  RuntimeCheck(tokens.unwrap() >= 16, "Expected at least 16 tokens");
-  RuntimeCheck(
-      size == kHeadWidth || (modalities.has_value() && size == 3 * kHeadWidth),
-      "Expected one or three modality weights");
-  RuntimeCheck(
-      reinterpret_cast<uintptr_t>(qkv.data_ptr()) % alignof(BFloat4) == 0 &&
-          reinterpret_cast<uintptr_t>(q_out.data_ptr()) % alignof(BFloat4) == 0 &&
-          reinterpret_cast<uintptr_t>(k_out.data_ptr()) % alignof(BFloat4) == 0,
-      "Expected eight-byte alignment");
+
+  const auto num_tokens = tokens.unwrap();
+  CHECK_HOST(num_tokens >= 16) << num_tokens;
 
   const int64_t* tags = nullptr;
   if (modalities.has_value()) {
-    TensorMatcher({tokens}).with_dtype<int64_t>().with_device<kDLCUDA>(device).verify(modalities.value());
+    TensorMatcher({tokens}).with_dtype<int64_t>().with_device(device).verify(modalities.value());
     tags = static_cast<const int64_t*>(modalities.value().data_ptr());
   }
-  LaunchKernel(
-      div_ceil(tokens.unwrap() * kNormHeads, int64_t(kWarpsPerBlock)), dim3(kLanes, kWarpsPerBlock), device.unwrap())(
+
+  const auto blocks = div_ceil(num_tokens * kNormHeads, kWarpsPerBlock);
+  LaunchKernel(blocks, dim3(kLanes, kWarpsPerBlock), device.unwrap())(
       qk_norm_rope_kernel<Weight>,
       static_cast<const BFloat4*>(qkv.data_ptr()),
       static_cast<const float*>(rope.data_ptr()),
@@ -142,8 +155,8 @@ void magi2_qk_norm_rope(
       tags,
       static_cast<BFloat4*>(q_out.data_ptr()),
       static_cast<BFloat4*>(k_out.data_ptr()),
-      tokens.unwrap(),
-      int(size / kHeadWidth),
+      num_tokens,
+      num_modalities,
       q_eps,
       k_eps);
 }

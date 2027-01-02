@@ -37,13 +37,10 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
-    can_defer_moss_gated_residual,
     can_use_fused_situ_softcap_mul,
-    can_use_moss_gated_resnorm,
-    can_use_moss_norm_modulate,
-    can_use_moss_qk_rmsnorm_rope,
     can_use_rmsnorm_cast_before_weight,
     can_use_rmsnorm_cast_before_weight_modulate,
     can_use_rmsnorm_cast_before_weight_rope,
@@ -214,19 +211,47 @@ def _attention(q, k, v, rope, heads, attention, attn_mask_meta=None):
     return attention(q.to(v.dtype), k.to(v.dtype), v, **kwargs).flatten(2)
 
 
-def _norm_modulate(norm, x, scale, shift):
-    if (
+_CUDA_RESNORM_HIDDEN = 3072
+_CUDA_QK_HEAD_DIM = 128
+
+
+def _is_plain_rmsnorm(norm: nn.Module) -> bool:
+    return (
         type(norm) is _RMSNorm
         and not norm._forward_pre_hooks
         and not norm._forward_hooks
-        and can_use_moss_norm_modulate(x, norm.weight, scale, shift)
+    )
+
+
+def _can_use_cuda_resnorm(
+    x: torch.Tensor, *others: torch.Tensor, allow_cuda: bool | None = None
+) -> bool:
+    if allow_cuda is None:
+        allow_cuda = (
+            current_arch().cuda is not None
+            and x.ndim == 3
+            and x.shape[-1] == _CUDA_RESNORM_HIDDEN
+        )
+    return (
+        allow_cuda
+        and not torch.compiler.is_compiling()
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and all(t.dtype == torch.bfloat16 for t in others)
+    )
+
+
+def _norm_modulate(norm, x, scale, shift, *, allow_cuda: bool | None = None):
+    if (
+        _is_plain_rmsnorm(norm)
+        and _can_use_cuda_resnorm(x, norm.weight, scale, shift, allow_cuda=allow_cuda)
         and _CUDA_NORM_MOD_FUSION.can_attempt_once()
     ):
-        return _CUDA_NORM_MOD_FUSION.run(
-            lambda: moss_norm_modulate_raw(x, norm.weight, scale, shift),
-            lambda: modulate_scale_shift(norm(x), scale, shift),
-            logger=logger,
-        )
+        out = moss_norm_modulate_raw(x, norm.weight, scale, shift)
+        if _CUDA_NORM_MOD_FUSION.verified:
+            return out
+        ref = modulate_scale_shift(norm(x), scale, shift)
+        return _CUDA_NORM_MOD_FUSION.accept_or_fallback(out, ref, logger=logger)
     if not can_use_rmsnorm_cast_before_weight_modulate(
         device=x.device,
         dtype=x.dtype,
@@ -244,31 +269,31 @@ def _norm_modulate(norm, x, scale, shift):
     )
 
 
-def _gated_resnorm_modulate(residual, update, gate, norm, scale, shift):
+def _gated_resnorm_modulate(
+    residual, update, gate, norm, scale, shift, *, allow_cuda: bool | None = None
+):
     if (
-        type(norm) is _RMSNorm
-        and not norm._forward_pre_hooks
-        and not norm._forward_hooks
-        and can_use_moss_gated_resnorm(
-            residual, update, gate, norm.weight, scale, shift
+        _is_plain_rmsnorm(norm)
+        and _can_use_cuda_resnorm(
+            residual, update, gate, norm.weight, scale, shift, allow_cuda=allow_cuda
         )
         and _CUDA_GATED_RESNORM_FUSION.can_attempt_once()
     ):
-
-        def _reference():
-            updated = residual_gate_add(residual, update, gate[:, None])
-            return _norm_modulate(norm, updated, scale, shift), updated
-
-        return _CUDA_GATED_RESNORM_FUSION.run(
-            lambda: moss_gated_resnorm_modulate_raw(
-                residual, update, gate, norm.weight, scale, shift
-            ),
-            _reference,
-            equal=tensors_equal,
-            logger=logger,
+        out = moss_gated_resnorm_modulate_raw(
+            residual, update, gate, norm.weight, scale, shift
+        )
+        if _CUDA_GATED_RESNORM_FUSION.verified:
+            return out
+        updated = residual_gate_add(residual, update, gate[:, None])
+        ref = (
+            _norm_modulate(norm, updated, scale, shift, allow_cuda=allow_cuda),
+            updated,
+        )
+        return _CUDA_GATED_RESNORM_FUSION.accept_or_fallback(
+            out, ref, equal=tensors_equal, logger=logger
         )
     updated = residual_gate_add(residual, update, gate[:, None])
-    return _norm_modulate(norm, updated, scale, shift), updated
+    return _norm_modulate(norm, updated, scale, shift, allow_cuda=allow_cuda), updated
 
 
 def _norm_rope(norm, x, rope, heads):
@@ -289,32 +314,34 @@ def _norm_rope(norm, x, rope, heads):
     ).flatten(2)
 
 
-def _qk_norm_rope(q_norm, k_norm, q, k, rope, heads):
+def _qk_norm_rope(q_norm, k_norm, q, k, rope, heads, *, allow_cuda: bool):
     q4 = q.unflatten(-1, (heads, -1))
     k4 = k.unflatten(-1, (heads, -1))
     sin, cos = (part.flatten(0, 1) for part in rope)
     if (
-        type(q_norm) is _RMSNorm
-        and type(k_norm) is _RMSNorm
-        and not q_norm._forward_pre_hooks
-        and not q_norm._forward_hooks
-        and not k_norm._forward_pre_hooks
-        and not k_norm._forward_hooks
-        and can_use_moss_qk_rmsnorm_rope(q4, k4, q_norm.weight, k_norm.weight, cos, sin)
+        allow_cuda
+        and not torch.compiler.is_compiling()
+        and q4.is_cuda
+        and q4.dtype == torch.bfloat16
+        and k4.dtype == torch.bfloat16
+        and q_norm.weight.dtype == torch.bfloat16
+        and k_norm.weight.dtype == torch.bfloat16
+        and cos.dtype == torch.bfloat16
+        and sin.dtype == torch.bfloat16
+        and _is_plain_rmsnorm(q_norm)
+        and _is_plain_rmsnorm(k_norm)
         and _CUDA_QK_ROPE_FUSION.can_attempt_once()
     ):
-        q_out, k_out = _CUDA_QK_ROPE_FUSION.run(
-            lambda: moss_qk_rmsnorm_rope_raw(
-                q4, k4, q_norm.weight, k_norm.weight, cos, sin
-            ),
-            lambda: (
-                _norm_rope(q_norm, q, rope, heads).unflatten(-1, (heads, -1)),
-                _norm_rope(k_norm, k, rope, heads).unflatten(-1, (heads, -1)),
-            ),
-            equal=tensors_equal,
-            logger=logger,
+        out = moss_qk_rmsnorm_rope_raw(q4, k4, q_norm.weight, k_norm.weight, cos, sin)
+        if _CUDA_QK_ROPE_FUSION.verified:
+            return out
+        ref = (
+            _norm_rope(q_norm, q, rope, heads).unflatten(-1, (heads, -1)),
+            _norm_rope(k_norm, k, rope, heads).unflatten(-1, (heads, -1)),
         )
-        return q_out, k_out
+        return _CUDA_QK_ROPE_FUSION.accept_or_fallback(
+            out, ref, equal=tensors_equal, logger=logger
+        )
     return (
         _norm_rope(q_norm, q, rope, heads).unflatten(-1, (heads, -1)),
         _norm_rope(k_norm, k, rope, heads).unflatten(-1, (heads, -1)),
@@ -368,6 +395,9 @@ class _Block(nn.Module):
     def __init__(self, dim, ffn_dim, heads):
         super().__init__()
         self.heads = heads
+        is_cuda = current_arch().cuda is not None
+        self._can_cuda_resnorm = is_cuda and dim == _CUDA_RESNORM_HIDDEN
+        self._can_cuda_qk_rope = is_cuda and (dim // heads) == _CUDA_QK_HEAD_DIM
         attention_cls = (
             USPAttention
             if model_parallel_is_initialized() and get_sp_world_size() > 1
@@ -414,11 +444,31 @@ class _Block(nn.Module):
     def _attention_proj(self, x, rope, params, attn_mask_meta=None, fuse_qkv=False):
         shift_a, scale_a, _gate_a = params
         if isinstance(x, tuple):
-            y, x = _gated_resnorm_modulate(*x, self.norm1, scale_a, shift_a)
+            y, x = _gated_resnorm_modulate(
+                *x,
+                self.norm1,
+                scale_a,
+                shift_a,
+                allow_cuda=self._can_cuda_resnorm,
+            )
         else:
-            y = _norm_modulate(self.norm1, x, scale_a, shift_a)
+            y = _norm_modulate(
+                self.norm1,
+                x,
+                scale_a,
+                shift_a,
+                allow_cuda=self._can_cuda_resnorm,
+            )
         q, k, v = self._project_qkv(y, fuse_qkv)
-        q4, k4 = _qk_norm_rope(self.q_norm, self.k_norm, q, k, rope, self.heads)
+        q4, k4 = _qk_norm_rope(
+            self.q_norm,
+            self.k_norm,
+            q,
+            k,
+            rope,
+            self.heads,
+            allow_cuda=self._can_cuda_qk_rope,
+        )
         return x, self.proj["o"](self._attend_heads(q4, k4, v, attn_mask_meta))
 
     def _attention_block(self, x, rope, params, attn_mask_meta=None, fuse_qkv=False):
@@ -442,13 +492,29 @@ class _Block(nn.Module):
         shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
         if isinstance(x_pair, tuple):
             y_pair, x_pair = _gated_resnorm_modulate(
-                *x_pair, self.norm1, scale_a, shift_a
+                *x_pair,
+                self.norm1,
+                scale_a,
+                shift_a,
+                allow_cuda=self._can_cuda_resnorm,
             )
         else:
-            y_pair = _norm_modulate(self.norm1, x_pair, scale_a, shift_a)
+            y_pair = _norm_modulate(
+                self.norm1,
+                x_pair,
+                scale_a,
+                shift_a,
+                allow_cuda=self._can_cuda_resnorm,
+            )
         q_pair, k_pair, v_pair = self._project_qkv(y_pair, fuse_qkv)
         q4_pair, k4_pair = _qk_norm_rope(
-            self.q_norm, self.k_norm, q_pair, k_pair, pair_rope, self.heads
+            self.q_norm,
+            self.k_norm,
+            q_pair,
+            k_pair,
+            pair_rope,
+            self.heads,
+            allow_cuda=self._can_cuda_qk_rope,
         )
         out_pos = self._attend_heads(
             q4_pair[:, :n_pos], k4_pair[:, :n_pos], v_pair[:, :n_pos]
@@ -458,13 +524,21 @@ class _Block(nn.Module):
         )
         o_pair = self.proj["o"](torch.cat((out_pos, out_neg), dim=1))
         y2_pair, x_pair = _gated_resnorm_modulate(
-            x_pair, o_pair, gate_a, self.norm2, scale_f, shift_f
+            x_pair,
+            o_pair,
+            gate_a,
+            self.norm2,
+            scale_f,
+            shift_f,
+            allow_cuda=self._can_cuda_resnorm,
         )
         dtype = self.proj["qkv"].weight.dtype
         ffn_out = self._ffn(y2_pair.to(dtype))
         if (
             defer_output_residual
-            and can_defer_moss_gated_residual(x_pair, ffn_out, gate_f)
+            and _can_use_cuda_resnorm(
+                x_pair, ffn_out, gate_f, allow_cuda=self._can_cuda_resnorm
+            )
             and _CUDA_GATED_RESNORM_FUSION.can_attempt_once()
         ):
             return (x_pair, ffn_out, gate_f)
@@ -507,12 +581,20 @@ class _Block(nn.Module):
             x, rope, attn_params, attn_mask_meta, fuse_qkv
         )
         y, x = _gated_resnorm_modulate(
-            x, attn_out, gate_a, self.norm2, scale_f, shift_f
+            x,
+            attn_out,
+            gate_a,
+            self.norm2,
+            scale_f,
+            shift_f,
+            allow_cuda=self._can_cuda_resnorm,
         )
         ffn_out = self._ffn(y.to(dtype))
         if (
             defer_output_residual
-            and can_defer_moss_gated_residual(x, ffn_out, gate_f)
+            and _can_use_cuda_resnorm(
+                x, ffn_out, gate_f, allow_cuda=self._can_cuda_resnorm
+            )
             and _CUDA_GATED_RESNORM_FUSION.can_attempt_once()
         ):
             return (x, ffn_out, gate_f)
@@ -613,6 +695,9 @@ class MOSSImageTransformer(BaseDiT, LayerwiseOffloadableModuleMixin):
         )
         self.layer_names = ["layers"]
         self.hidden_size = dim
+        self._can_cuda_resnorm = (
+            current_arch().cuda is not None and dim == _CUDA_RESNORM_HIDDEN
+        )
         self._sequence_parallel = (
             model_parallel_is_initialized() and get_sp_world_size() > 1
         )
@@ -822,11 +907,14 @@ class MOSSImageTransformer(BaseDiT, LayerwiseOffloadableModuleMixin):
             layer_kwargs = {"fuse_qkv": fuse_qkv}
             if self._sequence_parallel:
                 x, shard = shard_seq(x)
+                x = x.contiguous()
                 rope = tuple(shard_like(part, shard) for part in rope)
                 layer_kwargs["attn_mask_meta"] = tail_attn_meta(
                     shard, x.shape[0], x.device
                 )
-            defer_boundary = self._can_defer_block_boundary(self.layers)
+            defer_boundary = self._can_cuda_resnorm and self._can_defer_block_boundary(
+                self.layers
+            )
             if neg is not None:
                 n_pos, n_neg = x.shape[1], neg.shape[1]
                 pair_rope = (

@@ -526,6 +526,99 @@ def test_qknorm_rope_pack_kv_preserves_split_bf16_rounding() -> None:
     )
 
 
+def test_qknorm_rope_pack_kv_handles_empty_suffix_and_empty_prefix() -> None:
+    """Empty suffix must still copy non-empty prefix K/V into packed_kv, and
+    empty prefix must pack suffix K/V cleanly."""
+    batch_size, num_q_heads, num_kv_heads, head_dim = 2, 16, 4, 128
+    weight = torch.ones(head_dim, device=DEVICE, dtype=DTYPE)
+
+    # Empty suffix with non-empty prefix: prefix K/V must still be copied.
+    prefix_tokens = 11
+    q_empty = torch.empty(
+        batch_size, 0, num_q_heads, head_dim, device=DEVICE, dtype=DTYPE
+    )
+    k_empty = torch.empty(
+        batch_size, 0, num_kv_heads, head_dim, device=DEVICE, dtype=DTYPE
+    )
+    v_empty = torch.empty_like(k_empty)
+    k_prefix = torch.randn(
+        batch_size, prefix_tokens, num_kv_heads, head_dim, device=DEVICE, dtype=DTYPE
+    )
+    v_prefix = torch.randn_like(k_prefix)
+    packed_kv = torch.full(
+        (2, batch_size, prefix_tokens, num_kv_heads, head_dim),
+        -7.0,
+        device=DEVICE,
+        dtype=DTYPE,
+    )
+    cache = create_cos_sin_cache(head_dim, 1)
+    pos_empty = torch.empty(0, device=DEVICE, dtype=torch.int64)
+    fused_qknorm_rope_pack_kv(
+        q_empty,
+        k_empty,
+        v_empty,
+        k_prefix,
+        v_prefix,
+        packed_kv,
+        weight,
+        weight,
+        cache,
+        pos_empty,
+        is_neox=True,
+        rope_dim=head_dim,
+    )
+    assert torch.equal(packed_kv[0], k_prefix)
+    assert torch.equal(packed_kv[1], v_prefix)
+
+    # Empty prefix with non-empty suffix (Cosmos-Dreams chunk-only layout).
+    suffix_tokens = 7
+    qkv = torch.randn(
+        batch_size,
+        suffix_tokens,
+        num_q_heads + 2 * num_kv_heads,
+        head_dim,
+        device=DEVICE,
+        dtype=DTYPE,
+    )
+    q_s = qkv[:, :, :num_q_heads]
+    k_s = qkv[:, :, num_q_heads : num_q_heads + num_kv_heads]
+    v_s = qkv[:, :, num_q_heads + num_kv_heads :]
+    no_prefix = k_prefix[:, :0]
+    packed_suffix = torch.empty(
+        2, batch_size, suffix_tokens, num_kv_heads, head_dim, device=DEVICE, dtype=DTYPE
+    )
+    pos_s = torch.arange(batch_size * suffix_tokens, device=DEVICE, dtype=torch.int64)
+    cache_s = create_cos_sin_cache(head_dim, batch_size * suffix_tokens)
+    q_ref, k_ref = q_s.clone(), k_s.clone()
+    fused_inplace_qknorm_rope(
+        q_ref.view(-1, num_q_heads, head_dim),
+        k_ref.view(-1, num_kv_heads, head_dim),
+        weight,
+        weight,
+        cache_s,
+        pos_s,
+        is_neox=True,
+        rope_dim=head_dim,
+    )
+    fused_qknorm_rope_pack_kv(
+        q_s,
+        k_s,
+        v_s,
+        no_prefix,
+        no_prefix,
+        packed_suffix,
+        weight,
+        weight,
+        cache_s,
+        pos_s,
+        is_neox=True,
+        rope_dim=head_dim,
+    )
+    assert torch.equal(q_s, q_ref)
+    assert torch.equal(packed_suffix[0], k_ref)
+    assert torch.equal(packed_suffix[1], v_s)
+
+
 def test_qknorm_rope_accepts_empty_token_dimension() -> None:
     num_heads, head_dim = 8, 128
     q = torch.empty(0, num_heads, head_dim, device=DEVICE, dtype=DTYPE)

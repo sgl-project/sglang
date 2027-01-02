@@ -12,10 +12,12 @@ pass's read + write of ``y`` disappears. Supports channels_last-dense tensors
 from __future__ import annotations
 
 import functools
+import math
 from typing import TYPE_CHECKING, Callable
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.kernels.ops.diffusion.norm.channel_rmsnorm_silu_nhwc_jit import (
     is_channels_last_dense,
@@ -56,8 +58,8 @@ def _same_layout(y: torch.Tensor, h: torch.Tensor) -> bool:
 def _layout(y: torch.Tensor, bias: torch.Tensor, h: torch.Tensor) -> str | None:
     if not (
         y.is_cuda
-        and torch.version.hip is None
         and not torch.compiler.is_compiling()
+        and current_arch().cuda is not None
         and y.ndim in (4, 5)
         and y.numel() > 0
         and y.dtype is torch.bfloat16
@@ -71,15 +73,17 @@ def _layout(y: torch.Tensor, bias: torch.Tensor, h: torch.Tensor) -> str | None:
         and bias.is_contiguous()
         and y.data_ptr() % _ALIGN == 0
         and h.data_ptr() % _ALIGN == 0
-        and bias.data_ptr() % _ALIGN == 0
     ):
         return None
     channels = y.shape[1]
-    if is_channels_last_dense(y):
-        return "inner" if channels % _VEC == 0 else None
-    if y.is_contiguous():
-        spatial = y.numel() // (y.shape[0] * channels)
-        return "outer" if spatial % _VEC == 0 else None
+    if (
+        is_channels_last_dense(y)
+        and channels % _VEC == 0
+        and bias.data_ptr() % _ALIGN == 0
+    ):
+        return "inner"
+    if y.is_contiguous() and math.prod(y.shape[2:]) % _VEC == 0:
+        return "outer"
     return None
 
 
@@ -98,21 +102,28 @@ def bias_residual_add(
     y: torch.Tensor, bias: torch.Tensor, h: torch.Tensor
 ) -> torch.Tensor:
     """``(y + bias) + h`` with aten's per-op bf16 rounding; output keeps ``y``'s strides."""
-    layout = _layout(y, bias, h)
-    assert layout is not None
-    out = torch.empty_like(y)
+    if h.shape != y.shape:
+        raise ValueError(f"Shape mismatch: y {tuple(y.shape)} vs h {tuple(h.shape)}")
     channels = y.shape[1]
-    if layout == "inner":
+    channels_inner = is_channels_last_dense(y) and (
+        not y.is_contiguous()
+        or (channels % _VEC == 0 and bias.data_ptr() % _ALIGN == 0)
+    )
+    out = torch.empty_like(y)
+    if channels_inner:
         dims = (0, *range(2, y.ndim), 1)
-        flat = lambda t: t.permute(*dims).reshape(-1)  # noqa: E731
+        out_flat = out.permute(*dims).view(-1)
+        y_flat = y.permute(*dims).view(-1)
+        h_flat = h.permute(*dims).view(-1)
         spatial = 1
     else:
-        flat = lambda t: t.view(-1)  # noqa: E731
-        spatial = y.numel() // (y.shape[0] * channels)
-    with torch.cuda.device(y.device):
-        _jit_module(layout == "inner").run(
-            flat(out), flat(y), flat(h), bias.reshape(-1), channels, spatial
-        )
+        out_flat = out.view(-1)
+        y_flat = y.view(-1)
+        h_flat = h.view(-1)
+        spatial = math.prod(y.shape[2:])
+    _jit_module(channels_inner).run(
+        out_flat, y_flat, h_flat, bias.view(-1), channels, spatial
+    )
     return out
 
 

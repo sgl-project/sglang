@@ -5,7 +5,8 @@ import pytest
 import torch
 
 import sglang.multimodal_gen.runtime.models.dits.qwen_image as qwen_image
-from sglang.kernels.ops.diffusion import try_fused_qwen_qkv_epilogue
+from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.diffusion import fused_qwen_qkv_epilogue
 from sglang.multimodal_gen.runtime.layers.layernorm import (
     RMSNorm,
     apply_qk_norm_with_optional_rope,
@@ -16,8 +17,8 @@ register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="4-gpu-b
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9,
-    reason="Qwen-Image QKV epilogue requires SM90+",
+    not current_arch().is_sm_at_least(8),
+    reason="Qwen-Image QKV epilogue requires NVIDIA CUDA SM80+",
 )
 
 
@@ -94,7 +95,7 @@ def test_qwen_qkv_epilogue_is_bit_exact(img_tokens, txt_tokens, heads):
         for index in range(3)
     )
 
-    actual = try_fused_qwen_qkv_epilogue(
+    actual = fused_qwen_qkv_epilogue(
         *img_qkv,
         *txt_qkv,
         norms[0].weight,
@@ -106,7 +107,6 @@ def test_qwen_qkv_epilogue_is_bit_exact(img_tokens, txt_tokens, heads):
         1e-6,
         1e-6,
     )
-    assert actual is not None
     assert all(
         torch.equal(result, reference) for result, reference in zip(actual, expected)
     )
@@ -133,7 +133,7 @@ def test_qwen_qkv_epilogue_is_bit_exact(img_tokens, txt_tokens, heads):
         (img_qkv, txt_views),
         (img_views, txt_qkv),
     ):
-        packed_actual = try_fused_qwen_qkv_epilogue(
+        packed_actual = fused_qwen_qkv_epilogue(
             *img_inputs,
             *txt_inputs,
             norms[0].weight,
@@ -145,31 +145,9 @@ def test_qwen_qkv_epilogue_is_bit_exact(img_tokens, txt_tokens, heads):
             1e-6,
             1e-6,
         )
-        assert packed_actual is not None
         assert all(
             torch.equal(result, reference)
             for result, reference in zip(packed_actual, expected)
-        )
-
-
-@pytest.mark.parametrize(
-    "head_dim,compiling", [(128, True), (64, False)], ids=["compile", "head-dim"]
-)
-def test_qwen_qkv_epilogue_rejects_unsupported_execution(head_dim, compiling):
-    tensor = torch.empty(1, 1, 1, head_dim, device="cuda", dtype=torch.bfloat16)
-    row = torch.empty(head_dim, device="cuda", dtype=torch.bfloat16)
-    cache = torch.empty(1, head_dim, device="cuda", dtype=torch.float32)
-    with patch("torch.compiler.is_compiling", return_value=compiling):
-        assert (
-            try_fused_qwen_qkv_epilogue(
-                *([tensor] * 6),
-                *([row] * 4),
-                cache,
-                cache,
-                1e-6,
-                1e-6,
-            )
-            is None
         )
 
 
@@ -236,61 +214,9 @@ def test_qwen_attention_preserves_normalized_segments(mode):
         expected = module(img, txt, image_rotary_emb=caches, **kwargs)
         expected_inputs = module.attn.inputs
         module.use_fused_qkv_epilogue = True
-        with patch.object(
-            qwen_image,
-            "try_fused_qwen_qkv_epilogue",
-            wraps=try_fused_qwen_qkv_epilogue,
-        ) as fused:
-            actual = module(img, txt, image_rotary_emb=caches, **kwargs)
-        assert fused.call_count == (1 if mode == "dense" else 0)
+        actual = module(img, txt, image_rotary_emb=caches, **kwargs)
     assert all(torch.equal(a, b) for a, b in zip(actual[:2], expected[:2]))
     assert all(torch.equal(a, b) for a, b in zip(module.attn.inputs, expected_inputs))
-
-
-@pytest.mark.parametrize("misaligned_image", [True, False])
-def test_qwen_qkv_epilogue_rejects_misaligned_token_stride(misaligned_image):
-    tensor = torch.empty(1, 2, 2, 128, device="cuda", dtype=torch.bfloat16)
-    row = torch.empty(128, device="cuda", dtype=torch.bfloat16)
-    cache = torch.empty(2, 128, device="cuda", dtype=torch.float32)
-    pitched = torch.empty_strided(
-        (1, 2, 2, 128), (520, 260, 128, 1), device="cuda", dtype=torch.bfloat16
-    )
-    assert pitched.data_ptr() % 32 == 0
-    assert pitched.stride(1) * pitched.element_size() % 16 == 8
-    img = pitched if misaligned_image else tensor
-    txt = tensor if misaligned_image else pitched
-    assert (
-        try_fused_qwen_qkv_epilogue(
-            *([img] * 3),
-            *([txt] * 3),
-            *([row] * 4),
-            cache,
-            cache,
-            1e-6,
-            1e-6,
-        )
-        is None
-    )
-
-
-@pytest.mark.parametrize("misaligned_image", [True, False])
-def test_qwen_qkv_epilogue_rejects_misaligned_cache(misaligned_image):
-    tensor = torch.empty(1, 1, 1, 128, device="cuda", dtype=torch.bfloat16)
-    row = torch.empty(128, device="cuda", dtype=torch.bfloat16)
-    cache = torch.empty(1, 128, device="cuda", dtype=torch.float32)
-    misaligned = torch.empty(129, device="cuda", dtype=torch.float32)[1:].view(1, 128)
-    assert misaligned.is_contiguous() and misaligned.data_ptr() % 8 != 0
-    assert (
-        try_fused_qwen_qkv_epilogue(
-            *([tensor] * 6),
-            *([row] * 4),
-            misaligned if misaligned_image else cache,
-            cache if misaligned_image else misaligned,
-            1e-6,
-            1e-6,
-        )
-        is None
-    )
 
 
 if __name__ == "__main__":

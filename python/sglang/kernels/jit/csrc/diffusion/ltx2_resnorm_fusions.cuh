@@ -11,6 +11,7 @@
 #pragma once
 
 #include <sgl_kernel/tensor.h>
+#include <sgl_kernel/utils.h>
 
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
@@ -25,6 +26,7 @@ namespace ltx2_resnorm_fusions {
 constexpr int kThreads = 128;
 constexpr int kWarps = 4;
 constexpr int kVecElems = 8;
+constexpr int64_t kVecAlign = sizeof(device::AlignedVector<bf16_t, kVecElems>);
 
 struct StridedRow {
   const void* ptr;
@@ -182,67 +184,103 @@ template <int kHidden>
 inline StridedRow
 validate_mod_row(tvm::ffi::TensorView tv, int64_t batch, int64_t tokens, host::SymbolicDevice& device) {
   using namespace host;
-  auto b_sz = SymbolicSize{"mod_b"};
-  auto t_sz = SymbolicSize{"mod_t"};
-  auto b_st = SymbolicSize{"mod_bs"};
-  auto t_st = SymbolicSize{"mod_ts"};
-  TensorMatcher({b_sz, t_sz, kHidden})
-      .with_strides({b_st, t_st, 1})
+  TensorMatcher({batch, -1, kHidden})  //
+      .with_strides({-1, -1, 1})
       .with_dtype<bf16_t>()
       .with_device(device)
-      .ensure_alignment(16)
+      .ensure_alignment(kVecAlign)
       .verify(tv);
-  RuntimeCheck(b_sz.unwrap() == batch, "modulation batch mismatch");
-  const int64_t mt = t_sz.unwrap();
-  RuntimeCheck(mt == 1 || mt == tokens, "modulation token dim must be 1 or tokens");
-  const int64_t bs = (batch == 1) ? 0 : b_st.unwrap();
-  const int64_t ts = (mt == 1) ? 0 : t_st.unwrap();
-  RuntimeCheck((bs % kVecElems) == 0 && (ts % kVecElems) == 0, "modulation stride must be 8-element aligned");
+  const auto mt = tv.size(1);
+  CHECK_HOST(mt == 1 || mt == tokens) << mt << ' ' << tokens;
+  const auto bs = (batch == 1) ? 0 : tv.stride(0);
+  const auto ts = (mt == 1) ? 0 : tv.stride(1);
   return StridedRow{.ptr = tv.data_ptr(), .b_stride = bs, .t_stride = ts};
 }
 
 template <int kHidden>
 struct Kernel {
+ private:
+  template <bool kGated, int kMode>
+  static void launch(
+      tvm::ffi::TensorView res_out,
+      tvm::ffi::TensorView out1,
+      const tvm::ffi::TensorView* out2,
+      tvm::ffi::TensorView residual,
+      tvm::ffi::TensorView update,
+      const tvm::ffi::TensorView* gate,
+      const tvm::ffi::TensorView* scale1,
+      const tvm::ffi::TensorView* shift1,
+      const tvm::ffi::TensorView* scale2,
+      const tvm::ffi::TensorView* shift2,
+      float eps) {
+    using namespace host;
+    auto batch = SymbolicSize{"batch"};
+    auto tokens = SymbolicSize{"tokens"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+
+    if constexpr (kMode == 2) {
+      TensorMatcher({batch, tokens, kHidden})  //
+          .with_dtype<bf16_t>()
+          .with_device(device)
+          .ensure_alignment(kVecAlign)
+          .verify(residual)
+          .verify(update)
+          .verify(res_out)
+          .verify(out1)
+          .verify(*out2);
+    } else {
+      TensorMatcher({batch, tokens, kHidden})  //
+          .with_dtype<bf16_t>()
+          .with_device(device)
+          .ensure_alignment(kVecAlign)
+          .verify(residual)
+          .verify(update)
+          .verify(res_out)
+          .verify(out1);
+    }
+    const auto B = batch.unwrap();
+    const auto T = tokens.unwrap();
+    CHECK_HOST(B > 0 && T > 0) << B << ' ' << T;
+
+    Params params{
+        .res_out = res_out.data_ptr(),
+        .out1 = out1.data_ptr(),
+        .out2 = kMode == 2 ? out2->data_ptr() : nullptr,
+        .residual = residual.data_ptr(),
+        .update = update.data_ptr(),
+        .gate = {},
+        .scale1 = {},
+        .shift1 = {},
+        .scale2 = {},
+        .shift2 = {},
+        .tokens = T,
+        .eps = eps,
+    };
+
+    if constexpr (kGated) params.gate = validate_mod_row<kHidden>(*gate, B, T, device);
+    if constexpr (kMode >= 1) {
+      params.scale1 = validate_mod_row<kHidden>(*scale1, B, T, device);
+      params.shift1 = validate_mod_row<kHidden>(*shift1, B, T, device);
+    }
+    if constexpr (kMode == 2) {
+      params.scale2 = validate_mod_row<kHidden>(*scale2, B, T, device);
+      params.shift2 = validate_mod_row<kHidden>(*shift2, B, T, device);
+    }
+
+    LaunchKernel(dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(B)), kThreads, device.unwrap())(
+        ltx2_resnorm_kernel<kHidden, kGated, kMode>, params);
+  }
+
+ public:
   static void run_gated_resnorm(
       tvm::ffi::TensorView res_out,
       tvm::ffi::TensorView norm_out,
       tvm::ffi::TensorView residual,
       tvm::ffi::TensorView update,
       tvm::ffi::TensorView gate,
-      double eps) {
-    using namespace host;
-    auto batch = SymbolicSize{"batch"};
-    auto tokens = SymbolicSize{"tokens"};
-    auto device = SymbolicDevice{};
-    device.set_options<kDLCUDA>();
-    TensorMatcher({batch, tokens, kHidden})
-        .with_dtype<bf16_t>()
-        .with_device(device)
-        .ensure_alignment(16)
-        .verify(res_out)
-        .verify(norm_out)
-        .verify(residual)
-        .verify(update);
-    const int64_t B = batch.unwrap();
-    const int64_t T = tokens.unwrap();
-    RuntimeCheck(B > 0 && T > 0, "batch and tokens must be positive");
-    const StridedRow g_row = validate_mod_row<kHidden>(gate, B, T, device);
-    const Params params{
-        .res_out = res_out.data_ptr(),
-        .out1 = norm_out.data_ptr(),
-        .out2 = nullptr,
-        .residual = residual.data_ptr(),
-        .update = update.data_ptr(),
-        .gate = g_row,
-        .scale1 = {},
-        .shift1 = {},
-        .scale2 = {},
-        .shift2 = {},
-        .tokens = T,
-        .eps = static_cast<float>(eps),
-    };
-    LaunchKernel(dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(B)), kThreads, device.unwrap())(
-        ltx2_resnorm_kernel<kHidden, true, 0>, params);
+      float eps) {
+    launch<true, 0>(res_out, norm_out, nullptr, residual, update, &gate, nullptr, nullptr, nullptr, nullptr, eps);
   }
 
   static void run_gated_resnorm_mod(
@@ -253,39 +291,8 @@ struct Kernel {
       tvm::ffi::TensorView gate,
       tvm::ffi::TensorView scale,
       tvm::ffi::TensorView shift,
-      double eps) {
-    using namespace host;
-    auto batch = SymbolicSize{"batch"};
-    auto tokens = SymbolicSize{"tokens"};
-    auto device = SymbolicDevice{};
-    device.set_options<kDLCUDA>();
-    TensorMatcher({batch, tokens, kHidden})
-        .with_dtype<bf16_t>()
-        .with_device(device)
-        .ensure_alignment(16)
-        .verify(res_out)
-        .verify(mod_out)
-        .verify(residual)
-        .verify(update);
-    const int64_t B = batch.unwrap();
-    const int64_t T = tokens.unwrap();
-    RuntimeCheck(B > 0 && T > 0, "batch and tokens must be positive");
-    const Params params{
-        .res_out = res_out.data_ptr(),
-        .out1 = mod_out.data_ptr(),
-        .out2 = nullptr,
-        .residual = residual.data_ptr(),
-        .update = update.data_ptr(),
-        .gate = validate_mod_row<kHidden>(gate, B, T, device),
-        .scale1 = validate_mod_row<kHidden>(scale, B, T, device),
-        .shift1 = validate_mod_row<kHidden>(shift, B, T, device),
-        .scale2 = {},
-        .shift2 = {},
-        .tokens = T,
-        .eps = static_cast<float>(eps),
-    };
-    LaunchKernel(dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(B)), kThreads, device.unwrap())(
-        ltx2_resnorm_kernel<kHidden, true, 1>, params);
+      float eps) {
+    launch<true, 1>(res_out, mod_out, nullptr, residual, update, &gate, &scale, &shift, nullptr, nullptr, eps);
   }
 
   static void run_add_resnorm_dual_mod(
@@ -298,40 +305,8 @@ struct Kernel {
       tvm::ffi::TensorView shift1,
       tvm::ffi::TensorView scale2,
       tvm::ffi::TensorView shift2,
-      double eps) {
-    using namespace host;
-    auto batch = SymbolicSize{"batch"};
-    auto tokens = SymbolicSize{"tokens"};
-    auto device = SymbolicDevice{};
-    device.set_options<kDLCUDA>();
-    TensorMatcher({batch, tokens, kHidden})
-        .with_dtype<bf16_t>()
-        .with_device(device)
-        .ensure_alignment(16)
-        .verify(res_out)
-        .verify(mod1_out)
-        .verify(mod2_out)
-        .verify(residual)
-        .verify(update);
-    const int64_t B = batch.unwrap();
-    const int64_t T = tokens.unwrap();
-    RuntimeCheck(B > 0 && T > 0, "batch and tokens must be positive");
-    const Params params{
-        .res_out = res_out.data_ptr(),
-        .out1 = mod1_out.data_ptr(),
-        .out2 = mod2_out.data_ptr(),
-        .residual = residual.data_ptr(),
-        .update = update.data_ptr(),
-        .gate = {},
-        .scale1 = validate_mod_row<kHidden>(scale1, B, T, device),
-        .shift1 = validate_mod_row<kHidden>(shift1, B, T, device),
-        .scale2 = validate_mod_row<kHidden>(scale2, B, T, device),
-        .shift2 = validate_mod_row<kHidden>(shift2, B, T, device),
-        .tokens = T,
-        .eps = static_cast<float>(eps),
-    };
-    LaunchKernel(dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(B)), kThreads, device.unwrap())(
-        ltx2_resnorm_kernel<kHidden, false, 2>, params);
+      float eps) {
+    launch<false, 2>(res_out, mod1_out, &mod2_out, residual, update, nullptr, &scale1, &shift1, &scale2, &shift2, eps);
   }
 
   static void run_gated_resnorm_dual_mod(
@@ -345,40 +320,8 @@ struct Kernel {
       tvm::ffi::TensorView shift1,
       tvm::ffi::TensorView scale2,
       tvm::ffi::TensorView shift2,
-      double eps) {
-    using namespace host;
-    auto batch = SymbolicSize{"batch"};
-    auto tokens = SymbolicSize{"tokens"};
-    auto device = SymbolicDevice{};
-    device.set_options<kDLCUDA>();
-    TensorMatcher({batch, tokens, kHidden})
-        .with_dtype<bf16_t>()
-        .with_device(device)
-        .ensure_alignment(16)
-        .verify(res_out)
-        .verify(mod1_out)
-        .verify(mod2_out)
-        .verify(residual)
-        .verify(update);
-    const int64_t B = batch.unwrap();
-    const int64_t T = tokens.unwrap();
-    RuntimeCheck(B > 0 && T > 0, "batch and tokens must be positive");
-    const Params params{
-        .res_out = res_out.data_ptr(),
-        .out1 = mod1_out.data_ptr(),
-        .out2 = mod2_out.data_ptr(),
-        .residual = residual.data_ptr(),
-        .update = update.data_ptr(),
-        .gate = validate_mod_row<kHidden>(gate, B, T, device),
-        .scale1 = validate_mod_row<kHidden>(scale1, B, T, device),
-        .shift1 = validate_mod_row<kHidden>(shift1, B, T, device),
-        .scale2 = validate_mod_row<kHidden>(scale2, B, T, device),
-        .shift2 = validate_mod_row<kHidden>(shift2, B, T, device),
-        .tokens = T,
-        .eps = static_cast<float>(eps),
-    };
-    LaunchKernel(dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(B)), kThreads, device.unwrap())(
-        ltx2_resnorm_kernel<kHidden, true, 2>, params);
+      float eps) {
+    launch<true, 2>(res_out, mod1_out, &mod2_out, residual, update, &gate, &scale1, &shift1, &scale2, &shift2, eps);
   }
 };
 

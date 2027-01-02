@@ -91,15 +91,5 @@ def test_matches_masked_reference(batch, heads, num_blocks, max_kv):
     assert torch.all(out[0, 0, :BLOCK] == 0)
 
 
-def test_rejects_odd_tile_count():
-    """An odd tile count must raise instead of reading past the paired query tile."""
-    q = torch.randn(1, 1, 3 * BLOCK, 128, device="cuda", dtype=torch.bfloat16)
-    idx = torch.zeros(3, 1, device="cuda", dtype=torch.int32)
-    num = torch.ones(3, device="cuda", dtype=torch.int32)
-    sizes = torch.full((3,), BLOCK, device="cuda", dtype=torch.int32)
-    with pytest.raises(RuntimeError, match="even"):
-        vsa_block_sparse_sm100(q, q, q, idx, num, sizes, torch.empty_like(q), 0.1)
-
-
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

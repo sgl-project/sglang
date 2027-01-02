@@ -8,7 +8,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.sail.moe import mega_moe
-from sglang.srt.models.kimi_k3 import KimiK3MoE, _add3
+from sglang.srt.models.kimi_k3 import KimiK3MoE
 from sglang.srt.runtime_context import get_parallel
 
 
@@ -86,7 +86,7 @@ class SailKimiK3MoE(KimiK3MoE):
 
         out, _ = self.routed_expert_up_proj(self._reduce_latent(routed))
         current.wait_stream(side)
-        out = _add3(out, shared_output, prefix_sum)
+        out = KimiK3MoE._add3(self, out, shared_output, prefix_sum)
         side.wait_stream(current)
         return out
 

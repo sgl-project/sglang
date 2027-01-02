@@ -179,8 +179,6 @@ class KimiK3MoEHip:
     ) -> torch.Tensor:
         """KimiK3MoE._forward_fused on ROCm: the merged front, both TP-partial sums
         in one flat [latent | shared] buffer, then the tail the batch takes."""
-        from sglang.srt.models.kimi_k3 import _add3
-
         moe = self.moe
         num_tokens, hidden_size = hidden_states.shape
         # The row-sharded tail also shards the up_proj (by rows), so it replaces the
@@ -272,7 +270,7 @@ class KimiK3MoEHip:
             )
         out, _ = moe.routed_expert_up_proj(moe._latent_norm(latent))
 
-        return _add3(out, shared_output, prefix_sum, prefetch_bc=True)
+        return moe._add3(out, shared_output, prefix_sum, prefetch_bc=True)
 
     def _forward_shared_casting_routed(
         self,
@@ -372,8 +370,6 @@ class KimiK3MoEHip:
         """The latent norm, up-projection and shared + residual add on this
         rank's rows of the complete latent and shared sums, then the all-gather
         of the stream, or the stream left on this rank's rows."""
-        from sglang.srt.models.kimi_k3 import _add3
-
         moe = self.moe
         rows, hidden_size = shared.shape
         padded_rows = rows * moe.tp_size
@@ -389,7 +385,7 @@ class KimiK3MoEHip:
                 [prefix, prefix.new_zeros(rows - prefix.shape[0], hidden_size)]
             )
         out, _ = moe.routed_expert_up_proj(moe._latent_norm(latent))
-        stream_rows = _add3(out, shared, prefix)
+        stream_rows = moe._add3(out, shared, prefix)
         if self.row_stream:
             # the next read takes this rank's rows (attn_bank._bank_rows)
             return stream_rows[: row_shard(num_tokens, moe.tp_size, tp_rank)[1]]

@@ -10,10 +10,10 @@
 #pragma once
 
 #include <sgl_kernel/tensor.h>
+#include <sgl_kernel/utils.h>
 
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
-#include <sgl_kernel/warp.cuh>
 
 #include <cstdint>
 
@@ -26,6 +26,8 @@ constexpr int kResnormThreads = kResnormWarps * device::kWarpThreads;  // 128
 constexpr int kQKWarps = 8;
 constexpr int kQKThreads = kQKWarps * device::kWarpThreads;  // 256
 constexpr int kVecElems = 4;
+constexpr int64_t kResnormVecAlign = sizeof(device::AlignedVector<bf16_t, 8>);
+constexpr int64_t kQKVecAlign = sizeof(device::AlignedVector<bf16_t, kVecElems>);
 
 struct ResnormModParams {
   void* output;
@@ -244,6 +246,84 @@ __global__ void qk_rmsnorm_rope_128_kernel(const QKRmsnormRopeParams __grid_cons
 
 template <int kHidden>
 struct ResnormKernel {
+ private:
+  template <bool kHasResidual>
+  static void launch(
+      tvm::ffi::TensorView output,
+      const tvm::ffi::TensorView* residual_out,
+      tvm::ffi::TensorView residual,
+      const tvm::ffi::TensorView* update,
+      const tvm::ffi::TensorView* gate,
+      tvm::ffi::TensorView weight,
+      tvm::ffi::TensorView scale,
+      tvm::ffi::TensorView shift,
+      float eps) {
+    using namespace host;
+    auto batch = SymbolicSize{"batch"};
+    auto seq = SymbolicSize{"seq"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+
+    if constexpr (kHasResidual) {
+      TensorMatcher({batch, seq, kHidden})  //
+          .with_dtype<bf16_t>()
+          .with_device(device)
+          .ensure_alignment(kResnormVecAlign)
+          .verify(output)
+          .verify(*residual_out)
+          .verify(residual)
+          .verify(*update);
+    } else {
+      TensorMatcher({batch, seq, kHidden})  //
+          .with_dtype<bf16_t>()
+          .with_device(device)
+          .ensure_alignment(kResnormVecAlign)
+          .verify(output)
+          .verify(residual);
+    }
+    TensorMatcher({kHidden})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(kResnormVecAlign)
+        .verify(weight);
+
+    const auto b = batch.unwrap();
+    const auto s = seq.unwrap();
+    CHECK_HOST(b > 0 && b <= 65535 && s > 0) << b << ' ' << s;
+
+    auto verify_mod = [&](tvm::ffi::TensorView tv) -> int64_t {
+      TensorMatcher({batch, kHidden})  //
+          .with_strides({-1, 1})
+          .with_dtype<bf16_t>()
+          .with_device(device)
+          .ensure_alignment(kResnormVecAlign)
+          .verify(tv);
+      return b > 1 ? tv.stride(0) : 0;
+    };
+    const auto gate_row_stride = kHasResidual ? verify_mod(*gate) : 0;
+    const auto scale_row_stride = verify_mod(scale);
+    const auto shift_row_stride = verify_mod(shift);
+
+    const auto params = ResnormModParams{
+        .output = output.data_ptr(),
+        .residual_out = kHasResidual ? residual_out->data_ptr() : nullptr,
+        .residual = residual.data_ptr(),
+        .update = kHasResidual ? update->data_ptr() : nullptr,
+        .gate = kHasResidual ? gate->data_ptr() : nullptr,
+        .weight = weight.data_ptr(),
+        .scale = scale.data_ptr(),
+        .shift = shift.data_ptr(),
+        .seq_len = s,
+        .gate_row_stride = gate_row_stride,
+        .scale_row_stride = scale_row_stride,
+        .shift_row_stride = shift_row_stride,
+        .eps = eps,
+    };
+    LaunchKernel(dim3(static_cast<uint32_t>(s), static_cast<uint32_t>(b)), kResnormThreads, device.unwrap())(
+        resnorm_modulate_kernel<kHidden, kHasResidual>, params);
+  }
+
+ public:
   static void run_gated_resnorm(
       tvm::ffi::TensorView output,
       tvm::ffi::TensorView residual_out,
@@ -253,65 +333,8 @@ struct ResnormKernel {
       tvm::ffi::TensorView weight,
       tvm::ffi::TensorView scale,
       tvm::ffi::TensorView shift,
-      double eps) {
-    using namespace host;
-    auto batch = SymbolicSize{"batch"};
-    auto seq = SymbolicSize{"seq"};
-    auto gate_stride = SymbolicSize{"gate_stride"};
-    auto scale_stride = SymbolicSize{"scale_stride"};
-    auto shift_stride = SymbolicSize{"shift_stride"};
-    auto device = SymbolicDevice{};
-    device.set_options<kDLCUDA>();
-
-    TensorMatcher({batch, seq, kHidden})
-        .with_dtype<bf16_t>()
-        .with_device(device)
-        .ensure_alignment(16)
-        .verify(output)
-        .verify(residual_out)
-        .verify(residual)
-        .verify(update);
-    TensorMatcher({kHidden}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(weight);
-    TensorMatcher({batch, kHidden})
-        .with_strides({gate_stride, 1})
-        .with_dtype<bf16_t>()
-        .with_device(device)
-        .ensure_alignment(16)
-        .verify(gate);
-    TensorMatcher({batch, kHidden})
-        .with_strides({scale_stride, 1})
-        .with_dtype<bf16_t>()
-        .with_device(device)
-        .ensure_alignment(16)
-        .verify(scale);
-    TensorMatcher({batch, kHidden})
-        .with_strides({shift_stride, 1})
-        .with_dtype<bf16_t>()
-        .with_device(device)
-        .ensure_alignment(16)
-        .verify(shift);
-
-    const int64_t b = batch.unwrap();
-    const int64_t s = seq.unwrap();
-    RuntimeCheck(b > 0 && b <= 65535 && s > 0, "invalid shape");
-    const uint32_t blocks_x = static_cast<uint32_t>(s);
-    const auto params = ResnormModParams{
-        .output = output.data_ptr(),
-        .residual_out = residual_out.data_ptr(),
-        .residual = residual.data_ptr(),
-        .update = update.data_ptr(),
-        .gate = gate.data_ptr(),
-        .weight = weight.data_ptr(),
-        .scale = scale.data_ptr(),
-        .shift = shift.data_ptr(),
-        .seq_len = s,
-        .gate_row_stride = b > 1 ? gate.stride(0) : 0,
-        .scale_row_stride = b > 1 ? scale.stride(0) : 0,
-        .shift_row_stride = b > 1 ? shift.stride(0) : 0,
-        .eps = static_cast<float>(eps),
-    };
-    LaunchKernel(dim3(blocks_x, static_cast<uint32_t>(b)), kResnormThreads, device.unwrap())(
-        resnorm_modulate_kernel<kHidden, true>, params);
+      float eps) {
+    launch<true>(output, &residual_out, residual, &update, &gate, weight, scale, shift, eps);
   }
 
   static void run_norm_modulate(
@@ -320,56 +343,8 @@ struct ResnormKernel {
       tvm::ffi::TensorView weight,
       tvm::ffi::TensorView scale,
       tvm::ffi::TensorView shift,
-      double eps) {
-    using namespace host;
-    auto batch = SymbolicSize{"batch"};
-    auto seq = SymbolicSize{"seq"};
-    auto scale_stride = SymbolicSize{"scale_stride"};
-    auto shift_stride = SymbolicSize{"shift_stride"};
-    auto device = SymbolicDevice{};
-    device.set_options<kDLCUDA>();
-
-    TensorMatcher({batch, seq, kHidden})
-        .with_dtype<bf16_t>()
-        .with_device(device)
-        .ensure_alignment(16)
-        .verify(output)
-        .verify(x);
-    TensorMatcher({kHidden}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(weight);
-    TensorMatcher({batch, kHidden})
-        .with_strides({scale_stride, 1})
-        .with_dtype<bf16_t>()
-        .with_device(device)
-        .ensure_alignment(16)
-        .verify(scale);
-    TensorMatcher({batch, kHidden})
-        .with_strides({shift_stride, 1})
-        .with_dtype<bf16_t>()
-        .with_device(device)
-        .ensure_alignment(16)
-        .verify(shift);
-
-    const int64_t b = batch.unwrap();
-    const int64_t s = seq.unwrap();
-    RuntimeCheck(b > 0 && b <= 65535 && s > 0, "invalid shape");
-    const uint32_t blocks_x = static_cast<uint32_t>(s);
-    const auto params = ResnormModParams{
-        .output = output.data_ptr(),
-        .residual_out = nullptr,
-        .residual = x.data_ptr(),
-        .update = nullptr,
-        .gate = nullptr,
-        .weight = weight.data_ptr(),
-        .scale = scale.data_ptr(),
-        .shift = shift.data_ptr(),
-        .seq_len = s,
-        .gate_row_stride = 0,
-        .scale_row_stride = b > 1 ? scale.stride(0) : 0,
-        .shift_row_stride = b > 1 ? shift.stride(0) : 0,
-        .eps = static_cast<float>(eps),
-    };
-    LaunchKernel(dim3(blocks_x, static_cast<uint32_t>(b)), kResnormThreads, device.unwrap())(
-        resnorm_modulate_kernel<kHidden, false>, params);
+      float eps) {
+    launch<false>(output, nullptr, x, nullptr, nullptr, weight, scale, shift, eps);
   }
 };
 
@@ -383,48 +358,48 @@ struct QKRopeKernel {
       tvm::ffi::TensorView k_weight,
       tvm::ffi::TensorView cos_t,
       tvm::ffi::TensorView sin_t,
-      double eps) {
+      float eps) {
     using namespace host;
     auto batch = SymbolicSize{"batch"};
     auto seq = SymbolicSize{"seq"};
     auto heads = SymbolicSize{"heads"};
-    auto q_b_stride = SymbolicSize{"q_b_stride"};
-    auto q_t_stride = SymbolicSize{"q_t_stride"};
-    auto k_b_stride = SymbolicSize{"k_b_stride"};
-    auto k_t_stride = SymbolicSize{"k_t_stride"};
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
 
-    TensorMatcher({batch, seq, heads, 128})
+    TensorMatcher({batch, seq, heads, 128})  //
         .with_dtype<bf16_t>()
         .with_device(device)
-        .ensure_alignment(8)
+        .ensure_alignment(kQKVecAlign)
         .verify(q_out)
         .verify(k_out);
-    TensorMatcher({batch, seq, heads, 128})
-        .with_strides({q_b_stride, q_t_stride, 128, 1})
+    TensorMatcher({batch, seq, heads, 128})  //
+        .with_strides({-1, -1, 128, 1})
         .with_dtype<bf16_t>()
         .with_device(device)
-        .ensure_alignment(8)
+        .ensure_alignment(kQKVecAlign)
         .verify(q_in);
-    TensorMatcher({batch, seq, heads, 128})
-        .with_strides({k_b_stride, k_t_stride, 128, 1})
+    TensorMatcher({batch, seq, heads, 128})  //
+        .with_strides({-1, -1, 128, 1})
         .with_dtype<bf16_t>()
         .with_device(device)
-        .ensure_alignment(8)
+        .ensure_alignment(kQKVecAlign)
         .verify(k_in);
-    TensorMatcher({128}).with_dtype<bf16_t>().with_device(device).ensure_alignment(8).verify(q_weight).verify(k_weight);
-
-    const int64_t b = batch.unwrap();
-    const int64_t s = seq.unwrap();
-    const int64_t h = heads.unwrap();
-    const int64_t total_tokens = b * s;
-    RuntimeCheck(b > 0 && b <= 65535 && s > 0 && h > 0, "invalid Q/K shape");
-
-    TensorMatcher({total_tokens, 128})
+    TensorMatcher({128})  //
         .with_dtype<bf16_t>()
         .with_device(device)
-        .ensure_alignment(8)
+        .ensure_alignment(kQKVecAlign)
+        .verify(q_weight)
+        .verify(k_weight);
+
+    const auto b = batch.unwrap();
+    const auto s = seq.unwrap();
+    const auto h = heads.unwrap();
+    CHECK_HOST(b > 0 && b <= 65535 && s > 0 && h > 0) << b << ' ' << s << ' ' << h;
+
+    TensorMatcher({b * s, 128})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(kQKVecAlign)
         .verify(cos_t)
         .verify(sin_t);
 
@@ -440,10 +415,10 @@ struct QKRopeKernel {
         .heads = h,
         .seq_len = s,
         .q_batch_stride = b > 1 ? q_in.stride(0) : 0,
-        .q_tok_stride = q_in.stride(1),
+        .q_tok_stride = s > 1 ? q_in.stride(1) : 0,
         .k_batch_stride = b > 1 ? k_in.stride(0) : 0,
-        .k_tok_stride = k_in.stride(1),
-        .eps = static_cast<float>(eps),
+        .k_tok_stride = s > 1 ? k_in.stride(1) : 0,
+        .eps = eps,
     };
     LaunchKernel(dim3(static_cast<uint32_t>(s), static_cast<uint32_t>(b)), kQKThreads, device.unwrap())(
         qk_rmsnorm_rope_128_kernel, params);

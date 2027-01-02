@@ -51,26 +51,17 @@ _EXPORTS: dict[str, str] = {
     "try_gelu_erf_lookup": "activation.gelu_erf_lookup_triton",
     "load_extension_with_recovery": "sglang.srt.utils.cpp_extension_loader",
     # Normalization: RMSNorm / LayerNorm / GroupNorm and their fused epilogues
-    "can_defer_flux2_gated_residual": "norm.flux2_gated_resnorm_jit",
-    "can_defer_qwen21_gated_residual": "norm.flux2_gated_resnorm_jit",
-    "can_use_flux2_gated_resnorm": "norm.flux2_gated_resnorm_jit",
-    "can_use_qwen21_gated_resnorm": "norm.flux2_gated_resnorm_jit",
+    "anima_gated_resnorm": "norm.flux2_gated_resnorm_jit",
     "flux2_gated_resnorm_raw": "norm.flux2_gated_resnorm_jit",
     "qwen21_gated_resnorm_output_only_raw": "norm.flux2_gated_resnorm_jit",
     "qwen21_gated_resnorm_raw": "norm.flux2_gated_resnorm_jit",
-    "can_defer_moss_gated_residual": "norm.moss_image_fusions_jit",
-    "can_use_moss_gated_resnorm": "norm.moss_image_fusions_jit",
-    "can_use_moss_norm_modulate": "norm.moss_image_fusions_jit",
-    "can_use_moss_qk_rmsnorm_rope": "norm.moss_image_fusions_jit",
     "moss_gated_resnorm_modulate_raw": "norm.moss_image_fusions_jit",
     "moss_norm_modulate_raw": "norm.moss_image_fusions_jit",
     "moss_qk_rmsnorm_rope_raw": "norm.moss_image_fusions_jit",
-    "can_use_ltx2_gated_resnorm": "norm.ltx2_resnorm_fusions_jit",
-    "can_use_ltx2_gated_resnorm_modulate": "norm.ltx2_resnorm_fusions_jit",
-    "can_use_ltx2_res_rmsnorm_dual_modulate": "norm.ltx2_resnorm_fusions_jit",
     "ltx2_gated_resnorm": "norm.ltx2_resnorm_fusions_jit",
     "ltx2_gated_resnorm_modulate": "norm.ltx2_resnorm_fusions_jit",
     "ltx2_res_rmsnorm_dual_modulate": "norm.ltx2_resnorm_fusions_jit",
+    "magi2_residual_rmsnorm": "norm.magi2_residual_rmsnorm_jit",
     "can_use_fused_scale_residual_norm_scale_shift_sycl": "norm.scale_residual_norm_scale_shift_sycl",
     "can_use_fused_scale_residual_norm_scale_shift_triton": "norm.scale_residual_norm_scale_shift_triton",
     "flydsl_norm_supports": "norm.fused_residual_norm_flydsl",
@@ -148,7 +139,6 @@ _EXPORTS: dict[str, str] = {
     "can_use_rmsnorm_4096_bitexact": "norm.rmsnorm_4096_bitexact",
     "rmsnorm_4096_bitexact": "norm.rmsnorm_4096_bitexact",
     "residual_add_rmsnorm_4096_bitexact": "norm.rmsnorm_4096_bitexact",
-    "can_use_wan_norm_silu_post": "norm.wan_norm_silu_post",
     "wan_norm_silu_post": "norm.wan_norm_silu_post",
     "can_use_wan_rmsnorm_silu": "norm.wan_rmsnorm_silu_triton",
     "wan_rmsnorm_silu": "norm.wan_rmsnorm_silu_triton",
@@ -224,6 +214,7 @@ _EXPORTS: dict[str, str] = {
     "ltx2_qknorm_split_rope_cuda": "sglang.kernels.kda_kernels.ltx2_qknorm_split_rope_jit",
     "apply_ltx2_split_rotary_emb": "rope.ltx2_rotary_triton",
     "fused_ltx25_decoder_rope": "rope.ltx25_decoder_rope_jit",
+    "magi2_qk_norm_rope": "rope.magi2_qk_norm_rope_jit",
     "can_use_fused_inplace_qknorm_rope": "rope.qknorm_rope_jit",
     "fused_inplace_qknorm_rope": "rope.qknorm_rope_jit",
     "can_use_fused_rmsnorm_interleaved_rope": "rope.rmsnorm_interleaved_rope_cutedsl",
@@ -232,7 +223,7 @@ _EXPORTS: dict[str, str] = {
     "fused_rmsnorm_interleaved_rope_into_head_blocks": "rope.rmsnorm_interleaved_rope_cutedsl",
     "rmsnorm_interleaved_rope_block_cols": "rope.rmsnorm_interleaved_rope_cutedsl",
     "fused_qknorm_rope_pack_kv": "rope.qknorm_rope_jit",
-    "try_fused_qwen_qkv_epilogue": "rope.qwen_qkv_epilogue_jit",
+    "fused_qwen_qkv_epilogue": "rope.qwen_qkv_epilogue_jit",
     "can_use_fused_rope_rotate_half_fp32": "rope.rope_rotate_half_fp32",
     "fused_rope_rotate_half_fp32": "rope.rope_rotate_half_fp32",
     "prepare_rmsnorm_rope_rotate_half_fp32": "rope.rope_rotate_half_fp32",
@@ -267,6 +258,7 @@ _EXPORTS: dict[str, str] = {
     "try_sana_context_scale": "attention.sana_context_triton",
     "sana_wm_spatial_glu": "sglang.kernels.kda_kernels.sana_wm_spatial_glu",
     "fused_depthwise_conv3x3_bias_glu": "sglang.kernels.kda_kernels.sana_depthwise_glu_triton",
+    "magi2_swiglu7": "activation.magi2_swiglu7_jit",
     "fused_packed_silu_mul_bitexact": "activation.silu_mul_bitexact",
     "fused_silu_mul_bitexact": "activation.silu_mul_bitexact",
     "fused_silu_temporal_pad": "sglang.kernels.kda_kernels.silu_temporal_pad",
@@ -368,7 +360,7 @@ _EXPORTS: dict[str, str] = {
     "can_use_conv_bias_epilogue": "modulate.conv_bias_epilogue_triton",
     "nearest_upsample_nhwc": "layout.nearest_upsample_nhwc_triton",
     "can_use_nearest_upsample_nhwc": "layout.nearest_upsample_nhwc_triton",
-    "try_flux2_token_cat_nvfp4": "layout.flux2_token_cat_nvfp4_jit",
+    "flux2_token_cat_nvfp4": "layout.flux2_token_cat_nvfp4_jit",
     # Fusion-site policy: quality gate, first-sight verification, mount
     "BitExactFusionGate": "sites.bitexact_gate",
     "flashinfer_rmsnorm_diagnostic_hint": "sites.bitexact_gate",
@@ -573,7 +565,7 @@ _register("rmsnorm_scale", KernelBackend.TRITON)
 _register("rmsnorm_tanh_residual", KernelBackend.TRITON)
 _register("modulate_scale_shift", KernelBackend.JIT)
 _register("residual_gate_add", KernelBackend.KDA)
-_register("residual_gate_add2", KernelBackend.JIT)
+_register("residual_gate_add2", KernelBackend.JIT, spec.CUDA_OR_HIP)
 for _op, _symbol in (
     ("flux3_fp8_linear", "flux3_clustered_fp8_linear"),
     ("flux3_fp8_linear_swiglu", "flux3_fused_mlp_up"),
@@ -590,7 +582,7 @@ _register("timestep_embedding", KernelBackend.JIT)
 _register("fused_temb_table_slices", KernelBackend.TRITON, op="temb_table_slices")
 _register("ltx2_ada_values9", KernelBackend.TRITON, op="ltx2_ada_values")
 _register("head_gate_mul", KernelBackend.TRITON)
-_register("fused_inplace_qknorm_rope", KernelBackend.JIT)
+_register("fused_inplace_qknorm_rope", KernelBackend.JIT, spec.CUDA_OR_HIP)
 _register(
     "fused_rmsnorm_interleaved_rope_",
     KernelBackend.CUTE_DSL,
@@ -600,7 +592,7 @@ _register(
 _register(
     "vsa_block_sparse_sm100",
     KernelBackend.JIT,
-    spec.CUDA_SM100_TO_SM103,
+    spec.CUDA_SM100_OR_SM103,
 )
 _register("h3_vae_rmsnorm", KernelBackend.TRITON, spec.CUDA_OR_HIP)
 _register("h3_vae_scale_add_rmsnorm", KernelBackend.TRITON, spec.CUDA_OR_HIP)
@@ -611,9 +603,9 @@ for _op, _symbol in (
 ):
     _register(_symbol, KernelBackend.KDA, op=_op)
 _register(
-    "try_fused_qwen_qkv_epilogue",
+    "fused_qwen_qkv_epilogue",
     KernelBackend.JIT,
-    spec.CUDA_SM90_PLUS,
+    frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
     op="qwen_qkv_epilogue",
 )
 _register(
@@ -693,6 +685,9 @@ _register("fused_bigdn_func", KernelBackend.TRITON, op="bigdn")
 for _symbol in (
     "fused_qknorm_rope_out_of_place",
     "fused_qknorm_rope_out_of_place_qkv",
+):
+    _register(_symbol, KernelBackend.JIT, spec.CUDA_OR_HIP)
+for _symbol in (
     "qknorm_complex_rope_cuda",
     "qknorm_complex_rope_pack_",
     "channel_rmsnorm_finish_silu",
@@ -700,10 +695,16 @@ for _symbol in (
     "bias_residual_add",
 ):
     _register(_symbol, KernelBackend.JIT)
-_register("qwen21_gated_resnorm_raw", KernelBackend.JIT, op="qwen21_gated_resnorm")
+_register(
+    "qwen21_gated_resnorm_raw",
+    KernelBackend.JIT,
+    frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+    op="qwen21_gated_resnorm",
+)
 _register(
     "qwen21_gated_resnorm_output_only_raw",
     KernelBackend.JIT,
+    frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
     op="qwen21_gated_resnorm_output_only",
 )
 _register(
@@ -714,7 +715,11 @@ _register(
 _register("moss_norm_modulate_raw", KernelBackend.JIT, op="moss_norm_modulate")
 _register("moss_qk_rmsnorm_rope_raw", KernelBackend.JIT, op="moss_qk_rmsnorm_rope")
 _register("pixel_norm_silu", KernelBackend.TRITON)
-_register("vdn_delta_factors", KernelBackend.JIT)
+_register(
+    "vdn_delta_factors",
+    KernelBackend.JIT,
+    frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+)
 for _symbol in (
     "vdn_temporal_conv_act",
     "vdn_silu_l2norm",
@@ -810,7 +815,7 @@ for _symbol in (
     "nearest_upsample_nhwc",
 ):
     _register(_symbol, KernelBackend.TRITON)
-_register("try_flux2_token_cat_nvfp4", KernelBackend.JIT, op="flux2_token_cat_nvfp4")
+_register("flux2_token_cat_nvfp4", KernelBackend.JIT, spec.CUDA_SM100_PLUS)
 
 
 def __getattr__(name: str) -> Any:

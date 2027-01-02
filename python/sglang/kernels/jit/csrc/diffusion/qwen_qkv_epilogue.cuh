@@ -176,71 +176,96 @@ struct QwenQKVEpilogueKernel {
       tvm::ffi::TensorView txt_k_weight,
       tvm::ffi::TensorView img_cache,
       tvm::ffi::TensorView txt_cache,
-      double img_eps,
-      double txt_eps) {
+      float img_eps,
+      float txt_eps) {
     using namespace host;
+
+    using Packed = packed_t<bf16_t>;
+    constexpr int64_t kVecAlign = sizeof(device::AlignedVector<Packed, kVecSize>);
+    constexpr int64_t kCopyAlign = sizeof(device::AlignedVector<Packed, 2 * kVecSize>);
 
     auto NI = SymbolicSize{"img_tokens"};
     auto NT = SymbolicSize{"txt_tokens"};
     auto N = SymbolicSize{"joint_tokens"};
     auto H = SymbolicSize{"num_heads"};
     auto D = SymbolicSize{"head_dim"};
+    auto img_token_stride = SymbolicSize{"img_token_stride"};
+    auto txt_token_stride = SymbolicSize{"txt_token_stride"};
     auto device = SymbolicDevice{};
     D.set_value(kHeadDim);
     device.set_options<kDLGPU>();
 
-    TensorMatcher({NI, H, D})
-        .with_strides({-1, D, 1})
+    TensorMatcher({1, NI, H, D})  //
+        .with_strides({-1, img_token_stride, D, 1})
         .with_dtype<bf16_t>()
         .with_device(device)
+        .ensure_alignment(kVecAlign)
         .verify(img_q)
-        .verify(img_k)
+        .verify(img_k);
+    TensorMatcher({1, NI, H, D})  //
+        .with_strides({-1, img_token_stride, D, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(kCopyAlign)
         .verify(img_v);
-    TensorMatcher({NT, H, D})
-        .with_strides({-1, D, 1})
+    TensorMatcher({1, NT, H, D})  //
+        .with_strides({-1, txt_token_stride, D, 1})
         .with_dtype<bf16_t>()
         .with_device(device)
+        .ensure_alignment(kVecAlign)
         .verify(txt_q)
-        .verify(txt_k)
-        .verify(txt_v);
-    N.set_value(NI.unwrap() + NT.unwrap());
-    TensorMatcher({N, H, D}).with_dtype<bf16_t>().with_device(device).verify(joint_q).verify(joint_k).verify(joint_v);
-    TensorMatcher({D})
+        .verify(txt_k);
+    TensorMatcher({1, NT, H, D})  //
+        .with_strides({-1, txt_token_stride, D, 1})
         .with_dtype<bf16_t>()
         .with_device(device)
+        .ensure_alignment(kCopyAlign)
+        .verify(txt_v);
+    const auto img_tokens = NI.unwrap();
+    const auto txt_tokens = NT.unwrap();
+    const auto num_heads = H.unwrap();
+    const auto total_tokens = img_tokens + txt_tokens;
+    N.set_value(total_tokens);
+    TensorMatcher({1, N, H, D})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(kVecAlign)
+        .verify(joint_q)
+        .verify(joint_k);
+    TensorMatcher({1, N, H, D})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(kCopyAlign)
+        .verify(joint_v);
+    TensorMatcher({D})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(kVecAlign)
         .verify(img_q_weight)
         .verify(img_k_weight)
         .verify(txt_q_weight)
         .verify(txt_k_weight);
-    TensorMatcher({-1, D}).with_dtype<fp32_t>().with_device(device).verify(img_cache);
-    TensorMatcher({-1, D}).with_dtype<fp32_t>().with_device(device).verify(txt_cache);
+    TensorMatcher({-1, D})  //
+        .with_dtype<fp32_t>()
+        .with_device(device)
+        .ensure_alignment(sizeof(float2))
+        .verify(img_cache);
+    TensorMatcher({-1, D})  //
+        .with_dtype<fp32_t>()
+        .with_device(device)
+        .ensure_alignment(sizeof(float2))
+        .verify(txt_cache);
 
-    RuntimeCheck(
-        img_q.stride(0) == img_k.stride(0) && img_q.stride(0) == img_v.stride(0),
-        "image QKV inputs must use the same token stride");
-    RuntimeCheck(
-        txt_q.stride(0) == txt_k.stride(0) && txt_q.stride(0) == txt_v.stride(0),
-        "text QKV inputs must use the same token stride");
-    RuntimeCheck(
-        img_q.stride(1) == kHeadDim && img_k.stride(1) == kHeadDim && img_v.stride(1) == kHeadDim,
-        "image QKV heads must be contiguous");
-    RuntimeCheck(
-        txt_q.stride(1) == kHeadDim && txt_k.stride(1) == kHeadDim && txt_v.stride(1) == kHeadDim,
-        "text QKV heads must be contiguous");
-    RuntimeCheck(joint_q.is_contiguous(), "joint QKV outputs must be contiguous");
-    RuntimeCheck(joint_k.is_contiguous(), "joint QKV outputs must be contiguous");
-    RuntimeCheck(joint_v.is_contiguous(), "joint QKV outputs must be contiguous");
-    RuntimeCheck(img_cache.size(0) >= NI.unwrap(), "img cache is shorter than img tokens");
-    RuntimeCheck(txt_cache.size(0) >= NT.unwrap(), "txt cache is shorter than txt tokens");
+    CHECK_HOST(img_cache.size(0) >= img_tokens) << img_cache.size(0) << ' ' << img_tokens;
+    CHECK_HOST(txt_cache.size(0) >= txt_tokens) << txt_cache.size(0) << ' ' << txt_tokens;
 
-    const uint32_t img_tokens = static_cast<uint32_t>(NI.unwrap());
-    const uint32_t txt_tokens = static_cast<uint32_t>(NT.unwrap());
-    const uint32_t num_heads = static_cast<uint32_t>(H.unwrap());
-    const uint32_t total_works = (img_tokens + txt_tokens) * num_heads;
-    if (total_works == 0) return;
+    if (total_tokens == 0 || num_heads == 0) return;
 
-    const int64_t head_stride_bytes = kHeadDim * sizeof(bf16_t);
-    const int64_t output_token_stride_bytes = num_heads * head_stride_bytes;
+    const auto total_works = static_cast<uint32_t>(total_tokens * num_heads);
+
+    constexpr int64_t kElemBytes = sizeof(bf16_t);
+    const auto head_stride_bytes = kHeadDim * kElemBytes;
+    const auto output_token_stride_bytes = num_heads * head_stride_bytes;
     const auto params = Params{
         .joint_q = joint_q.data_ptr(),
         .joint_k = joint_k.data_ptr(),
@@ -257,22 +282,23 @@ struct QwenQKVEpilogueKernel {
         .txt_k_weight = txt_k_weight.data_ptr(),
         .img_cache = img_cache.data_ptr(),
         .txt_cache = txt_cache.data_ptr(),
-        .img_token_stride_bytes = img_q.stride(0) * sizeof(bf16_t),
-        .txt_token_stride_bytes = txt_q.stride(0) * sizeof(bf16_t),
+        .img_token_stride_bytes = img_q.stride(1) * kElemBytes,
+        .txt_token_stride_bytes = txt_q.stride(1) * kElemBytes,
         .output_token_stride_bytes = output_token_stride_bytes,
         .head_stride_bytes = head_stride_bytes,
-        .img_tokens = img_tokens,
-        .txt_tokens = txt_tokens,
-        .num_heads = num_heads,
-        .img_eps = static_cast<float>(img_eps),
-        .txt_eps = static_cast<float>(txt_eps),
+        .img_tokens = static_cast<uint32_t>(img_tokens),
+        .txt_tokens = static_cast<uint32_t>(txt_tokens),
+        .num_heads = static_cast<uint32_t>(num_heads),
+        .img_eps = img_eps,
+        .txt_eps = txt_eps,
     };
 
-    const uint32_t sm_count = runtime::get_sm_count(device.unwrap().device_id);
+    const auto dl_device = device.unwrap();
+    const auto sm_count = runtime::get_sm_count(dl_device.device_id);
     static const uint32_t blocks_per_sm = runtime::get_blocks_per_sm(qwen_qkv_epilogue_kernel, kThreads);
-    const uint32_t needed_blocks = div_ceil(total_works, uint32_t(kWarps));
-    const uint32_t blocks = std::min(blocks_per_sm * sm_count, needed_blocks);
-    LaunchKernel(dim3(blocks, 3), kThreads, device.unwrap())(qwen_qkv_epilogue_kernel, params);
+    const auto needed_blocks = div_ceil(total_works, kWarps);
+    const auto blocks = std::min(blocks_per_sm * sm_count, needed_blocks);
+    LaunchKernel(dim3(blocks, 3), kThreads, dl_device)(qwen_qkv_epilogue_kernel, params);
   }
 };
 

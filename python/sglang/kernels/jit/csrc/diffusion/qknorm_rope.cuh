@@ -1,3 +1,5 @@
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 
 #include <sgl_kernel/runtime.cuh>
@@ -10,6 +12,7 @@
 
 #include <dlpack/dlpack.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <type_traits>
 
@@ -1099,7 +1102,49 @@ inline constexpr bool kUseQuarterWarp =
     kRopeDim > 0 && kRopeDim % 16 == 0;
 #endif
 
-/// \brief Shared launch tail of the three host runners: pick the index-type
+template <int64_t kHeadDim, typename DType, bool kHalfWarp, bool kQuarterWarp>
+inline constexpr int64_t kQKNormRopeStorageAlignBytes =
+    (kHalfWarp || kQuarterWarp) ? 16 : (kHeadDim / device::kWarpThreads) * sizeof(DType);
+
+template <bool kIsNeox, typename CacheDType, bool kCacheHasFullWidth, bool kHalfWarp, bool kQuarterWarp>
+inline constexpr int64_t kQKNormRopeCacheAlignBytes = []() -> int64_t {
+  if constexpr (kQuarterWarp) {
+    return 16;
+  } else if constexpr (kHalfWarp) {
+    constexpr int64_t kRunBytes = ((kIsNeox || kCacheHasFullWidth) ? 8 : 4) * sizeof(CacheDType);
+    return kRunBytes < 16 ? kRunBytes : 16;
+  } else {
+    return 0;
+  }
+}();
+
+template <
+    int64_t kRopeDim,
+    bool kIsNeox,
+    typename CacheDType,
+    bool kCacheHasFullWidth,
+    bool kHalfWarp,
+    bool kQuarterWarp>
+void verify_cos_sin_cache(tvm::ffi::TensorView cos_sin_cache, host::SymbolicDevice& device) {
+  using namespace host;
+  constexpr int64_t kWidth = kCacheHasFullWidth ? 2 * kRopeDim : kRopeDim;
+  constexpr int64_t kAlign =
+      kQKNormRopeCacheAlignBytes<kIsNeox, CacheDType, kCacheHasFullWidth, kHalfWarp, kQuarterWarp>;
+  if constexpr (kAlign > 0) {
+    TensorMatcher({-1, kWidth})  //
+        .with_dtype<CacheDType>()
+        .with_device(device)
+        .ensure_alignment(kAlign)
+        .verify(cos_sin_cache);
+  } else {
+    TensorMatcher({-1, kWidth})  //
+        .with_dtype<CacheDType>()
+        .with_device(device)
+        .verify(cos_sin_cache);
+  }
+}
+
+/// \brief Shared launch tail of the four host runners: pick the index-type
 /// instantiation, size the persistent grid from the occupancy table, launch.
 template <auto kKernelI32, auto kKernelI64, typename Params>
 void launch_qknorm_rope(const Params& params, bool is_int32, uint32_t num_works, DLDevice device, bool use_pdl) {
@@ -1133,6 +1178,7 @@ struct QKNormRopeKernel {
   static constexpr bool kQuarterWarp =
       kAllowHalfWarp &&
       kUseQuarterWarp<kHeadDim, kRopeDim, kIsNeox, DType, CacheDType, kRoundNormBeforeRope, kCacheHasFullWidth>;
+  static constexpr int64_t kStorageAlign = kQKNormRopeStorageAlignBytes<kHeadDim, DType, kHalfWarp, kQuarterWarp>;
   template <typename IdType>
   static constexpr auto kernel = [] {
     if constexpr (kQuarterWarp) {
@@ -1177,29 +1223,44 @@ struct QKNormRopeKernel {
     auto Q = SymbolicSize{"num_qo_heads"};
     auto K = SymbolicSize{"num_kv_heads"};
     auto D = SymbolicSize{"head_dim"};
-    auto R = SymbolicSize{"rope_dim"};
     auto Dq = SymbolicSize{"q_stride"};
     auto Dk = SymbolicSize{"k_stride"};
     auto Dd = SymbolicSize{"head_stride"};
     auto device = SymbolicDevice{};
     auto id_type = SymbolicDType{};
     D.set_value(kHeadDim);
-    R.set_value(kRopeDim);
     device.set_options<kDLGPU>();
 
-    TensorMatcher({N, Q, D}).with_strides({Dq, Dd, 1}).with_dtype<DType>().with_device(device).verify(q);
-    TensorMatcher({N, K, D}).with_strides({Dk, Dd, 1}).with_dtype<DType>().with_device(device).verify(k);
-    TensorMatcher({D}).with_dtype<DType>().with_device(device).verify(q_weight).verify(k_weight);
-    TensorMatcher({-1, kCacheHasFullWidth ? 2 * kRopeDim : kRopeDim})
-        .with_dtype<CacheDType>()
+    TensorMatcher({N, Q, D})  //
+        .with_strides({Dq, Dd, 1})
+        .with_dtype<DType>()
         .with_device(device)
-        .verify(cos_sin_cache);
-    TensorMatcher({N}).with_dtype<int32_t, int64_t>(id_type).with_device(device).verify(positions);
+        .ensure_alignment(kStorageAlign)
+        .verify(q);
+    TensorMatcher({N, K, D})  //
+        .with_strides({Dk, Dd, 1})
+        .with_dtype<DType>()
+        .with_device(device)
+        .ensure_alignment(kStorageAlign)
+        .verify(k);
+    TensorMatcher({D})  //
+        .with_dtype<DType>()
+        .with_device(device)
+        .ensure_alignment(kStorageAlign)
+        .verify(q_weight)
+        .verify(k_weight);
+    verify_cos_sin_cache<kRopeDim, kIsNeox, CacheDType, kCacheHasFullWidth, kHalfWarp, kQuarterWarp>(
+        cos_sin_cache, device);
+    TensorMatcher({N})  //
+        .with_dtype<int32_t, int64_t>(id_type)
+        .with_device(device)
+        .verify(positions);
 
     const auto num_tokens = static_cast<uint32_t>(N.unwrap());
     const auto num_qo_heads = static_cast<uint32_t>(Q.unwrap());
     const auto num_kv_heads = static_cast<uint32_t>(K.unwrap());
     if (num_tokens == 0 || (num_qo_heads == 0 && num_kv_heads == 0)) return;
+    CHECK_HOST(cos_sin_cache.size(0) > 0);
     const auto q_stride_bytes = static_cast<int64_t>(Dq.unwrap() * sizeof(DType));
     const auto k_stride_bytes = static_cast<int64_t>(Dk.unwrap() * sizeof(DType));
     const auto head_stride_bytes = static_cast<int64_t>(Dd.unwrap() * sizeof(DType));
@@ -1207,7 +1268,7 @@ struct QKNormRopeKernel {
     const int64_t k_offset = static_cast<int64_t>(num_qo_heads) * head_stride_bytes;
     const auto params = QKNormRopeParams{
         .q_ptr = q.data_ptr(),
-        .k_ptr = pointer::offset(k.data_ptr(), -k_offset),
+        .k_ptr = num_kv_heads > 0 ? pointer::offset(k.data_ptr(), -k_offset) : nullptr,
         .q_weight_ptr = q_weight.data_ptr(),
         .k_weight_ptr = k_weight.data_ptr(),
         .cos_sin_cache_ptr = cos_sin_cache.data_ptr(),
@@ -1245,6 +1306,7 @@ struct QKNormRopeOutOfPlaceKernel {
   static constexpr bool kQuarterWarp =
       kAllowHalfWarp &&
       kUseQuarterWarp<kHeadDim, kRopeDim, kIsNeox, DType, CacheDType, kRoundNormBeforeRope, kCacheHasFullWidth>;
+  static constexpr int64_t kStorageAlign = kQKNormRopeStorageAlignBytes<kHeadDim, DType, kHalfWarp, kQuarterWarp>;
   template <typename IdType>
   static constexpr auto kernel = [] {
     if constexpr (kQuarterWarp) {
@@ -1304,27 +1366,56 @@ struct QKNormRopeOutOfPlaceKernel {
     D.set_value(kHeadDim);
     device.set_options<kDLGPU>();
 
-    TensorMatcher({N, Q, D}).with_strides({Dq, Dd, 1}).with_dtype<DType>().with_device(device).verify(q);
-    TensorMatcher({N, K, D}).with_strides({Dk, Dd, 1}).with_dtype<DType>().with_device(device).verify(k);
-    TensorMatcher({N, Q, D}).with_strides({Dqo, Ddo, 1}).with_dtype<DType>().with_device(device).verify(q_out);
-    TensorMatcher({N, K, D}).with_strides({Dko, Ddo, 1}).with_dtype<DType>().with_device(device).verify(k_out);
-    TensorMatcher({D}).with_dtype<DType>().with_device(device).verify(q_weight).verify(k_weight);
-    TensorMatcher({-1, kCacheHasFullWidth ? 2 * kRopeDim : kRopeDim})
-        .with_dtype<CacheDType>()
+    TensorMatcher({N, Q, D})  //
+        .with_strides({Dq, Dd, 1})
+        .with_dtype<DType>()
         .with_device(device)
-        .verify(cos_sin_cache);
-    TensorMatcher({N}).with_dtype<int32_t, int64_t>(id_type).with_device(device).verify(positions);
+        .ensure_alignment(kStorageAlign)
+        .verify(q);
+    TensorMatcher({N, K, D})  //
+        .with_strides({Dk, Dd, 1})
+        .with_dtype<DType>()
+        .with_device(device)
+        .ensure_alignment(kStorageAlign)
+        .verify(k);
+    TensorMatcher({N, Q, D})  //
+        .with_strides({Dqo, Ddo, 1})
+        .with_dtype<DType>()
+        .with_device(device)
+        .ensure_alignment(kStorageAlign)
+        .verify(q_out);
+    TensorMatcher({N, K, D})  //
+        .with_strides({Dko, Ddo, 1})
+        .with_dtype<DType>()
+        .with_device(device)
+        .ensure_alignment(kStorageAlign)
+        .verify(k_out);
+    TensorMatcher({D})  //
+        .with_dtype<DType>()
+        .with_device(device)
+        .ensure_alignment(kStorageAlign)
+        .verify(q_weight)
+        .verify(k_weight);
+    verify_cos_sin_cache<kRopeDim, kIsNeox, CacheDType, kCacheHasFullWidth, kHalfWarp, kQuarterWarp>(
+        cos_sin_cache, device);
+    TensorMatcher({N})  //
+        .with_dtype<int32_t, int64_t>(id_type)
+        .with_device(device)
+        .verify(positions);
 
     const auto num_tokens = static_cast<uint32_t>(N.unwrap());
     const auto num_qo_heads = static_cast<uint32_t>(Q.unwrap());
     const auto num_kv_heads = static_cast<uint32_t>(K.unwrap());
     if (num_tokens == 0 || (num_qo_heads == 0 && num_kv_heads == 0)) return;
+    CHECK_HOST(cos_sin_cache.size(0) > 0);
     const auto head_stride_bytes = static_cast<int64_t>(Dd.unwrap() * sizeof(DType));
     const auto out_head_stride_bytes = static_cast<int64_t>(Ddo.unwrap() * sizeof(DType));
 
     QKNormRopeOutOfPlaceParams params{};
     params.q_ptr = q.data_ptr();
-    params.k_ptr = pointer::offset(k.data_ptr(), -static_cast<int64_t>(num_qo_heads) * head_stride_bytes);
+    params.k_ptr = num_kv_heads > 0
+                       ? pointer::offset(k.data_ptr(), -static_cast<int64_t>(num_qo_heads) * head_stride_bytes)
+                       : nullptr;
     params.q_weight_ptr = q_weight.data_ptr();
     params.k_weight_ptr = k_weight.data_ptr();
     params.cos_sin_cache_ptr = cos_sin_cache.data_ptr();
@@ -1337,7 +1428,10 @@ struct QKNormRopeOutOfPlaceKernel {
     params.num_tokens = num_tokens;
     params.eps = eps;
     params.q_out_ptr = q_out.data_ptr();
-    params.k_out_ptr = pointer::offset(k_out.data_ptr(), -static_cast<int64_t>(num_qo_heads) * out_head_stride_bytes);
+    params.k_out_ptr =
+        num_kv_heads > 0
+            ? pointer::offset(k_out.data_ptr(), -static_cast<int64_t>(num_qo_heads) * out_head_stride_bytes)
+            : nullptr;
     params.q_out_stride_bytes = static_cast<int64_t>(Dqo.unwrap() * sizeof(DType));
     params.k_out_stride_bytes = static_cast<int64_t>(Dko.unwrap() * sizeof(DType));
     params.out_head_stride_bytes = out_head_stride_bytes;
@@ -1365,6 +1459,7 @@ struct QKNormRopeOutOfPlaceQKVKernel {
   static constexpr bool kQuarterWarp =
       kAllowHalfWarp &&
       kUseQuarterWarp<kHeadDim, kRopeDim, kIsNeox, DType, CacheDType, kRoundNormBeforeRope, kCacheHasFullWidth>;
+  static constexpr int64_t kStorageAlign = kQKNormRopeStorageAlignBytes<kHeadDim, DType, kHalfWarp, kQuarterWarp>;
   template <typename IdType>
   static constexpr auto kernel = [] {
     if constexpr (kQuarterWarp) {
@@ -1431,30 +1526,71 @@ struct QKNormRopeOutOfPlaceQKVKernel {
     D.set_value(kHeadDim);
     device.set_options<kDLGPU>();
 
-    TensorMatcher({N, Q, D}).with_strides({Dq, Dd, 1}).with_dtype<DType>().with_device(device).verify(q);
-    TensorMatcher({N, K, D}).with_strides({Dk, Dd, 1}).with_dtype<DType>().with_device(device).verify(k);
-    TensorMatcher({N, V, D}).with_strides({Dv, Dd, 1}).with_dtype<DType>().with_device(device).verify(v);
-    TensorMatcher({N, Q, D}).with_strides({Dqo, Ddo, 1}).with_dtype<DType>().with_device(device).verify(q_out);
-    TensorMatcher({N, K, D}).with_strides({Dko, Ddo, 1}).with_dtype<DType>().with_device(device).verify(k_out);
-    TensorMatcher({N, V, D}).with_strides({Dvo, Ddo, 1}).with_dtype<DType>().with_device(device).verify(v_out);
-    TensorMatcher({D}).with_dtype<DType>().with_device(device).verify(q_weight).verify(k_weight);
-    TensorMatcher({-1, kCacheHasFullWidth ? 2 * kRopeDim : kRopeDim})
-        .with_dtype<CacheDType>()
+    TensorMatcher({N, Q, D})  //
+        .with_strides({Dq, Dd, 1})
+        .with_dtype<DType>()
         .with_device(device)
-        .verify(cos_sin_cache);
-    TensorMatcher({N}).with_dtype<int32_t, int64_t>(id_type).with_device(device).verify(positions);
+        .ensure_alignment(kStorageAlign)
+        .verify(q);
+    TensorMatcher({N, K, D})  //
+        .with_strides({Dk, Dd, 1})
+        .with_dtype<DType>()
+        .with_device(device)
+        .ensure_alignment(kStorageAlign)
+        .verify(k);
+    TensorMatcher({N, V, D})  //
+        .with_strides({Dv, Dd, 1})
+        .with_dtype<DType>()
+        .with_device(device)
+        .ensure_alignment(kStorageAlign)
+        .verify(v);
+    TensorMatcher({N, Q, D})  //
+        .with_strides({Dqo, Ddo, 1})
+        .with_dtype<DType>()
+        .with_device(device)
+        .ensure_alignment(kStorageAlign)
+        .verify(q_out);
+    TensorMatcher({N, K, D})  //
+        .with_strides({Dko, Ddo, 1})
+        .with_dtype<DType>()
+        .with_device(device)
+        .ensure_alignment(kStorageAlign)
+        .verify(k_out);
+    TensorMatcher({N, V, D})  //
+        .with_strides({Dvo, Ddo, 1})
+        .with_dtype<DType>()
+        .with_device(device)
+        .ensure_alignment(kStorageAlign)
+        .verify(v_out);
+    TensorMatcher({D})  //
+        .with_dtype<DType>()
+        .with_device(device)
+        .ensure_alignment(kStorageAlign)
+        .verify(q_weight)
+        .verify(k_weight);
+    verify_cos_sin_cache<kRopeDim, kIsNeox, CacheDType, kCacheHasFullWidth, kHalfWarp, kQuarterWarp>(
+        cos_sin_cache, device);
+    TensorMatcher({N})  //
+        .with_dtype<int32_t, int64_t>(id_type)
+        .with_device(device)
+        .verify(positions);
 
     const auto num_tokens = static_cast<uint32_t>(N.unwrap());
     const auto num_qo_heads = static_cast<uint32_t>(Q.unwrap());
     const auto num_kv_heads = static_cast<uint32_t>(K.unwrap());
     const auto num_v_heads = static_cast<uint32_t>(V.unwrap());
     if (num_tokens == 0 || (num_qo_heads == 0 && num_kv_heads == 0 && num_v_heads == 0)) return;
+    // half_warp's token_major path unconditionally preloads Q/K row 0 per token.
+    CHECK_HOST(num_qo_heads > 0 || num_kv_heads > 0);
+    CHECK_HOST(cos_sin_cache.size(0) > 0);
     const auto head_stride_bytes = static_cast<int64_t>(Dd.unwrap() * sizeof(DType));
     const auto out_head_stride_bytes = static_cast<int64_t>(Ddo.unwrap() * sizeof(DType));
 
     QKNormRopeOutOfPlaceQKVParams params{};
     params.q_ptr = q.data_ptr();
-    params.k_ptr = pointer::offset(k.data_ptr(), -static_cast<int64_t>(num_qo_heads) * head_stride_bytes);
+    params.k_ptr = num_kv_heads > 0
+                       ? pointer::offset(k.data_ptr(), -static_cast<int64_t>(num_qo_heads) * head_stride_bytes)
+                       : nullptr;
     params.q_weight_ptr = q_weight.data_ptr();
     params.k_weight_ptr = k_weight.data_ptr();
     params.cos_sin_cache_ptr = cos_sin_cache.data_ptr();
@@ -1467,7 +1603,10 @@ struct QKNormRopeOutOfPlaceQKVKernel {
     params.num_tokens = num_tokens;
     params.eps = eps;
     params.q_out_ptr = q_out.data_ptr();
-    params.k_out_ptr = pointer::offset(k_out.data_ptr(), -static_cast<int64_t>(num_qo_heads) * out_head_stride_bytes);
+    params.k_out_ptr =
+        num_kv_heads > 0
+            ? pointer::offset(k_out.data_ptr(), -static_cast<int64_t>(num_qo_heads) * out_head_stride_bytes)
+            : nullptr;
     params.q_out_stride_bytes = static_cast<int64_t>(Dqo.unwrap() * sizeof(DType));
     params.k_out_stride_bytes = static_cast<int64_t>(Dko.unwrap() * sizeof(DType));
     params.out_head_stride_bytes = out_head_stride_bytes;
@@ -1495,6 +1634,7 @@ template <
     bool kCacheHasFullWidth>
 struct QKNormRopePackKVKernel {
   static_assert(!kCacheHasFullWidth, "KV packing does not support full-width cos/sin caches");
+  static constexpr int64_t kStorageAlign = kQKNormRopeStorageAlignBytes<kHeadDim, DType, false, false>;
   template <typename IdType>
   static constexpr auto kernel = fused_qknorm_rope_warp<
       kHeadDim,
@@ -1550,27 +1690,70 @@ struct QKNormRopePackKVKernel {
     R.set_value(kRopeDim);
     device.set_options<kDLGPU>();
 
-    TensorMatcher({N, Q, D}).with_strides({Dq, Dd, 1}).with_dtype<DType>().with_device(device).verify(q);
-    TensorMatcher({N, K, D}).with_strides({Dk, Dd, 1}).with_dtype<DType>().with_device(device).verify(k);
-    TensorMatcher({N, K, D}).with_strides({Dv, Dd, 1}).with_dtype<DType>().with_device(device).verify(v);
-    TensorMatcher({NP, K, D}).with_strides({Dkp, Dd, 1}).with_dtype<DType>().with_device(device).verify(k_prefix);
-    TensorMatcher({NP, K, D}).with_strides({Dvp, Dd, 1}).with_dtype<DType>().with_device(device).verify(v_prefix);
-    TensorMatcher({B, T, K, D}).with_dtype<DType>().with_device(device).verify(packed_k).verify(packed_v);
-    RuntimeCheck(packed_k.is_contiguous(), "packed_k must be contiguous");
-    RuntimeCheck(packed_v.is_contiguous(), "packed_v must be contiguous");
-    TensorMatcher({D}).with_dtype<DType>().with_device(device).verify(q_weight).verify(k_weight);
-    TensorMatcher({-1, R}).with_dtype<CacheDType>().with_device(device).verify(cos_sin_cache);
-    TensorMatcher({N}).with_dtype<int32_t, int64_t>(id_type).with_device(device).verify(positions);
+    TensorMatcher({N, Q, D})  //
+        .with_strides({Dq, Dd, 1})
+        .with_dtype<DType>()
+        .with_device(device)
+        .ensure_alignment(kStorageAlign)
+        .verify(q);
+    TensorMatcher({N, K, D})  //
+        .with_strides({Dk, Dd, 1})
+        .with_dtype<DType>()
+        .with_device(device)
+        .ensure_alignment(kStorageAlign)
+        .verify(k);
+    TensorMatcher({N, K, D})  //
+        .with_strides({Dv, Dd, 1})
+        .with_dtype<DType>()
+        .with_device(device)
+        .ensure_alignment(kStorageAlign)
+        .verify(v);
+    TensorMatcher({NP, K, D})  //
+        .with_strides({Dkp, Dd, 1})
+        .with_dtype<DType>()
+        .with_device(device)
+        .ensure_alignment(kStorageAlign)
+        .verify(k_prefix);
+    TensorMatcher({NP, K, D})  //
+        .with_strides({Dvp, Dd, 1})
+        .with_dtype<DType>()
+        .with_device(device)
+        .ensure_alignment(kStorageAlign)
+        .verify(v_prefix);
+    TensorMatcher({B, T, K, D})  //
+        .with_dtype<DType>()
+        .with_device(device)
+        .ensure_alignment(kStorageAlign)
+        .verify(packed_k)
+        .verify(packed_v);
+    TensorMatcher({D})  //
+        .with_dtype<DType>()
+        .with_device(device)
+        .ensure_alignment(kStorageAlign)
+        .verify(q_weight)
+        .verify(k_weight);
+    TensorMatcher({-1, R})  //
+        .with_dtype<CacheDType>()
+        .with_device(device)
+        .verify(cos_sin_cache);
+    TensorMatcher({N})  //
+        .with_dtype<int32_t, int64_t>(id_type)
+        .with_device(device)
+        .verify(positions);
 
     const auto num_tokens = static_cast<uint32_t>(N.unwrap());
     const auto num_qo_heads = static_cast<uint32_t>(Q.unwrap());
     const auto num_kv_heads = static_cast<uint32_t>(K.unwrap());
-    if (num_tokens == 0 || (num_qo_heads == 0 && num_kv_heads == 0)) return;
+    const auto num_prefix_works = static_cast<uint32_t>(batch_size * prefix_tokens) * num_kv_heads;
+    const auto num_suffix_works = (num_qo_heads + 2 * num_kv_heads) * num_tokens;
+    const auto num_works = num_suffix_works + 2 * num_prefix_works;
+    if (num_works == 0) return;
+    if (num_suffix_works > 0) CHECK_HOST(cos_sin_cache.size(0) > 0);
     const auto head_stride_bytes = static_cast<int64_t>(Dd.unwrap() * sizeof(DType));
     const int64_t k_offset = static_cast<int64_t>(num_qo_heads) * head_stride_bytes;
     QKNormRopePackKVParams params{};
     params.q_ptr = q.data_ptr();
-    params.k_ptr = pointer::offset(k.data_ptr(), -k_offset);
+    params.k_ptr = (num_kv_heads > 0 && num_tokens > 0) ? pointer::offset(k.data_ptr(), -k_offset) : nullptr;
     params.q_weight_ptr = q_weight.data_ptr();
     params.k_weight_ptr = k_weight.data_ptr();
     params.cos_sin_cache_ptr = cos_sin_cache.data_ptr();
@@ -1596,9 +1779,6 @@ struct QKNormRopePackKVKernel {
     params.prefix_tokens = static_cast<uint32_t>(prefix_tokens);
     params.suffix_tokens = static_cast<uint32_t>(suffix_tokens);
 
-    const uint32_t num_prefix_works = static_cast<uint32_t>(batch_size * prefix_tokens) * num_kv_heads;
-    const uint32_t num_works =
-        (num_qo_heads + num_kv_heads) * num_tokens + 2 * num_prefix_works + num_tokens * num_kv_heads;
     launch_qknorm_rope<kernel<int32_t>, kernel<int64_t>>(
         params, id_type.is_type<int32_t>(), num_works, device.unwrap(), kUsePDL);
   }

@@ -1,3 +1,5 @@
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -10,7 +12,6 @@
 #include <tvm/ffi/container/tensor.h>
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
 
 namespace sglang {
@@ -63,21 +64,30 @@ template <typename T, bool kUsePDL>
 void bias_gelu_tanh(tvm::ffi::TensorView input, tvm::ffi::TensorView bias, tvm::ffi::TensorView output) {
   using namespace host;
 
+  constexpr int64_t kVecBytes = device::kMaxVecBytes;
+  constexpr int kVecN = kVecBytes / sizeof(T);
+
   auto num_rows = SymbolicSize{"num_rows"};
   auto hidden_dim = SymbolicSize{"hidden_dim"};
   auto device_ = SymbolicDevice{};
   device_.set_options<kDLGPU>();
 
-  TensorMatcher({num_rows, hidden_dim}).with_dtype<T>().with_device(device_).verify(input);
-  TensorMatcher({hidden_dim}).with_dtype<T>().with_device(device_).verify(bias);
-  TensorMatcher({num_rows, hidden_dim}).with_dtype<T>().with_device(device_).verify(output);
+  TensorMatcher({num_rows, hidden_dim})  //
+      .with_dtype<T>()
+      .with_device(device_)
+      .ensure_alignment(kVecBytes)
+      .verify(input)
+      .verify(output);
+  TensorMatcher({hidden_dim})  //
+      .with_dtype<T>()
+      .with_device(device_)
+      .ensure_alignment(kVecBytes)
+      .verify(bias);
 
-  constexpr int kVecN = device::kMaxVecBytes / sizeof(T);
   const int64_t rows = num_rows.unwrap();
   const int64_t width = hidden_dim.unwrap();
-  CHECK_HOST(rows > 0) << "bias_gelu_tanh: num_rows must be positive";
-  CHECK_HOST(width > 0 && width % kVecN == 0)
-      << "bias_gelu_tanh: hidden_dim must be positive and divisible by " << kVecN;
+  CHECK_HOST(rows > 0) << rows;
+  CHECK_HOST(width > 0 && width % kVecN == 0) << width;
 
   const int64_t row_vecs = width / kVecN;
   const int64_t num_vecs = rows * row_vecs;

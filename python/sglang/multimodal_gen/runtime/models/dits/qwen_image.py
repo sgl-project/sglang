@@ -15,6 +15,7 @@ from diffusers.models.embeddings import TimestepEmbedding, Timesteps
 from diffusers.models.modeling_outputs import Transformer2DModelOutput
 from diffusers.models.normalization import AdaLayerNormContinuous
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.diffusion import (
     FUSED_LINEAR_GELU,
     QWEN_IMAGE_ADDED_QKV,
@@ -24,11 +25,11 @@ from sglang.kernels.ops.diffusion import (
     can_use_linear_gelu,
     fused_layernorm_modulate_raw,
     fused_linear_gelu_tanh,
+    fused_qwen_qkv_epilogue,
     is_plain_layer_norm,
     try_fused_bias_mul_add,
     try_fused_bias_scale_residual_norm_scale_shift,
     try_fused_norm_scale_shift_fp8,
-    try_fused_qwen_qkv_epilogue,
     try_fused_scale_residual_norm_scale_shift_fp8,
     try_fused_scale_residual_norm_scale_shift_nvfp4,
 )
@@ -797,16 +798,22 @@ class QwenImageCrossAttention(nn.Module):
         self.prefix = prefix
         self.defer_output_bias = _defer_modelopt_output_bias(quant_config)
         quant_name = _modelopt_quant_name(quant_config)
-        capability = current_platform.get_device_capability()
-        self.use_fused_qkv_epilogue = quant_name in {
-            "modelopt_fp4",
-            "modelopt_fp8",
-        } or (
-            quant_config is None
-            and current_platform.is_cuda()
-            and capability is not None
-            and capability.major == 9
-            and envs.SGLANG_ENABLE_FUSED_QKNORM_ROPE
+        arch = current_arch()
+        self.use_fused_qkv_epilogue = (
+            self.qk_norm
+            and self.head_dim == 128
+            and added_kv_proj_dim is not None
+            and (
+                (
+                    quant_name in {"modelopt_fp4", "modelopt_fp8"}
+                    and arch.is_sm_at_least(9)
+                )
+                or (
+                    quant_config is None
+                    and arch.is_sm(9)
+                    and envs.SGLANG_ENABLE_FUSED_QKNORM_ROPE
+                )
+            )
         )
         self.use_fused_qkv = isinstance(quant_config, NunchakuConfig) or (
             quant_name in {"modelopt_fp8", "modelopt_fp4"}
@@ -1155,18 +1162,28 @@ class QwenImageCrossAttention(nn.Module):
 
             img_cache, txt_cache = image_rotary_emb
 
-        sm90_text_layout = cross_attention_kwargs.get("sm90_text_layout")
-        if (
-            sm90_text_layout is not None
-            and encoder_hidden_states_mask is not None
+        can_use_fused_epilogue = (
+            self.use_fused_qkv_epilogue
+            and not torch.compiler.is_compiling()
             and img_cache is not None
             and txt_cache is not None
             and not sp_text_sharded
             and sp_txt_pad == 0
+            and hidden_states.shape[0] == 1
+            and img_query.is_cuda
+            and img_query.dtype == torch.bfloat16
+            and txt_query.dtype == torch.bfloat16
+            and self.norm_q.weight.dtype == torch.bfloat16
+        )
+        sm90_text_layout = cross_attention_kwargs.get("sm90_text_layout")
+        if (
+            can_use_fused_epilogue
+            and sm90_text_layout is not None
+            and encoder_hidden_states_mask is not None
             and joint_qkv_bufs is None
             and self.can_use_sm90_tail_attn()
         ):
-            fused_qkv = try_fused_qwen_qkv_epilogue(
+            jq, jk, jv = fused_qwen_qkv_epilogue(
                 img_query,
                 img_key,
                 img_value,
@@ -1182,60 +1199,53 @@ class QwenImageCrossAttention(nn.Module):
                 self.norm_q.variance_epsilon,
                 self.norm_added_q.variance_epsilon,
             )
-            if fused_qkv is not None:
-                from sglang.kernels.ops.attention.flash_attention import (
-                    flash_attn_varlen_func,
-                )
+            from sglang.kernels.ops.attention.flash_attention import (
+                flash_attn_varlen_func,
+            )
 
-                cu, rotate, restore = sm90_text_layout
-                jq, jk, jv = fused_qkv
-                for qkv in fused_qkv:
-                    text = qkv[0, :seq_len_txt]
-                    text.copy_(text.index_select(0, rotate))
-                img_seq_len = img_query.shape[1]
-                max_seqlen = img_seq_len + seq_len_txt
-                joint_hidden_states = flash_attn_varlen_func(
-                    jq[0],
-                    jk[0],
-                    jv[0],
-                    cu_seqlens_q=cu,
-                    cu_seqlens_k=cu,
-                    max_seqlen_q=max_seqlen,
-                    max_seqlen_k=max_seqlen,
-                    softmax_scale=self.attn.softmax_scale,
-                    causal=False,
-                    ver=3,
-                ).unsqueeze(0)
-                joint_hidden_states = joint_hidden_states.flatten(2, 3).to(jq.dtype)
-                img_attn_output = joint_hidden_states[:, seq_len_txt:]
-                txt_attn_output = joint_hidden_states[0, :seq_len_txt].index_select(
-                    0, restore
-                )
-                txt_attn_output = torch.where(
-                    encoder_hidden_states_mask.unsqueeze(-1),
-                    txt_attn_output.unsqueeze(0),
-                    0,
-                )
-                img_attn_output, img_attn_bias = self.to_out[0](img_attn_output)
-                if len(self.to_out) > 1:
-                    (img_attn_output,) = self.to_out[1](img_attn_output)
-                txt_attn_output, txt_attn_bias = self.to_add_out(txt_attn_output)
-                return img_attn_output, txt_attn_output, img_attn_bias, txt_attn_bias
+            cu, rotate, restore = sm90_text_layout
+            for qkv in (jq, jk, jv):
+                text = qkv[0, :seq_len_txt]
+                text.copy_(text.index_select(0, rotate))
+            img_seq_len = img_query.shape[1]
+            max_seqlen = img_seq_len + seq_len_txt
+            joint_hidden_states = flash_attn_varlen_func(
+                jq[0],
+                jk[0],
+                jv[0],
+                cu_seqlens_q=cu,
+                cu_seqlens_k=cu,
+                max_seqlen_q=max_seqlen,
+                max_seqlen_k=max_seqlen,
+                softmax_scale=self.attn.softmax_scale,
+                causal=False,
+                ver=3,
+            ).unsqueeze(0)
+            joint_hidden_states = joint_hidden_states.flatten(2, 3).to(jq.dtype)
+            img_attn_output = joint_hidden_states[:, seq_len_txt:]
+            txt_attn_output = joint_hidden_states[0, :seq_len_txt].index_select(
+                0, restore
+            )
+            txt_attn_output = torch.where(
+                encoder_hidden_states_mask.unsqueeze(-1),
+                txt_attn_output.unsqueeze(0),
+                0,
+            )
+            img_attn_output, img_attn_bias = self.to_out[0](img_attn_output)
+            if len(self.to_out) > 1:
+                (img_attn_output,) = self.to_out[1](img_attn_output)
+            txt_attn_output, txt_attn_bias = self.to_add_out(txt_attn_output)
+            return img_attn_output, txt_attn_output, img_attn_bias, txt_attn_bias
 
         joint_qkv = None
         if (
-            self.use_fused_qkv_epilogue
-            and self.qk_norm
-            and img_cache is not None
-            and txt_cache is not None
-            and not sp_text_sharded
-            and sp_txt_pad == 0
+            can_use_fused_epilogue
             # Masked attention packs the image and text segments separately.
             # Its prefix tensors must go through the ordinary normalization.
             and attn_mask is None
             and encoder_hidden_states_mask is None
         ):
-            joint_qkv = try_fused_qwen_qkv_epilogue(
+            joint_qkv = fused_qwen_qkv_epilogue(
                 img_query,
                 img_key,
                 img_value,
@@ -1251,8 +1261,7 @@ class QwenImageCrossAttention(nn.Module):
                 self.norm_q.variance_epsilon,
                 self.norm_added_q.variance_epsilon,
             )
-
-        if joint_qkv is None:
+        else:
             # Masked non-SP segmented attention consumes strided Q/K/V views
             # directly in fused QKNorm+RoPE and fused_pack_segmented_qkv,
             # avoiding 6 dense .contiguous() copies per block.

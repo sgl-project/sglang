@@ -14,6 +14,7 @@ from diffusers.models.activations import (
     SwiGLU,
 )
 
+from sglang.kernels.ops.activation.bias_gelu import bias_gelu_tanh
 from sglang.multimodal_gen.runtime.layers.activation import get_act_fn
 from sglang.multimodal_gen.runtime.layers.linear import (
     ColumnParallelLinear,
@@ -72,13 +73,7 @@ class MLP(nn.Module):
         use_fused_bias_gelu: bool = False,
     ) -> torch.Tensor:
         if self.fuse_bias_gelu_tanh and bias is not None:
-            if (
-                use_fused_bias_gelu
-                and x.is_cuda
-                and x.dtype in (torch.float16, torch.bfloat16)
-            ):
-                from sglang.kernels.ops.activation.bias_gelu import bias_gelu_tanh
-
+            if use_fused_bias_gelu:
                 return bias_gelu_tanh(x, bias)
             return self.act(x + bias)
         return self.act(x)

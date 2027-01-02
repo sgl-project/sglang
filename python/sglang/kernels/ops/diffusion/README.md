@@ -224,7 +224,7 @@ tensor copy at each residual site.
 | `fused_qknorm_rope_pack_kv` | JIT CUDA | as above, also packs prefix K/V |
 | `fused_qknorm_rope_out_of_place` | JIT CUDA | as above, bit-equal to the in-place kernel; reads strided q/k and writes contiguous copies, inputs untouched (VDN-H3 keeps the raw q/k for its linear branch) |
 | `try_fused_flux2_qkv_epilogue` | KDA (JIT CUDA) | bit-exact vs the selected BF16 chain; applies to FLUX.2 QK RMSNorm + RoPE + joint QKV packing |
-| `try_fused_qwen_qkv_epilogue` | JIT CUDA | bit-exact vs the selected BF16 chain; applies to Qwen-Image QK RMSNorm + RoPE + joint QKV writes on SM90+ |
+| `fused_qwen_qkv_epilogue` | JIT CUDA | bit-exact vs the selected BF16 chain; applies to Qwen-Image QK RMSNorm + RoPE + joint QKV writes on SM80+ (enabled by default in Qwen-Image on SM90+) |
 | `rmsnorm_cast_before_weight_rope_bitexact` | Triton | ATen-ordered RMSNorm plus exact BF16 rotate-half RoPE, MOSS-Image width 128 |
 | `fused_rope_rotate_half_bitexact` | Triton | separate BF16 rounding after each product and the sum; HiDream-O1-Image reuses it for contiguous Q/K with first-call verification and eager fallback |
 | `fused_rope_rotate_half_fp32` | Triton | paired split-half Q/K RoPE with separately rounded FP32 products and sum before the FP16/BF16 cast; Anima verifies each new signature against eager |
@@ -314,7 +314,7 @@ exported here.
 and `ltx2_ada_values9` are bit-exact data movement or same-order arithmetic.
 `fused_layernorm_modulate_fp8_quant_raw` folds FLUX.2 LayerNorm, adaLN
 modulation, and static FP8 quantization. `try_flux2_token_cat_fp8` and
-`try_flux2_token_cat_nvfp4` fuse branch concatenation directly into the
+`flux2_token_cat_nvfp4` fuse branch concatenation directly into the
 quantized representation selected by the FLUX.2 checkpoint path.
 
 `conv_bias_epilogue` exists because PyTorch's cuDNN conv path adds the bias as

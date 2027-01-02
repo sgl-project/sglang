@@ -28,6 +28,8 @@ constexpr int kAttentionGroups = kAttentionHidden / kGroupSize;
 constexpr int kThreads = 256;
 constexpr int kColumnTiles = (kScaleColumns + kThreads - 1) / kThreads;
 constexpr int kMaxRows = 65408;
+constexpr int64_t kInputAlign = sizeof(device::AlignedVector<bf16_t, kGroupSize>);
+constexpr int64_t kOutputAlign = sizeof(uint64_t);
 
 static_assert(kScaleColumns == 1536);
 static_assert(kColumnTiles == 6);
@@ -88,20 +90,37 @@ struct Kernel {
       tvm::ffi::TensorView global_scale) {
     using namespace host;
     auto rows = SymbolicSize{"rows"};
-    auto padded_rows = SymbolicSize{"padded_rows"};
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
 
-    TensorMatcher({rows, kAttentionHidden}).with_dtype<bf16_t>().with_device(device).verify(attention);
-    TensorMatcher({rows, kMlpHidden}).with_dtype<bf16_t>().with_device(device).verify(mlp);
-    TensorMatcher({rows, kPackedColumns}).with_dtype<uint8_t>().with_device(device).verify(quantized);
-    TensorMatcher({padded_rows, kScaleColumns}).with_dtype<uint8_t>().with_device(device).verify(quant_scales);
-    TensorMatcher({1}).with_dtype<fp32_t>().with_device(device).verify(global_scale);
-    RuntimeCheck(rows.unwrap() > 0, "rows must be positive");
-    RuntimeCheck(rows.unwrap() <= kMaxRows, "rows exceed the CUDA grid.y limit");
-    const uint32_t row_count = static_cast<uint32_t>(rows.unwrap());
-    const uint32_t padded_row_count = div_ceil(row_count, uint32_t(128)) * 128;
-    RuntimeCheck(padded_rows.unwrap() == padded_row_count, "quant scale rows must be padded to 128");
+    TensorMatcher({rows, kAttentionHidden})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(kInputAlign)
+        .verify(attention);
+    TensorMatcher({rows, kMlpHidden})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(kInputAlign)
+        .verify(mlp);
+    TensorMatcher({rows, kPackedColumns})  //
+        .with_dtype<uint8_t>()
+        .with_device(device)
+        .ensure_alignment(kOutputAlign)
+        .verify(quantized);
+
+    const auto num_rows = rows.unwrap();
+    CHECK_HOST(num_rows > 0 && num_rows <= kMaxRows) << num_rows;
+    const auto padded_rows = div_ceil(num_rows, 128) * 128;
+
+    TensorMatcher({padded_rows, kScaleColumns})  //
+        .with_dtype<uint8_t>()
+        .with_device(device)
+        .verify(quant_scales);
+    TensorMatcher({1})  //
+        .with_dtype<fp32_t>()
+        .with_device(device)
+        .verify(global_scale);
 
     const auto params = Params{
         .quantized = quantized.data_ptr(),
@@ -109,9 +128,9 @@ struct Kernel {
         .attention = attention.data_ptr(),
         .mlp = mlp.data_ptr(),
         .global_scale = global_scale.data_ptr(),
-        .num_rows = row_count,
+        .num_rows = static_cast<uint32_t>(num_rows),
     };
-    LaunchKernel(dim3(kColumnTiles, padded_row_count), kThreads, device.unwrap())(kernel, params);
+    LaunchKernel(dim3(kColumnTiles, static_cast<uint32_t>(padded_rows)), kThreads, device.unwrap())(kernel, params);
   }
 };
 

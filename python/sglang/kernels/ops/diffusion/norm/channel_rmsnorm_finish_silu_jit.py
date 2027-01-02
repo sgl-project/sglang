@@ -13,10 +13,12 @@ spatial size that is a multiple of 8. CUDA only; callers verify once through a
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit
 from sglang.srt.utils.custom_op import register_custom_op
 
@@ -39,8 +41,8 @@ def can_use_channel_rmsnorm_finish_silu(x: torch.Tensor, gamma: torch.Tensor) ->
     """Contiguous bf16 NCHW / NCDHW ``x`` with ``gamma`` shaped ``(C, 1, ...)`` on the same device."""
     if not (
         x.is_cuda
-        and torch.version.hip is None
         and not torch.compiler.is_compiling()
+        and current_arch().cuda is not None
         and x.dtype is torch.bfloat16
         and x.ndim in (4, 5)
         and x.numel() > 0
@@ -48,7 +50,7 @@ def can_use_channel_rmsnorm_finish_silu(x: torch.Tensor, gamma: torch.Tensor) ->
         and x.data_ptr() % 16 == 0
     ):
         return False
-    spatial = x.numel() // (x.shape[0] * x.shape[1])
+    spatial = math.prod(x.shape[2:])
     return (
         spatial % _SPATIAL_MULTIPLE == 0
         and gamma.device == x.device
@@ -70,15 +72,15 @@ def channel_rmsnorm_finish_silu(
 ) -> torch.Tensor:
     """``silu(rmsnorm_finish(x))`` given aten's fp32 channel norm ``norm = x.float().norm(dim=1, keepdim=True)``."""
     batch, channels = x.shape[0], x.shape[1]
+    spatial = math.prod(x.shape[2:])
     out = torch.empty_like(x)
-    with torch.cuda.device(x.device):
-        _jit_module().run(
-            out.view(batch, channels, -1),
-            x.view(batch, channels, -1),
-            norm.reshape(batch, -1),
-            gamma.reshape(-1),
-            float(scale),
-        )
+    _jit_module().run(
+        out.view(batch, channels, spatial),
+        x.view(batch, channels, spatial),
+        norm.view(batch, spatial),
+        gamma.view(-1),
+        scale,
+    )
     return out
 
 

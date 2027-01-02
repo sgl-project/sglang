@@ -3,7 +3,7 @@ import time
 import flashinfer
 import torch
 
-from sglang.kernels.ops.diffusion import try_flux2_token_cat_nvfp4
+from sglang.kernels.ops.diffusion import flux2_token_cat_nvfp4
 
 
 def _benchmark(fn, iterations: int = 100) -> float:
@@ -58,9 +58,7 @@ def _run_case(token_count: int) -> None:
         )
 
     def fused():
-        result = try_flux2_token_cat_nvfp4(attention, mlp, global_scale)
-        assert result is not None
-        return result
+        return flux2_token_cat_nvfp4(attention, mlp, global_scale)
 
     expected = baseline()
     actual = fused()

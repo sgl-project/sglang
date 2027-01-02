@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from typing import Any, Dict, Optional, Tuple
 
 import torch
@@ -21,17 +22,17 @@ from diffusers.models.attention import AttentionModuleMixin
 from diffusers.models.embeddings import TimestepEmbedding, Timesteps
 from diffusers.models.normalization import AdaLayerNormContinuous
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.diffusion import (
     FLUX2_NVFP4_SWIGLU_QUANT,
     BitExactFusionGate,
-    can_defer_flux2_gated_residual,
     can_defer_xpu_gated_residual,
-    can_use_flux2_gated_resnorm,
     can_use_flux2_strided_qknorm_rope,
     can_use_fused_layernorm_modulate,
     can_use_xpu_layernorm_modulate,
     flux2_gated_resnorm_raw,
     flux2_strided_qknorm_rope,
+    flux2_token_cat_nvfp4,
     fused_layernorm_modulate_fp8_quant_raw,
     fused_layernorm_modulate_raw,
     fused_packed_silu_mul_bitexact,
@@ -39,7 +40,6 @@ from sglang.kernels.ops.diffusion import (
     residual_gate_add,
     tensors_equal,
     try_flux2_token_cat_fp8,
-    try_flux2_token_cat_nvfp4,
     try_fused_flux2_qkv_epilogue,
     xpu_gated_resnorm,
     xpu_layernorm_modulate,
@@ -239,10 +239,22 @@ def _materialize_gated_residual(pending: PendingGatedResidual) -> torch.Tensor:
     return residual_gate_add(residual, update, gate)
 
 
+def _can_use_flux2_cuda_gated_resnorm(residual: torch.Tensor) -> bool:
+    return (
+        not torch.compiler.is_compiling()
+        and residual.is_cuda
+        and residual.dtype == torch.bfloat16
+        and residual.ndim == 3
+        and residual.shape[0] == 1
+        and residual.shape[-1] == 6144
+        and current_arch().is_sm_at_least(10)
+    )
+
+
 def _defer_gated_residual(
     residual: torch.Tensor, update: torch.Tensor, gate: torch.Tensor
 ) -> torch.Tensor | PendingGatedResidual:
-    if can_defer_flux2_gated_residual(residual, update, gate) or _can_defer_xpu(
+    if _can_use_flux2_cuda_gated_resnorm(residual) or _can_defer_xpu(
         residual, update, gate
     ):
         return residual, update, gate
@@ -294,9 +306,7 @@ def _flux2_gated_resnorm(
     scale: torch.Tensor,
     shift: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if is_plain_layer_norm(norm, residual.shape[-1]) and can_use_flux2_gated_resnorm(
-        residual, update, gate, scale, shift
-    ):
+    if _can_use_flux2_cuda_gated_resnorm(residual) and is_plain_layer_norm(norm, 6144):
         return flux2_gated_resnorm_raw(residual, update, gate, scale, shift, norm.eps)
     if residual.is_xpu and is_plain_layer_norm(norm, residual.shape[-1]):
         fused = _xpu_gated_resnorm(norm, residual, update, gate, scale, shift)
@@ -968,6 +978,25 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
             return hidden_states
 
 
+_NVFP4_TOKEN_CAT_ATTN_HIDDEN = 6144
+_NVFP4_TOKEN_CAT_MLP_HIDDEN = 18432
+_NVFP4_TOKEN_CAT_MAX_ROWS = (
+    65408  # Largest 128-row scale tile multiple <= CUDA gridDim.y (65535).
+)
+
+
+def _uses_standard_nvfp4_quant_recipe() -> bool:
+    # flux2_token_cat_nvfp4 implements FlashInfer's standard fast-math NVFP4 recipe.
+    return not any(
+        os.getenv(name, "").strip().lower() not in {"", "0", "false", "off", "no"}
+        for name in (
+            "FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH",
+            "TRTLLM_DISABLE_FP4_QUANT_FAST_MATH",
+            "FLASHINFER_NVFP4_4OVER6",
+        )
+    )
+
+
 class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
     """
     Flux 2 parallel self-attention for the Flux 2 single-stream transformer blocks.
@@ -1045,15 +1074,8 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
         self._enable_fp8_token_cat = self.tp_size == 1 and isinstance(
             self.to_out.quant_method, ModelOptFp8LinearMethod
         )
-        self._enable_nvfp4_token_cat = False
         capability = current_platform.get_device_capability()
-        if (
-            self.tp_size == 1
-            and capability is not None
-            and (capability.major, capability.minor) == (10, 3)
-            and isinstance(self.to_out.quant_method, ModelOptFp4LinearMethod)
-        ):
-            self._enable_nvfp4_token_cat = True
+        self._enable_nvfp4_token_cat = self._can_enable_nvfp4_token_cat(capability)
 
         self.attn = USPAttention(
             capture_dense_attention=dense_cudnn_capture_mode(
@@ -1066,6 +1088,20 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
             softmax_scale=None,
             causal=False,
             supported_attention_backends=supported_attention_backends,
+        )
+
+    def _can_enable_nvfp4_token_cat(self, capability: Any) -> bool:
+        return (
+            self.tp_size == 1
+            and self.local_inner_dim == _NVFP4_TOKEN_CAT_ATTN_HIDDEN
+            and self.local_mlp_hidden_dim == _NVFP4_TOKEN_CAT_MLP_HIDDEN
+            and current_platform.is_cuda()
+            and capability is not None
+            and (capability.major, capability.minor) == (10, 3)
+            and isinstance(self.to_out, RowParallelLinear)
+            and isinstance(self.to_out.quant_method, ModelOptFp4LinearMethod)
+            and not self.to_out.quant_method.quant_config.dynamic_input_scale
+            and _uses_standard_nvfp4_quant_recipe()
         )
 
     def revalidate_fp8_fast_paths(self) -> None:
@@ -1081,14 +1117,7 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
             getattr(self.to_out, "quant_method", None), ModelOptFp8LinearMethod
         )
         capability = current_platform.get_device_capability()
-        self._enable_nvfp4_token_cat = (
-            self.tp_size == 1
-            and capability is not None
-            and (capability.major, capability.minor) == (10, 3)
-            and isinstance(
-                getattr(self.to_out, "quant_method", None), ModelOptFp4LinearMethod
-            )
-        )
+        self._enable_nvfp4_token_cat = self._can_enable_nvfp4_token_cat(capability)
 
     def forward(
         self,
@@ -1178,30 +1207,34 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
         # GEMM input; SM103 NVFP4 writes packed values and swizzled scales.
         # Both avoid a full-width BF16 cat materialization.
         output_shape = (*hidden_states.shape[:-1], self.out_dim)
-        quantized = None
-        packed = None
         if self._enable_fp8_token_cat:
             quantized = try_flux2_token_cat_fp8(
                 hidden_states, mlp_hidden_states, self.to_out.input_scale
             )
-        elif self._enable_nvfp4_token_cat:
-            packed = try_flux2_token_cat_nvfp4(
+            if quantized is not None:
+                hidden_states, _ = self.to_out(quantized)
+                return hidden_states
+        elif (
+            self._enable_nvfp4_token_cat
+            and not torch.compiler.is_compiling()
+            and not torch.cuda.is_current_stream_capturing()
+            and hidden_states.dtype == torch.bfloat16
+            and 0
+            < hidden_states.shape[0] * hidden_states.shape[1]
+            <= _NVFP4_TOKEN_CAT_MAX_ROWS
+        ):
+            packed = flux2_token_cat_nvfp4(
                 hidden_states, mlp_hidden_states, self.to_out.input_scale_inv
             )
-        if quantized is not None:
-            hidden_states = quantized
-            hidden_states, _ = self.to_out(hidden_states)
-        elif packed is not None:
-            hidden_states = apply_nvfp4_gemm_prequantized(
+            return apply_nvfp4_gemm_prequantized(
                 self.to_out,
                 *packed,
                 output_dtype=hidden_states.dtype,
                 bias=self.to_out.bias,
             ).view(*output_shape)
-        else:
-            hidden_states = torch.cat([hidden_states, mlp_hidden_states], dim=-1)
-            hidden_states, _ = self.to_out(hidden_states)
 
+        hidden_states = torch.cat([hidden_states, mlp_hidden_states], dim=-1)
+        hidden_states, _ = self.to_out(hidden_states)
         return hidden_states
 
 

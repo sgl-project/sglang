@@ -10,10 +10,14 @@ from __future__ import annotations
 
 import torch.nn as nn
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.diffusion.sites.quality_gate import QualityGatedFusion
 
 
 def _site_reject_reason(site: nn.Module) -> str | None:
+    arch = current_arch()
+    if arch.cuda is None:
+        return "bias_gelu_tanh requires CUDA"
     if not getattr(site, "fuse_bias_gelu_tanh", False):
         return "site is not an NVFP4 fused-GELU target"
     linear = getattr(site, "fc_in", None)
@@ -26,8 +30,15 @@ def _site_reject_reason(site: nn.Module) -> str | None:
 
     if not isinstance(getattr(linear, "quant_method", None), ModelOptFp4LinearMethod):
         return "fc_in is not ModelOpt NVFP4"
-    if getattr(linear, "bias", None) is None:
+    bias = getattr(linear, "bias", None)
+    if bias is None:
         return "fc_in has no bias"
+    vec_elems = arch.max_vec_bytes // 2
+    if bias.ndim != 1 or bias.numel() == 0 or bias.numel() % vec_elems != 0:
+        return (
+            f"fc_in bias length {bias.numel()} is not a positive multiple of "
+            f"{vec_elems}"
+        )
     return None
 
 

@@ -1,3 +1,5 @@
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -53,7 +55,8 @@ __global__ void add3_kernel(const __grid_constant__ Add3Params params) {
 
 template <bool kUsePDL>
 struct Add3Kernel {
-  static constexpr int64_t kVecElems = device::kMaxVecBytes / sizeof(bf16_t);
+  static constexpr int64_t kVecBytes = device::kMaxVecBytes;
+  static constexpr int64_t kVecElems = kVecBytes / sizeof(bf16_t);
 
   static void launch(
       const tvm::ffi::TensorView a,
@@ -67,9 +70,16 @@ struct Add3Kernel {
     auto device = SymbolicDevice{};
     device.set_options<kDLGPU>();
 
-    TensorMatcher({N}).with_dtype<bf16_t>().with_device(device).verify(a).verify(b).verify(c).verify(out);
+    TensorMatcher({N})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(kVecBytes)
+        .verify(a)
+        .verify(b)
+        .verify(c)
+        .verify(out);
     const auto numel = N.unwrap();
-    RuntimeCheck(numel % kVecElems == 0, "numel must be divisible by the vector width");
+    CHECK_HOST(numel % kVecElems == 0) << numel;
     if (numel == 0) return;
     const auto params = Add3Params{
         .a = static_cast<const bf16_t*>(a.data_ptr()),

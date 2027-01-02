@@ -11,14 +11,12 @@ from torch import nn
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
+    anima_gated_resnorm,
     is_plain_layer_norm,
     modulate_scale_shift,
     residual_gate_add,
     tensors_equal,
     try_gelu_erf_lookup,
-)
-from sglang.kernels.ops.diffusion.norm.flux2_gated_resnorm_jit import (
-    try_anima_gated_resnorm,
 )
 from sglang.multimodal_gen.configs.models.dits.anima import AnimaDiTConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_module_list_entry_in
@@ -493,6 +491,10 @@ def _residual_then_norm(
         torch.compiler.is_compiling()
         or torch.is_grad_enabled()
         or norm.training
+        or not residual.is_cuda
+        or residual.dtype != torch.bfloat16
+        or residual.ndim != 3
+        or residual.shape[0] != 1
         or not current_arch().is_sm_at_least(10)
         or not _can_pass_silu_to_norm(norm)
         or not is_plain_layer_norm(norm.norm, 2048)
@@ -522,15 +524,7 @@ def _residual_then_norm(
     sig = (residual.device, residual.shape, norm.norm.eps)
     if not _ANIMA_RESNORM.can_attempt(sig):
         return eager(projected)
-    try:
-        pair = try_anima_gated_resnorm(
-            residual, update, gate, scale, shift, norm.norm.eps
-        )
-    except Exception as exc:
-        _ANIMA_RESNORM.on_exception(exc, logger=logger)
-        return eager(projected)
-    if pair is None:
-        return eager(projected)
+    pair = anima_gated_resnorm(residual, update, gate, scale, shift, norm.norm.eps)
     if not _ANIMA_RESNORM.is_verified(sig):
         ref_out, ref_res, _ = eager(projected)
         pair = _ANIMA_RESNORM.accept_or_fallback(

@@ -10,7 +10,6 @@
 
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
-#include <sgl_kernel/warp.cuh>
 
 #include <cstdint>
 
@@ -21,6 +20,7 @@ namespace flux2_gated_resnorm {
 constexpr int kThreads = 128;
 constexpr int kWarps = kThreads / device::kWarpThreads;
 constexpr int kVecElems = 4;
+constexpr int64_t kVecAlign = sizeof(device::AlignedVector<bf16_t, kVecElems>);
 
 static_assert(kWarps == 4);
 
@@ -215,7 +215,7 @@ __global__ void kernel(const Params __grid_constant__ params) {
 
 template <int kHidden>
 struct Kernel {
-  static bool
+  static void
   run(tvm::ffi::TensorView output,
       tvm::ffi::TensorView residual_out,
       tvm::ffi::TensorView residual,
@@ -223,47 +223,30 @@ struct Kernel {
       tvm::ffi::TensorView gate,
       tvm::ffi::TensorView scale,
       tvm::ffi::TensorView shift,
-      double eps) {
+      float eps) {
     using namespace host;
     auto rows = SymbolicSize{"rows"};
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
 
-    if constexpr (kHidden == 2048) {
-      // Anima's cached modulation rows are singleton-dimension chunk views.
-      // Accept their original shapes and validate the vector loads before launch.
-      try {
-        TensorMatcher({1, rows, kHidden})
-            .with_dtype<bf16_t>()
-            .with_device(device)
-            .ensure_alignment(32)
-            .verify(output)
-            .verify(residual_out)
-            .verify(residual)
-            .verify(update);
-        TensorMatcher({1, 1, kHidden})
-            .with_dtype<bf16_t>()
-            .with_device(device)
-            .ensure_alignment(32)
-            .verify(gate)
-            .verify(scale)
-            .verify(shift);
-      } catch (const PanicError&) {
-        return false;
-      }
-      if (rows.unwrap() == 0) return false;
-    } else {
-      TensorMatcher({rows, kHidden})
-          .with_dtype<bf16_t>()
-          .with_device(device)
-          .verify(output)
-          .verify(residual_out)
-          .verify(residual)
-          .verify(update);
-      TensorMatcher({kHidden}).with_dtype<bf16_t>().with_device(device).verify(gate).verify(scale).verify(shift);
-    }
-    RuntimeCheck(rows.unwrap() > 0, "rows must be positive");
-    RuntimeCheck(rows.unwrap() <= int64_t(UINT32_MAX), "rows out of range");
+    TensorMatcher({1, rows, kHidden})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(kVecAlign)
+        .verify(output)
+        .verify(residual_out)
+        .verify(residual)
+        .verify(update);
+    TensorMatcher({1, 1, kHidden})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(kVecAlign)
+        .verify(gate)
+        .verify(scale)
+        .verify(shift);
+
+    const auto num_rows = rows.unwrap();
+    CHECK_HOST(num_rows > 0) << num_rows;
 
     const auto params = Params{
         .output = output.data_ptr(),
@@ -275,11 +258,10 @@ struct Kernel {
         .shift = shift.data_ptr(),
         .gate_row_stride = 0,
         .scale_row_stride = 0,
-        .tokens_per_batch = static_cast<uint32_t>(rows.unwrap()),
-        .eps = static_cast<float>(eps),
+        .tokens_per_batch = static_cast<uint32_t>(num_rows),
+        .eps = eps,
     };
-    LaunchKernel(static_cast<uint32_t>(rows.unwrap()), kThreads, device.unwrap())(kernel<kHidden, true, true>, params);
-    return true;
+    LaunchKernel(static_cast<uint32_t>(num_rows), kThreads, device.unwrap())(kernel<kHidden, true, true>, params);
   }
 };
 
@@ -288,21 +270,52 @@ struct ScaleOnlyKernel {
   template <bool kWriteResidual>
   static void run_impl(
       tvm::ffi::TensorView output,
-      void* residual_out_ptr,
+      tvm::ffi::TensorView residual_out,
       tvm::ffi::TensorView residual,
       tvm::ffi::TensorView update,
       tvm::ffi::TensorView gate,
       tvm::ffi::TensorView scale,
-      double eps,
-      int64_t batch_size,
-      int64_t token_count,
-      DLDevice dev) {
+      float eps) {
     using namespace host;
-    RuntimeCheck(batch_size > 0 && batch_size <= 65535, "batch out of range");
-    RuntimeCheck(token_count > 0 && token_count <= int64_t(UINT32_MAX), "tokens out of range");
+    auto batch = SymbolicSize{"batch"};
+    auto tokens = SymbolicSize{"tokens"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+
+    if constexpr (kWriteResidual) {
+      TensorMatcher({batch, tokens, kHidden})  //
+          .with_dtype<bf16_t>()
+          .with_device(device)
+          .ensure_alignment(kVecAlign)
+          .verify(output)
+          .verify(residual_out)
+          .verify(residual)
+          .verify(update);
+    } else {
+      TensorMatcher({batch, tokens, kHidden})  //
+          .with_dtype<bf16_t>()
+          .with_device(device)
+          .ensure_alignment(kVecAlign)
+          .verify(output)
+          .verify(residual)
+          .verify(update);
+    }
+    for (const auto& t : {gate, scale}) {
+      TensorMatcher({batch, 1, kHidden})  //
+          .with_strides({-1, -1, 1})
+          .with_dtype<bf16_t>()
+          .with_device(device)
+          .ensure_alignment(kVecAlign)
+          .verify(t);
+    }
+
+    const auto batch_size = batch.unwrap();
+    const auto token_count = tokens.unwrap();
+    CHECK_HOST(batch_size > 0 && batch_size <= 65535) << batch_size;
+    CHECK_HOST(token_count > 0) << token_count;
     const auto params = Params{
         .output = output.data_ptr(),
-        .residual_out = residual_out_ptr,
+        .residual_out = kWriteResidual ? residual_out.data_ptr() : nullptr,
         .update = update.data_ptr(),
         .residual = residual.data_ptr(),
         .gate = gate.data_ptr(),
@@ -311,9 +324,10 @@ struct ScaleOnlyKernel {
         .gate_row_stride = batch_size > 1 ? gate.stride(0) : 0,
         .scale_row_stride = batch_size > 1 ? scale.stride(0) : 0,
         .tokens_per_batch = static_cast<uint32_t>(token_count),
-        .eps = static_cast<float>(eps),
+        .eps = eps,
     };
-    LaunchKernel(dim3(static_cast<uint32_t>(token_count), static_cast<uint32_t>(batch_size)), kThreads, dev)(
+    LaunchKernel(
+        dim3(static_cast<uint32_t>(token_count), static_cast<uint32_t>(batch_size)), kThreads, device.unwrap())(
         kernel<kHidden, false, kWriteResidual>, params);
   }
 
@@ -324,47 +338,8 @@ struct ScaleOnlyKernel {
       tvm::ffi::TensorView update,
       tvm::ffi::TensorView gate,
       tvm::ffi::TensorView scale,
-      double eps) {
-    using namespace host;
-    auto batch = SymbolicSize{"batch"};
-    auto tokens = SymbolicSize{"tokens"};
-    auto gate_stride = SymbolicSize{"gate_stride"};
-    auto scale_stride = SymbolicSize{"scale_stride"};
-    auto device = SymbolicDevice{};
-    device.set_options<kDLCUDA>();
-
-    TensorMatcher({batch, tokens, kHidden})
-        .with_dtype<bf16_t>()
-        .with_device(device)
-        .ensure_alignment(8)
-        .verify(output)
-        .verify(residual_out)
-        .verify(residual)
-        .verify(update);
-    TensorMatcher({batch, 1, kHidden})
-        .with_strides({gate_stride, -1, 1})
-        .with_dtype<bf16_t>()
-        .with_device(device)
-        .ensure_alignment(8)
-        .verify(gate);
-    TensorMatcher({batch, 1, kHidden})
-        .with_strides({scale_stride, -1, 1})
-        .with_dtype<bf16_t>()
-        .with_device(device)
-        .ensure_alignment(8)
-        .verify(scale);
-
-    run_impl<true>(
-        output,
-        residual_out.data_ptr(),
-        residual,
-        update,
-        gate,
-        scale,
-        eps,
-        batch.unwrap(),
-        tokens.unwrap(),
-        device.unwrap());
+      float eps) {
+    run_impl<true>(output, residual_out, residual, update, gate, scale, eps);
   }
 
   static void run_output_only(
@@ -373,37 +348,8 @@ struct ScaleOnlyKernel {
       tvm::ffi::TensorView update,
       tvm::ffi::TensorView gate,
       tvm::ffi::TensorView scale,
-      double eps) {
-    using namespace host;
-    auto batch = SymbolicSize{"batch"};
-    auto tokens = SymbolicSize{"tokens"};
-    auto gate_stride = SymbolicSize{"gate_stride"};
-    auto scale_stride = SymbolicSize{"scale_stride"};
-    auto device = SymbolicDevice{};
-    device.set_options<kDLCUDA>();
-
-    TensorMatcher({batch, tokens, kHidden})
-        .with_dtype<bf16_t>()
-        .with_device(device)
-        .ensure_alignment(8)
-        .verify(output)
-        .verify(residual)
-        .verify(update);
-    TensorMatcher({batch, 1, kHidden})
-        .with_strides({gate_stride, -1, 1})
-        .with_dtype<bf16_t>()
-        .with_device(device)
-        .ensure_alignment(8)
-        .verify(gate);
-    TensorMatcher({batch, 1, kHidden})
-        .with_strides({scale_stride, -1, 1})
-        .with_dtype<bf16_t>()
-        .with_device(device)
-        .ensure_alignment(8)
-        .verify(scale);
-
-    run_impl<false>(
-        output, nullptr, residual, update, gate, scale, eps, batch.unwrap(), tokens.unwrap(), device.unwrap());
+      float eps) {
+    run_impl<false>(output, output, residual, update, gate, scale, eps);
   }
 };
 
