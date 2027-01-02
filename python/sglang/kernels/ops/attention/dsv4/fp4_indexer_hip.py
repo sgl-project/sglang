@@ -63,7 +63,8 @@ C4_ROWGROUP_MIN_VERIFY_ROWS = 64
 # Budget for the pooled prefill logits block, in MiB. Rows are split to fit it
 # (see `logits_rows_per_chunk`), so this caps the indexer's transient footprint
 # independently of context length and chunked-prefill size; smaller budgets only
-# buy more row chunks. 2 GiB covers 4096 rows over ~512K tokens of context.
+# buy more row chunks. 2 GiB covers 4096 rows over ~512K tokens of context. The
+# HIP FP8 C4 indexer scores into the same block (see `pooled_logits`).
 _LOGITS_BUDGET_ELEMS = envs.SGLANG_DSV4_FP4_LOGITS_BUDGET_MB.get() * 2**20 // 4
 _LOGITS_POOL: dict = {}
 
@@ -215,18 +216,21 @@ def _guard_page_table(
     )
 
 
-def logits_rows_per_chunk(page_table: torch.Tensor, page_table_bucket: int = 4) -> int:
-    """Rows whose logits fit the pooled block, for callers that loop by row."""
-    width = _guarded_pages(page_table.shape[1], page_table_bucket) * _KV_BLOCK_SIZE
+def pooled_logits_rows(width: int) -> int:
+    """Rows of ``width`` fp32 logits that fit the pooled block."""
     return max(1, _LOGITS_BUDGET_ELEMS // width)
 
 
-def _alloc_logits(
-    num_tokens: int, max_seq_len: int, device: torch.device, is_decode: bool
-) -> torch.Tensor:
-    """Hand out the [num_tokens, max_seq_len] fp32 scratch the logits kernel fills.
+def logits_rows_per_chunk(page_table: torch.Tensor, page_table_bucket: int = 4) -> int:
+    """Rows whose logits fit the pooled block, for callers that loop by row."""
+    width = _guarded_pages(page_table.shape[1], page_table_bucket) * _KV_BLOCK_SIZE
+    return pooled_logits_rows(width)
 
-    Prefill rectangles are served from one fixed-size pooled block. A fresh
+
+def pooled_logits(num_rows: int, width: int, device: torch.device) -> torch.Tensor:
+    """Hand out the [num_rows, width] fp32 scratch a logits kernel fills.
+
+    Rectangles are served from one fixed-size pooled block. A fresh
     `torch.empty` per call would instead feed the caching allocator a
     monotonically growing size sequence -- the width tracks context length, and
     an agentic session's context only ever grows -- so every request is slightly
@@ -237,24 +241,32 @@ def _alloc_logits(
     a clean torch OOM. Serving every rectangle out of one block keeps the
     request size constant, so the block is always reused and nothing strands.
 
-    Decode keeps the plain allocation: it is captured against the graph memory
-    pool (bounded, separate from the fragmenting general pool), and creating the
-    pooled block mid-capture would hand out graph-pool memory to later replays.
+    A view is only valid until the next call hands the block out again, so the
+    caller reduces it (to top-k) first, and reads only what the kernel wrote.
+    Graph capture keeps the plain allocation: creating the pooled block
+    mid-capture would hand out graph-pool memory to later replays.
     """
-    n = num_tokens * max_seq_len
-    if (
-        is_decode
-        or n > _LOGITS_BUDGET_ELEMS
-        or torch.cuda.is_current_stream_capturing()
-    ):
-        return torch.empty(
-            (num_tokens, max_seq_len), dtype=torch.float32, device=device
-        )
+    n = num_rows * width
+    if n > _LOGITS_BUDGET_ELEMS or torch.cuda.is_current_stream_capturing():
+        return torch.empty((num_rows, width), dtype=torch.float32, device=device)
     buf = _LOGITS_POOL.get(device)
     if buf is None:
         buf = torch.empty(_LOGITS_BUDGET_ELEMS, dtype=torch.float32, device=device)
         _LOGITS_POOL[device] = buf
-    return buf[:n].view(num_tokens, max_seq_len)
+    return buf[:n].view(num_rows, width)
+
+
+def _alloc_logits(
+    num_tokens: int, max_seq_len: int, device: torch.device, is_decode: bool
+) -> torch.Tensor:
+    """`pooled_logits` for prefill. Decode keeps the plain allocation: it is
+    captured against the graph memory pool (bounded, separate from the
+    fragmenting general pool)."""
+    if is_decode:
+        return torch.empty(
+            (num_tokens, max_seq_len), dtype=torch.float32, device=device
+        )
+    return pooled_logits(num_rows=num_tokens, width=max_seq_len, device=device)
 
 
 def prepare_fp4_decode_workspace(
