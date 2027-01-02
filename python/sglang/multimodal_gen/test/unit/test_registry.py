@@ -488,7 +488,8 @@ def test_flux2_nvfp4_base_model_is_not_guessed_for_an_unknown_checkpoint():
 
 @pytest.mark.parametrize("entry", ["Model", '[Model, "Model"]', '(Model, "Model")'])
 def test_model_discovery_preserves_nested_declarations(tmp_path, monkeypatch, entry):
-    """Skipping expression subtrees must retain declarations under statements."""
+    """Skipping expression subtrees must retain declarations under statements.
+    Other files are registered without parsing their class bodies."""
     component = tmp_path / "dits"
     component.mkdir()
     (component / "example.py").write_text(
@@ -500,6 +501,14 @@ def test_model_discovery_preserves_nested_declarations(tmp_path, monkeypatch, en
         "            return (x + 1) * 2\n"
         f"    EntryClass = {entry}\n"
     )
+    (component / "plain.py").write_text(
+        "import torch\nclass Plain:\n    plain_body = 1\n\nEntryClass = Plain\n"
+    )
+    (component / "aliased.py").write_text(
+        "class Base:\n    plain_body = 1\n\nclass Aliased(Base):\n"
+        "    _aliases = [\n        'external.Aliased',\n    ]\n\n"
+        "EntryClass = [Base, Aliased]\n"
+    )
     aliases = {}
     monkeypatch.setattr(model_registry, "MODELS_PATH", str(tmp_path))
     monkeypatch.setattr(model_registry, "COMPONENT_DIRS", ["dits"])
@@ -507,9 +516,18 @@ def test_model_discovery_preserves_nested_declarations(tmp_path, monkeypatch, en
     monkeypatch.setattr(model_registry, "_ALIAS_TO_MODEL", aliases)
 
     # bypass the cache without changing the registry used by other tests
-    discovered = model_registry._discover_and_register_models.__wrapped__()
-    assert discovered == {"Model": ("dits", "example", "Model")}
-    assert aliases == {"external.Model": "Model"}
+    with patch.object(
+        model_registry.ast, "parse", wraps=model_registry.ast.parse
+    ) as parse:
+        discovered = model_registry._discover_and_register_models.__wrapped__()
+    assert discovered == {
+        "Model": ("dits", "example", "Model"),
+        "Plain": ("dits", "plain", "Plain"),
+        "Base": ("dits", "aliased", "Base"),
+        "Aliased": ("dits", "aliased", "Aliased"),
+    }
+    assert aliases == {"external.Model": "Model", "external.Aliased": "Aliased"}
+    assert not any("plain_body" in call.args[0] for call in parse.call_args_list)
 
 
 SCHNELL_IDS = [
