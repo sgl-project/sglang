@@ -78,6 +78,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_schedule,
     get_serving,
+    is_pure_pd_decode,
     mamba_cache_chunk_size,
 )
 from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
@@ -937,6 +938,35 @@ class GDNAttnBackend(MambaAttnBackendBase):
         if num_runs:
             rank0_log(
                 f"Prewarmed FlashInfer GDN prefill with {num_runs} runs in "
+                f"{time.perf_counter() - tic:.1f} s."
+            )
+
+    def prewarm_cutedsl_extend(self, model: torch.nn.Module) -> None:
+        """Compile or load from CuTe AOT cache all CuTeDSL GDN prefill kernels."""
+        if is_pure_pd_decode():
+            return
+        kernel = self.kernel_dispatcher.extend_kernel
+        if type(kernel).__name__ != "CuteDSLGDNKernel":
+            return
+        geometries = {
+            (layer.num_q_heads, layer.num_v_heads, layer.head_k_dim, layer.head_v_dim)
+            for layer in model.modules()
+            if isinstance(layer, RadixLinearAttention)
+        }
+        tic = time.perf_counter()
+        num_kernels = sum(
+            kernel.prewarm_extend(
+                num_qk_heads=num_qk_heads,
+                num_v_heads=num_v_heads,
+                head_k_dim=head_k_dim,
+                head_v_dim=head_v_dim,
+                pool_state_dtype=self.state_pool.mamba_cache.temporal.dtype,
+            )
+            for num_qk_heads, num_v_heads, head_k_dim, head_v_dim in geometries
+        )
+        if num_kernels:
+            rank0_log(
+                f"Prewarmed CuTeDSL GDN prefill ({num_kernels} kernels) in "
                 f"{time.perf_counter() - tic:.1f} s."
             )
 
@@ -2589,3 +2619,4 @@ def prewarm_gdn_prefill_kernels(
         attn_backend.linear_attn_backend, GDNAttnBackend
     ):
         attn_backend.linear_attn_backend.prewarm_flashinfer_extend(model)
+        attn_backend.linear_attn_backend.prewarm_cutedsl_extend(model)
