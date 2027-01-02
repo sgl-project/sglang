@@ -283,25 +283,43 @@ def _fused_decode_metadata_kernel(
     swa_v2p_stride_0,
     B,
     max_seq_pages,
+    cache_seqlens_step_stride,
+    cu_seqlens_k_step_stride,
     PAGE_SIZE: tl.constexpr,
     SEQ_LEN_DELTA: tl.constexpr,
     BLOCK_COLS: tl.constexpr,
     SKIP_PAGE_TABLE: tl.constexpr,
     ZERO_TAIL: tl.constexpr,
+    NUM_STEPS: tl.constexpr = 1,
 ):
     pid_b = tl.program_id(0)
     pid_c = tl.program_id(1)
 
-    # One block computes the sequence lengths and prefix sum.
+    # One block computes the sequence lengths and prefix sum across NUM_STEPS.
     if pid_b == 0 and pid_c == 0:
         acc = 0
         for idx in range(B):
             seq = tl.load(seq_lens + idx * seq_lens_stride_0)
             val = (seq + SEQ_LEN_DELTA).to(tl.int32)
-            tl.store(cache_seqlens_int32 + idx * cache_seqlens_int32_stride_0, val)
-            tl.store(cu_seqlens_k + idx * cu_seqlens_k_stride_0, acc)
+            for s in tl.static_range(NUM_STEPS):
+                tl.store(
+                    cache_seqlens_int32
+                    + s * cache_seqlens_step_stride
+                    + idx * cache_seqlens_int32_stride_0,
+                    val + s,
+                )
+                tl.store(
+                    cu_seqlens_k
+                    + s * cu_seqlens_k_step_stride
+                    + idx * cu_seqlens_k_stride_0,
+                    acc + s * idx,
+                )
             acc += val
-        tl.store(cu_seqlens_k + B * cu_seqlens_k_stride_0, acc)
+        for s in tl.static_range(NUM_STEPS):
+            tl.store(
+                cu_seqlens_k + s * cu_seqlens_k_step_stride + B * cu_seqlens_k_stride_0,
+                acc + s * B,
+            )
 
     if SKIP_PAGE_TABLE:
         return
@@ -310,7 +328,8 @@ def _fused_decode_metadata_kernel(
 
     seq_len = tl.load(seq_lens + pid_b * seq_lens_stride_0).to(tl.int32)
     num_live_pages = tl.minimum(
-        tl.cdiv(seq_len + SEQ_LEN_DELTA, PAGE_SIZE), max_seq_pages
+        tl.cdiv(seq_len + SEQ_LEN_DELTA + (NUM_STEPS - 1), PAGE_SIZE),
+        max_seq_pages,
     )
     col_start = pid_c * BLOCK_COLS
     if not ZERO_TAIL and col_start >= num_live_pages:
@@ -583,6 +602,9 @@ def normal_decode_set_metadata(
     full_v2p: Optional[torch.Tensor] = None,
     swa_v2p: Optional[torch.Tensor] = None,
     zero_tail: bool = False,
+    num_steps: int = 1,
+    cache_seqlens_step_stride: int = 0,
+    cu_seqlens_k_step_stride: int = 0,
 ):
     """Fill sequence lengths, their prefix sum and page tables in one launch.
 
@@ -598,6 +620,7 @@ def normal_decode_set_metadata(
     independently of address translation. ``skip_page_table=True`` leaves
     both page tables untouched and computes only lengths and the prefix sum.
     """
+    assert num_steps >= 1, f"num_steps must be >= 1, got {num_steps}"
     assert page_size > 0 and (page_size & (page_size - 1)) == 0, (
         f"page_size must be a power of two, got {page_size}"
     )
@@ -647,11 +670,14 @@ def normal_decode_set_metadata(
         swa_v2p.stride(0) if swa_v2p is not None else 0,
         batch_size,
         max_seq_pages,
+        cache_seqlens_step_stride,
+        cu_seqlens_k_step_stride,
         PAGE_SIZE=page_size,
         SEQ_LEN_DELTA=seq_len_delta,
         BLOCK_COLS=block_cols,
         SKIP_PAGE_TABLE=skip_page_table,
         ZERO_TAIL=zero_tail,
+        NUM_STEPS=num_steps,
         num_warps=block_cols // 32,
         num_stages=3,
     )
