@@ -308,6 +308,133 @@ def load_cache_to_device_buffer_spec_mla(
     )
 
 
+class HiSparseSwapPlan(NamedTuple):
+    """Caller-owned GPU outputs for one layer, indexed by batch row.
+
+    For selection width W after block expansion, top_k_device_locs and
+    miss_dst are int32 [B, W] physical locations. Only the first miss_count
+    (int32 [B]) entries of miss_rows (int64), miss_dst and miss_slots (int16)
+    are valid. miss_slots indexes the request's hot buffer, while miss_rows
+    indexes its logical history. next_lru is int16 [B, hot_buffer_size].
+    """
+
+    top_k_device_locs: torch.Tensor
+    miss_rows: torch.Tensor
+    miss_dst: torch.Tensor
+    miss_count: torch.Tensor
+    miss_slots: torch.Tensor
+    next_lru: torch.Tensor
+
+
+@cache_once
+def _jit_hisparse_plan_module(
+    block_size: int,
+    num_top_k: int,
+    hot_buffer_size: int,
+    sparse_block_size: int,
+    seq_dtype: torch.dtype,
+    req_dtype: torch.dtype,
+) -> Module:
+    if any(dtype not in (torch.int32, torch.int64) for dtype in (seq_dtype, req_dtype)):
+        raise ValueError(
+            "HiSparse request indices and sequence lengths must be int32 or int64."
+        )
+    if not 32 <= block_size <= 1024 or block_size % 32:
+        raise ValueError("HiSparse block_size must be a multiple of 32 in [32, 1024].")
+    if not 0 < num_top_k * sparse_block_size <= hot_buffer_size <= 32768:
+        raise ValueError("HiSparse selection must fit the hot buffer and int16 slots.")
+    args = make_cpp_args(
+        block_size, num_top_k, hot_buffer_size, sparse_block_size, seq_dtype, req_dtype
+    )
+    return load_jit(
+        "hisparse_plan",
+        *args,
+        cuda_files=["kvcacheio/hisparse.cuh"],
+        cuda_wrappers=[("plan", f"plan_hisparse_swap_in<{args}>")],
+    )
+
+
+def plan_hisparse_swap_in(
+    *,
+    top_k: torch.Tensor,
+    device_buffer_tokens: torch.Tensor,
+    device_buffer_locs: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    lru_slots: torch.Tensor,
+    num_real_reqs: torch.Tensor,
+    plan: HiSparseSwapPlan,
+    sparse_block_size: int = 1,
+    block_size: int = 256,
+) -> None:
+    """Plan single-step KV refill without accessing KV data or changing live state.
+
+    top_k contains request-relative row IDs or block IDs for sparse_block_size
+    greater than one. seq_lens counts rows in the same logical space. Repeated
+    rows share one physical location. Misses follow first occurrence order.
+    Use distinct request slots and keep outputs disjoint from each other and
+    all inputs. Padded requests have zero misses.
+    """
+    module = _jit_hisparse_plan_module(
+        block_size=block_size,
+        num_top_k=top_k.size(1),
+        hot_buffer_size=lru_slots.size(1),
+        sparse_block_size=sparse_block_size,
+        seq_dtype=seq_lens.dtype,
+        req_dtype=req_pool_indices.dtype,
+    )
+    module.plan(
+        top_k,
+        device_buffer_tokens,
+        device_buffer_locs,
+        req_pool_indices,
+        seq_lens,
+        lru_slots,
+        num_real_reqs,
+        *plan,
+    )
+
+
+@cache_once
+def _jit_hisparse_commit_module(req_dtype: torch.dtype) -> Module:
+    if req_dtype not in (torch.int32, torch.int64):
+        raise ValueError("HiSparse request indices must be int32 or int64.")
+    args = make_cpp_args(req_dtype)
+    return load_jit(
+        "hisparse_commit",
+        *args,
+        cuda_files=["kvcacheio/hisparse.cuh"],
+        cuda_wrappers=[("commit", f"commit_hisparse_swap_in<{args}>")],
+    )
+
+
+def commit_hisparse_swap_in(
+    *,
+    plan: HiSparseSwapPlan,
+    req_pool_indices: torch.Tensor,
+    num_real_reqs: torch.Tensor,
+    success: torch.Tensor,
+    device_buffer_tokens: torch.Tensor,
+    lru_slots: torch.Tensor,
+) -> None:
+    """Publish tags and LRU for successfully refilled requests (bool [B]).
+
+    Keep the plan and request mapping stable until commit. Failed rows must
+    leave the original KV bytes intact and must not consume the proposed slots.
+    """
+    _jit_hisparse_commit_module(req_pool_indices.dtype).commit(
+        req_pool_indices,
+        num_real_reqs,
+        success,
+        plan.miss_rows,
+        plan.miss_slots,
+        plan.miss_count,
+        plan.next_lru,
+        device_buffer_tokens,
+        lru_slots,
+    )
+
+
 @functools.cache
 def _jit_sparse_module(
     item_size_bytes: int,

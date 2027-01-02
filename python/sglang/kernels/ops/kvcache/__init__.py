@@ -49,6 +49,19 @@ def reshape_and_cache_flash(
 
 __all__ = ["reshape_and_cache_flash"]
 
+register_op(
+    "kvcache.plan_hisparse_swap_in",
+    KernelBackend.JIT,
+    spec.CUDA_ONLY,
+    module="hisparse",
+)
+register_op(
+    "kvcache.commit_hisparse_swap_in",
+    KernelBackend.JIT,
+    spec.CUDA_ONLY,
+    module="hisparse",
+)
+
 
 # Other Triton kernels migrated into this group (from attention/mem_cache
 # triton_ops); registered for inventory. Import them from their modules.

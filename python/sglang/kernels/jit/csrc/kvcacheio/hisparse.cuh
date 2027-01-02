@@ -9,6 +9,7 @@
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
+#include <initializer_list>
 #include <stdexcept>
 #include <stdint.h>
 #include <string>
@@ -358,11 +359,11 @@ __device__ __forceinline__ int32_t resolve_selected_token(const int32_t* top_k, 
 // TopKIsBlocks makes the kernel consume block ids directly. It resolves token
 // positions in registers and writes the flattened token-slot table expected by
 // sparse attention without materializing an intermediate token-index tensor.
-// RecordMissPlan records this step's miss plan (miss_src/dst = host/device loc
-// per miss, miss_count per request) for shared-index skip layers to replay via
-// copy_cache_planned_kernel. SkipIO elides only the KV byte movement (timing
-// probe or plan-only replay). PassThroughDeviceLocs preserves pool-resident
-// positions; LateBoundHostBase reads the host address and byte stride on device.
+// RecordMissPlan normally records host locations for shared-index replay.
+// LogicalPlan records request-relative rows and defers metadata updates until refill.
+// SkipIO alone elides only the KV byte movement.
+// PassThroughDeviceLocs preserves pool-resident positions. LateBoundHostBase
+// reads the host address and byte stride on device.
 template <
     int BLOCK_SIZE,
     int NUM_TOP_K,
@@ -376,7 +377,8 @@ template <
     bool PassThroughDeviceLocs,
     bool LateBoundHostBase,
     typename SeqLensT,
-    typename ReqPoolIndicesT>
+    typename ReqPoolIndicesT,
+    bool LogicalPlan = false>
 __global__ void load_cache_to_device_buffer_kernel(
     const int32_t* __restrict__ top_k,
     int32_t* __restrict__ device_buffer_tokens,
@@ -409,7 +411,10 @@ __global__ void load_cache_to_device_buffer_kernel(
     int64_t* __restrict__ miss_src_out,
     int32_t* __restrict__ miss_dst_out,
     int32_t* __restrict__ miss_count_out,
-    int64_t plan_stride) {
+    int64_t plan_stride,
+    int16_t* __restrict__ miss_slots,
+    int16_t* __restrict__ next_lru) {
+  static_assert(!LogicalPlan || (RecordMissPlan && SkipIO && !LateBoundHostBase && !PassThroughDeviceLocs));
   static_assert(!IsDsv4Layout || IsMLA, "DSv4 page-padded layout is K-only (MLA).");
   static_assert(SPARSE_BLOCK_SIZE > 0, "SPARSE_BLOCK_SIZE must be positive.");
   // Cache residency and LRU replacement remain token-granular even when the
@@ -429,6 +434,11 @@ __global__ void load_cache_to_device_buffer_kernel(
   // CUDA graph pads the batch to a captured size. Keep padded output rows
   // invalid without a separate fill kernel.
   if (bid >= num_real_reqs[0]) {
+    if constexpr (LogicalPlan) {
+      if (tid == 0) {
+        miss_count_out[bid] = 0;
+      }
+    }
     for (int i = tid; i < NUM_TOP_K_TOKENS; i += BLOCK_SIZE) {
       req_top_k_device_locs[i] = -1;
     }
@@ -448,12 +458,17 @@ __global__ void load_cache_to_device_buffer_kernel(
   const int64_t buffer_offset = rid * buffer_stride_0;
   int32_t* req_device_buffer_tokens = device_buffer_tokens + buffer_offset;
   const int32_t* req_device_buffer_locs = device_buffer_locs + buffer_offset;
-  const int64_t* req_host_cache_locs = host_cache_locs + rid * host_stride;
+  const int64_t* req_host_cache_locs = LogicalPlan ? nullptr : host_cache_locs + rid * host_stride;
   int16_t* req_lru_slots = lru_slots + rid * lru_slot_stride_0;
   const int32_t* req_device_locs = PassThroughDeviceLocs ? device_locs + rid * device_locs_stride : nullptr;
 
   // Fast path: short sequences have all tokens in the device buffer in order.
   if (!PassThroughDeviceLocs && seq_len <= HOT_BUFFER_SIZE) {
+    if constexpr (LogicalPlan) {
+      for (int i = tid; i < HOT_BUFFER_SIZE; i += BLOCK_SIZE) {
+        next_lru[bid * HOT_BUFFER_SIZE + i] = req_lru_slots[i];
+      }
+    }
     const int count = (seq_len < NUM_TOP_K_TOKENS) ? static_cast<int>(seq_len) : NUM_TOP_K_TOKENS;
     for (int i = tid; i < NUM_TOP_K_TOKENS; i += BLOCK_SIZE) {
       int32_t device_loc = -1;
@@ -462,7 +477,7 @@ __global__ void load_cache_to_device_buffer_kernel(
         if (token_pos >= 0 && token_pos < seq_len) {
           device_loc = req_device_buffer_locs[token_pos];
         }
-      } else if (i < count && token_pos >= 0 && token_pos < seq_len) {
+      } else if ((LogicalPlan || i < count) && token_pos >= 0 && token_pos < seq_len) {
         device_loc = req_device_buffer_locs[token_pos];
       }
       req_top_k_device_locs[i] = device_loc;
@@ -518,6 +533,7 @@ __global__ void load_cache_to_device_buffer_kernel(
   const int32_t newest_token = seq_len - 1;
 
   // Insert top-k tokens into shared-memory hash table.
+  bool duplicate = false;
   for (int i = tid; i < NUM_TOP_K_TOKENS; i += BLOCK_SIZE) {
     const int32_t token_idx = resolve_selected_token<SPARSE_BLOCK_SIZE, TopKIsBlocks>(req_top_k, i);
     if (token_idx < 0 || token_idx >= seq_len) {
@@ -541,14 +557,48 @@ __global__ void load_cache_to_device_buffer_kernel(
     } else {
       int slot = hash_slot(token_idx, HASH_SIZE);
       while (true) {
-        int32_t old = atomicCAS(&s_hash_keys[slot], HASH_EMPTY, token_idx);
-        if (old == HASH_EMPTY || old == token_idx) {
-          s_hash_vals[slot] = static_cast<int16_t>(i);
-          break;
+        if constexpr (LogicalPlan) {
+          // Store an occurrence index until the first occurrence is known. All
+          // contenders for a bucket resolve to the same immutable input token.
+          const int old = atomicCAS(&s_hash_keys[slot], HASH_EMPTY, i);
+          if (old == HASH_EMPTY) break;
+          if (resolve_selected_token<SPARSE_BLOCK_SIZE, TopKIsBlocks>(req_top_k, old) == token_idx) {
+            atomicMin(&s_hash_keys[slot], i);
+            duplicate = true;
+            break;
+          }
+        } else {
+          int32_t old = atomicCAS(&s_hash_keys[slot], HASH_EMPTY, token_idx);
+          if (old == HASH_EMPTY || old == token_idx) {
+            s_hash_vals[slot] = static_cast<int16_t>(i);
+            break;
+          }
         }
         slot = (slot + 1) % HASH_SIZE;
       }
-      s_top_k_tokens[i] = token_idx;
+      s_top_k_tokens[i] = LogicalPlan ? slot : token_idx;
+    }
+  }
+  if constexpr (LogicalPlan) {
+    duplicate = __syncthreads_or(duplicate);
+    // Restore the token -> first index table used by the shared LRU pass.
+    for (int h = tid; h < HASH_SIZE; h += BLOCK_SIZE) {
+      const int first = s_hash_keys[h];
+      if (first != HASH_EMPTY) {
+        s_hash_vals[h] = static_cast<int16_t>(first);
+        s_hash_keys[h] = resolve_selected_token<SPARSE_BLOCK_SIZE, TopKIsBlocks>(req_top_k, first);
+      }
+    }
+    __syncthreads();
+    for (int i = tid; i < NUM_TOP_K_TOKENS; i += BLOCK_SIZE) {
+      const int h = s_top_k_tokens[i];
+      if (h == TOKEN_HIT) continue;
+      if (duplicate && s_hash_vals[h] != i) {
+        // Keep duplicate references below TOKEN_HIT until all slots are resolved.
+        s_top_k_tokens[i] = -2 - s_hash_vals[h];
+      } else {
+        s_top_k_tokens[i] = s_hash_keys[h];
+      }
     }
   }
   __syncthreads();
@@ -649,7 +699,7 @@ __global__ void load_cache_to_device_buffer_kernel(
     int local_miss_offset = 0;
 
     if (has_valid_token) {
-      is_miss = s_top_k_tokens[my_token_idx] != TOKEN_HIT;
+      is_miss = LogicalPlan ? s_top_k_tokens[my_token_idx] >= 0 : s_top_k_tokens[my_token_idx] != TOKEN_HIT;
       if (is_miss) {
         my_token = s_top_k_tokens[my_token_idx];
       }
@@ -679,21 +729,30 @@ __global__ void load_cache_to_device_buffer_kernel(
     if (is_miss) {
       int miss_offset = s_chunk_offset[chunk_idx] + local_miss_offset;
       int16_t evict_slot = s_lru_slots_out[HOT_BUFFER_SIZE - 1 - miss_offset];
-      // Reuse s_top_k_tokens as miss scratch: miss_offset < my_token_idx always
-      // holds (hits are skipped), so compacted writes never overrun pending reads.
-      s_top_k_tokens[miss_offset] = my_token;
       req_top_k_device_locs[my_token_idx] = req_device_buffer_locs[evict_slot];
-      req_device_buffer_tokens[evict_slot] = my_token;
-      // Record the plan where the eviction is decided so it cannot disagree
-      // with the copy phase; locs are layer-independent (lockstep buffers).
+      if constexpr (LogicalPlan) {
+        miss_slots[bid * plan_stride + miss_offset] = evict_slot;
+      } else {
+        // Only the copy path needs compacted tokens. Logical plans retain duplicate references.
+        s_top_k_tokens[miss_offset] = my_token;
+        req_device_buffer_tokens[evict_slot] = my_token;
+      }
       if constexpr (RecordMissPlan) {
-        miss_src_out[bid * plan_stride + miss_offset] = req_host_cache_locs[my_token];
+        miss_src_out[bid * plan_stride + miss_offset] = LogicalPlan ? my_token : req_host_cache_locs[my_token];
         miss_dst_out[bid * plan_stride + miss_offset] = req_device_buffer_locs[evict_slot];
       }
     }
   }
   __syncthreads();
 
+  if constexpr (LogicalPlan) {
+    if (duplicate) {
+      for (int i = tid; i < NUM_TOP_K_TOKENS; i += BLOCK_SIZE) {
+        const int ref = s_top_k_tokens[i];
+        if (ref < TOKEN_HIT) req_top_k_device_locs[i] = req_top_k_device_locs[-2 - ref];
+      }
+    }
+  }
   total_misses = s_total_misses;
   if constexpr (RecordMissPlan) {
     if (tid == 0) {
@@ -702,6 +761,9 @@ __global__ void load_cache_to_device_buffer_kernel(
   }
   // Write back LRU order: evictables at front (LRU), hits at back (MRU).
   {
+    if constexpr (LogicalPlan) {
+      req_lru_slots = next_lru + bid * HOT_BUFFER_SIZE;
+    }
     const int total_evictable = HOT_BUFFER_SIZE - s_total_hits;
 #ifdef USE_ROCM
     // ROCm: cap writeback threads at 512 for large kernels.
@@ -709,7 +771,7 @@ __global__ void load_cache_to_device_buffer_kernel(
     if (tid < LRU_WRITEBACK_THREADS) {
       for (int i = tid; i < HOT_BUFFER_SIZE; i += LRU_WRITEBACK_THREADS) {
         if (i < total_misses) {
-          // Misses: just loaded from host, place right before hits
+          // Place miss slots immediately before hits.
           req_lru_slots[total_evictable - total_misses + i] = s_lru_slots_out[HOT_BUFFER_SIZE - 1 - i];
         } else if (i < total_evictable) {
           // Remaining evictables: truly stale, dest at LRU front
@@ -723,7 +785,7 @@ __global__ void load_cache_to_device_buffer_kernel(
 #else
     for (int i = tid; i < HOT_BUFFER_SIZE; i += BLOCK_SIZE) {
       if (i < total_misses) {
-        // Misses: just loaded from host, place right before hits
+        // Place miss slots immediately before hits.
         req_lru_slots[total_evictable - total_misses + i] = s_lru_slots_out[HOT_BUFFER_SIZE - 1 - i];
       } else if (i < total_evictable) {
         // Remaining evictables: truly stale, dest at LRU front
@@ -863,7 +925,9 @@ void load_cache_to_device_buffer(
         miss_src_ptr,
         miss_dst_ptr,
         miss_count_ptr,
-        plan_stride);
+        plan_stride,
+        /*miss_slots=*/nullptr,
+        /*next_lru=*/nullptr);
   };
 
   const auto seq_dtype = seq_lens.dtype();
@@ -944,6 +1008,240 @@ void load_cache_to_device_buffer(
         static_cast<const int32_t*>(seq_lens.data_ptr()),
         static_cast<const int32_t*>(req_pool_indices.data_ptr()));
   }
+}
+
+// TensorMatcher guarantees packed storage except for the two row-strided selections.
+struct HiSparseRegion {
+  uintptr_t begin, end, width, stride;
+
+  HiSparseRegion(const tvm::ffi::TensorView& view) {
+    const auto bytes = view.dtype().bits / 8;
+    begin = reinterpret_cast<uintptr_t>(view.data_ptr());
+    if (view.ndim() == 2 && view.size(0) > 1) {
+      CHECK_HOST(view.stride(0) >= 0) << "Negative HiSparse row stride";
+      width = view.size(1) * bytes;
+      stride = view.stride(0) * bytes;
+      end = begin + (view.size(0) - 1) * stride + width;
+      // Collapse packed, overlapping and broadcast rows into one interval.
+      if (stride <= width) width = stride = end - begin;
+    } else {
+      width = stride = view.numel() * bytes;
+      end = begin + width;
+    }
+  }
+};
+
+inline bool hisparse_overlaps(HiSparseRegion a, HiSparseRegion b) {
+  if (!a.width || !b.width) return false;
+  // Skip whole rows when the other view starts in a gap. Packed views need one comparison.
+  while (a.begin < b.end && b.begin < a.end) {
+    if (a.begin + a.width <= b.begin) {
+      a.begin += ((b.begin - a.begin - a.width) / a.stride + 1) * a.stride;
+    } else if (b.begin + b.width <= a.begin) {
+      b.begin += ((a.begin - b.begin - b.width) / b.stride + 1) * b.stride;
+    } else {
+      return true;
+    }
+  }
+  return false;
+}
+
+inline void
+check_hisparse_workspace(std::initializer_list<HiSparseRegion> outputs, std::initializer_list<HiSparseRegion> inputs) {
+  for (auto out = outputs.begin(); out != outputs.end(); ++out) {
+    for (auto prev = outputs.begin(); prev != out; ++prev) {
+      CHECK_HOST(!hisparse_overlaps(*out, *prev)) << "HiSparse outputs overlap";
+    }
+    for (const auto& input : inputs) {
+      CHECK_HOST(!hisparse_overlaps(*out, input)) << "HiSparse output and input overlap";
+    }
+  }
+}
+
+/// Plan logical misses and stage replacement metadata without touching a backing store.
+template <int BLOCK_SIZE, int NUM_TOP_K, int HOT_BUFFER_SIZE, int BLOCK_TOKENS, typename SeqT, typename ReqT>
+void plan_hisparse_swap_in(
+    tvm::ffi::TensorView top_k,
+    tvm::ffi::TensorView device_buffer_tokens,
+    tvm::ffi::TensorView device_buffer_locs,
+    tvm::ffi::TensorView req_pool_indices,
+    tvm::ffi::TensorView seq_lens,
+    tvm::ffi::TensorView lru_slots,
+    tvm::ffi::TensorView num_real_reqs,
+    tvm::ffi::TensorView top_k_device_locs,
+    tvm::ffi::TensorView miss_rows,
+    tvm::ffi::TensorView miss_dst,
+    tvm::ffi::TensorView miss_count,
+    tvm::ffi::TensorView miss_slots,
+    tvm::ffi::TensorView next_lru) {
+  using namespace host;
+  constexpr int width = NUM_TOP_K * BLOCK_TOKENS;
+  static_assert(width > 0 && width <= HOT_BUFFER_SIZE && HOT_BUFFER_SIZE <= 32768);
+  static_assert(BLOCK_SIZE % WARP_SIZE == 0 && BLOCK_SIZE >= WARP_SIZE && BLOCK_SIZE <= 1024);
+
+  auto device = SymbolicDevice{};
+  device.set_options<kDLGPU>();
+  auto B = SymbolicSize{"batch"};
+  auto R = SymbolicSize{"request slots"};
+  auto S = SymbolicSize{"padded buffer size"};
+  TensorMatcher({B, NUM_TOP_K}).with_strides({-1, 1}).with_dtype<int32_t>().with_device(device).verify(top_k);
+  TensorMatcher({R, S})
+      .with_dtype<int32_t>()
+      .with_device(device)
+      .verify(device_buffer_tokens)
+      .verify(device_buffer_locs);
+  CHECK_HOST(S.unwrap() > HOT_BUFFER_SIZE) << "HiSparse needs a reserved slot for the newest token";
+  TensorMatcher({R, HOT_BUFFER_SIZE}).with_dtype<int16_t>().with_device(device).verify(lru_slots);
+  TensorMatcher({B}).with_dtype<ReqT>().with_device(device).verify(req_pool_indices);
+  TensorMatcher({B}).with_dtype<SeqT>().with_device(device).verify(seq_lens);
+  TensorMatcher({1}).with_dtype<int32_t>().with_device(device).verify(num_real_reqs);
+  TensorMatcher({B, width}).with_strides({-1, 1}).with_dtype<int32_t>().with_device(device).verify(top_k_device_locs);
+  CHECK_HOST(top_k_device_locs.stride(0) >= width || B.unwrap() <= 1) << "Overlapping HiSparse output rows";
+  TensorMatcher({B, width}).with_dtype<int32_t>().with_device(device).verify(miss_dst);
+  TensorMatcher({B, width}).with_dtype<int64_t>().with_device(device).verify(miss_rows);
+  TensorMatcher({B}).with_dtype<int32_t>().with_device(device).verify(miss_count);
+  TensorMatcher({B, width}).with_dtype<int16_t>().with_device(device).verify(miss_slots);
+  TensorMatcher({B, HOT_BUFFER_SIZE}).with_dtype<int16_t>().with_device(device).verify(next_lru);
+  const auto bs = static_cast<uint32_t>(B.unwrap());
+  if (bs == 0) {
+    return;
+  }
+  check_hisparse_workspace(
+      {top_k_device_locs, miss_rows, miss_dst, miss_count, miss_slots, next_lru},
+      {top_k, device_buffer_tokens, device_buffer_locs, req_pool_indices, seq_lens, lru_slots, num_real_reqs});
+  constexpr auto smem_bytes = SmemLayout<width, HOT_BUFFER_SIZE>::BYTES;
+  auto kernel = load_cache_to_device_buffer_kernel<
+      BLOCK_SIZE,
+      NUM_TOP_K,
+      HOT_BUFFER_SIZE,
+      /*IsMLA=*/true,
+      /*IsDsv4Layout=*/false,
+      BLOCK_TOKENS,
+      (BLOCK_TOKENS > 1),
+      /*RecordMissPlan=*/true,
+      /*SkipIO=*/true,
+      /*PassThroughDeviceLocs=*/false,
+      /*LateBoundHostBase=*/false,
+      SeqT,
+      ReqT,
+      /*LogicalPlan=*/true>;
+#ifndef USE_ROCM
+  if constexpr (smem_bytes > 48u * 1024u) {
+    runtime::init_per_device(top_k.device(), [=] { runtime::set_max_dynamic_smem(kernel, smem_bytes); });
+  }
+#endif
+  LaunchKernel(bs, BLOCK_SIZE, top_k.device(), smem_bytes)(
+      kernel,
+      static_cast<const int32_t*>(top_k.data_ptr()),
+      static_cast<int32_t*>(device_buffer_tokens.data_ptr()),
+      /*host_cache_locs=*/nullptr,
+      static_cast<const int32_t*>(device_buffer_locs.data_ptr()),
+      /*device_locs=*/nullptr,
+      /*device_locs_stride=*/0,
+      /*host_binding=*/nullptr,
+      /*host_cache_k=*/nullptr,
+      /*host_cache_v=*/nullptr,
+      /*device_buffer_k=*/nullptr,
+      /*device_buffer_v=*/nullptr,
+      static_cast<int32_t*>(top_k_device_locs.data_ptr()),
+      static_cast<const ReqT*>(req_pool_indices.data_ptr()),
+      static_cast<const SeqT*>(seq_lens.data_ptr()),
+      static_cast<int16_t*>(lru_slots.data_ptr()),
+      static_cast<const int32_t*>(num_real_reqs.data_ptr()),
+      S.unwrap(),
+      /*host_stride=*/0,
+      HOT_BUFFER_SIZE,
+      top_k.stride(0),
+      top_k_device_locs.stride(0),
+      /*page_size=*/1,
+      /*item_size_bytes=*/0,
+      static_cast<int64_t*>(miss_rows.data_ptr()),
+      static_cast<int32_t*>(miss_dst.data_ptr()),
+      static_cast<int32_t*>(miss_count.data_ptr()),
+      static_cast<int64_t>(width),
+      static_cast<int16_t*>(miss_slots.data_ptr()),
+      static_cast<int16_t*>(next_lru.data_ptr()));
+}
+
+template <typename ReqT>
+__global__ void commit_hisparse_swap_in_kernel(
+    const ReqT* __restrict__ req_pool_indices,
+    const int32_t* __restrict__ num_real_reqs,
+    const bool* __restrict__ success,
+    const int64_t* __restrict__ miss_rows,
+    const int16_t* __restrict__ miss_slots,
+    const int32_t* __restrict__ miss_count,
+    const int16_t* __restrict__ next_lru,
+    int32_t* __restrict__ device_buffer_tokens,
+    int16_t* __restrict__ lru_slots,
+    int64_t token_stride,
+    int64_t hot_buffer_size,
+    int64_t width) {
+  const int64_t bid = blockIdx.x;
+  if (bid >= num_real_reqs[0] || !success[bid]) {
+    return;
+  }
+  const int64_t rid = req_pool_indices[bid];
+  for (int i = threadIdx.x; i < miss_count[bid]; i += blockDim.x) {
+    const int64_t idx = bid * width + i;
+    device_buffer_tokens[rid * token_stride + miss_slots[idx]] = static_cast<int32_t>(miss_rows[idx]);
+  }
+  for (int i = threadIdx.x; i < hot_buffer_size; i += blockDim.x) {
+    lru_slots[rid * hot_buffer_size + i] = next_lru[bid * hot_buffer_size + i];
+  }
+}
+
+/// Apply a plan only to real batch rows whose KV refill succeeded.
+template <typename ReqT>
+void commit_hisparse_swap_in(
+    tvm::ffi::TensorView req_pool_indices,
+    tvm::ffi::TensorView num_real_reqs,
+    tvm::ffi::TensorView success,
+    tvm::ffi::TensorView miss_rows,
+    tvm::ffi::TensorView miss_slots,
+    tvm::ffi::TensorView miss_count,
+    tvm::ffi::TensorView next_lru,
+    tvm::ffi::TensorView device_buffer_tokens,
+    tvm::ffi::TensorView lru_slots) {
+  using namespace host;
+  auto device = SymbolicDevice{};
+  device.set_options<kDLGPU>();
+  auto B = SymbolicSize{"batch"};
+  auto R = SymbolicSize{"request slots"};
+  auto W = SymbolicSize{"plan width"};
+  auto H = SymbolicSize{"hot buffer size"};
+  auto S = SymbolicSize{"padded buffer size"};
+  TensorMatcher({B}).with_dtype<ReqT>().with_device(device).verify(req_pool_indices);
+  TensorMatcher({1}).with_dtype<int32_t>().with_device(device).verify(num_real_reqs);
+  TensorMatcher({B}).with_dtype(DLDataType{kDLBool, 8, 1}).with_device(device).verify(success);
+  TensorMatcher({B, W}).with_dtype<int64_t>().with_device(device).verify(miss_rows);
+  TensorMatcher({B, W}).with_dtype<int16_t>().with_device(device).verify(miss_slots);
+  TensorMatcher({B}).with_dtype<int32_t>().with_device(device).verify(miss_count);
+  TensorMatcher({B, H}).with_dtype<int16_t>().with_device(device).verify(next_lru);
+  TensorMatcher({R, S}).with_dtype<int32_t>().with_device(device).verify(device_buffer_tokens);
+  TensorMatcher({R, H}).with_dtype<int16_t>().with_device(device).verify(lru_slots);
+  CHECK_HOST(S.unwrap() > H.unwrap() && H.unwrap() >= W.unwrap()) << "Incompatible HiSparse cache and plan widths";
+  const auto bs = static_cast<uint32_t>(B.unwrap());
+  if (bs == 0) {
+    return;
+  }
+  check_hisparse_workspace(
+      {device_buffer_tokens, lru_slots},
+      {req_pool_indices, num_real_reqs, success, miss_rows, miss_slots, miss_count, next_lru});
+  LaunchKernel(bs, 256, req_pool_indices.device())(
+      commit_hisparse_swap_in_kernel<ReqT>,
+      static_cast<const ReqT*>(req_pool_indices.data_ptr()),
+      static_cast<const int32_t*>(num_real_reqs.data_ptr()),
+      static_cast<const bool*>(success.data_ptr()),
+      static_cast<const int64_t*>(miss_rows.data_ptr()),
+      static_cast<const int16_t*>(miss_slots.data_ptr()),
+      static_cast<const int32_t*>(miss_count.data_ptr()),
+      static_cast<const int16_t*>(next_lru.data_ptr()),
+      static_cast<int32_t*>(device_buffer_tokens.data_ptr()),
+      static_cast<int16_t*>(lru_slots.data_ptr()),
+      S.unwrap(),
+      H.unwrap(),
+      W.unwrap());
 }
 
 // Copy-only swap-in for shared-index skip layers: replays the anchor's recorded
