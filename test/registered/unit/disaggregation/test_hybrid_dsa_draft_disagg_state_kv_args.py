@@ -8,7 +8,12 @@ import torch
 
 from sglang.srt.disaggregation.base.conn import KVArgs, StateType
 from sglang.srt.disaggregation.utils import setup_state_kv_args
-from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, HybridLinearKVPool
+from sglang.srt.mem_cache.memory_pool import (
+    DSATokenToKVPool,
+    HybridLinearKVPool,
+    MHATokenToKVPool,
+    MHATokenToKVPoolMXFP8,
+)
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
@@ -190,6 +195,60 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
             self.assertEqual(kv_args.state_types[-4:], tail)
             self.assertEqual(kv_args.state_data_ptrs[-4:], ptrs)
             self.assertNotIn(StateType.CORRECTOR_RING, kv_args.state_types[:-4])
+
+    def test_hybrid_linear_pool_exports_full_kv_block_scales(self):
+        """A HybridLinearKVPool wrapping an MXFP8 or per-token FP4 full-attention
+        pool must register its full-attention KV scales under StateType.BLOCK_SCALE
+        with aligned global layer_ids; otherwise PD disaggregation drops the scales
+        silently for MXFP8 (e.g. Qwen3.5 --kv-cache-dtype mxfp8)."""
+        layer_ids = [3, 7, 3, 7]
+        pool_kwargs = dict(
+            size=32,
+            page_size=16,
+            head_num=2,
+            head_dim=64,
+            layer_num=2,
+            device="cpu",
+            enable_memory_saver=False,
+            enable_alt_stream=False,
+        )
+        mxfp8_pool = MHATokenToKVPoolMXFP8(dtype=torch.bfloat16, **pool_kwargs)
+        fp4_pool = MHATokenToKVPool(dtype=torch.uint8, **pool_kwargs)
+        fp4_pool.k_scale_buffer = [
+            torch.zeros((48, 2, 4), dtype=torch.uint8) for _ in range(2)
+        ]
+        fp4_pool.v_scale_buffer = [
+            torch.zeros((48, 2, 4), dtype=torch.uint8) for _ in range(2)
+        ]
+
+        for full_pool in (mxfp8_pool, fp4_pool):
+            with self.subTest(full_pool=type(full_pool).__name__):
+                expected_scales = full_pool.k_scale_buffer + full_pool.v_scale_buffer
+                hybrid = _hybrid_pool(full_pool, use_dsa=False)
+                hybrid.get_kv_layer_ids = lambda: list(layer_ids)
+                allocator = SimpleNamespace(
+                    storage=None, state=None, get_kvcache=lambda: hybrid
+                )
+                storage = StaticKVStorage(None, allocator, num_hidden_layers=8)
+                kv_args = KVArgs()
+                setup_state_kv_args(kv_args, storage, total_kv_layers=8)
+
+                self.assertEqual(
+                    kv_args.state_types, [StateType.MAMBA, StateType.BLOCK_SCALE]
+                )
+                self.assertEqual(
+                    kv_args.state_data_ptrs[1],
+                    [t.data_ptr() for t in expected_scales],
+                )
+                self.assertEqual(
+                    kv_args.state_data_lens[1],
+                    [t.nbytes for t in expected_scales],
+                )
+                self.assertEqual(
+                    kv_args.state_item_lens[1],
+                    [t[0].nbytes * 16 for t in expected_scales],
+                )
+                self.assertEqual(kv_args.state_layer_ids[1], layer_ids)
 
 
 if __name__ == "__main__":
