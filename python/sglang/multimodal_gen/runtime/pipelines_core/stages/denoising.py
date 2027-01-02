@@ -28,6 +28,7 @@ from sglang.kernels.ops.diffusion import (
     FUSED_LN_MODULATE,
     HELIOS_GATED_RESIDUAL,
     HUNYUAN_QKNORM,
+    LINGBOT_VIDEO_FUSED_MOE,
     LINGBOT_VIDEO_GATED_RESIDUAL,
     LINGBOT_VIDEO_RMSNORM,
     LTX2_QKNORM_SPLIT_ROPE,
@@ -226,6 +227,7 @@ _QUALITY_FUSION_HANDLERS: tuple[tuple[str, QualityGatedFusion], ...] = (
     # Wan FlyDSL converts FP32 gate/modulation operands and residuals to BF16.
     ("high", WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT),
     ("lossless", HUNYUAN_QKNORM),
+    ("lossless", LINGBOT_VIDEO_FUSED_MOE),
     ("lossless", LINGBOT_VIDEO_RMSNORM),
     ("lossless", LINGBOT_VIDEO_GATED_RESIDUAL),
     ("lossless", HELIOS_GATED_RESIDUAL),

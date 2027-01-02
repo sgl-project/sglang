@@ -1213,7 +1213,10 @@ def test_refiner_condition_frame_keeps_the_base_framing(monkeypatch):
     assert float((frame - cropped_at_refiner).abs().max()) > 0.05
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires NVIDIA CUDA",
+)
 @pytest.mark.parametrize("batch_size", [1, 2])
 def test_rmsnorm_scale_shift_broadcast_matches_per_token_and_reference(batch_size):
     from sglang.kernels.ops.diffusion import (
@@ -1367,3 +1370,422 @@ def test_joint_freqs_cis_cache_reuses_and_invalidates(monkeypatch):
     assert holder._cached_freqs_entries == []
     assert _call(pos_mask) is not cached_pos
     assert calls == 12
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires NVIDIA CUDA",
+)
+@pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("n_group,topk_group", [(4, 2), (None, None)])
+@torch.no_grad()
+def test_lingbot_router_triton_matches_reference_and_fp64_oracle(
+    weight_dtype, n_group, topk_group
+):
+    from sglang.kernels.ops.diffusion import (
+        can_use_lingbot_router_triton,
+        lingbot_router_ozaki,
+        lingbot_router_ozaki_packed,
+        split_router_weight_bf16_ozaki,
+    )
+
+    device = torch.device("cuda")
+    torch.manual_seed(0)
+    m, hidden, num_experts, top_k = 257, 256, 64, 4
+    router = LingBotVideoRouter(
+        hidden_size=hidden,
+        num_experts=num_experts,
+        top_k=top_k,
+        score_func="sigmoid",
+        norm_topk_prob=True,
+        n_group=n_group,
+        topk_group=topk_group,
+        route_scale=2.5,
+    ).to(device=device)
+    router.weight.data = (
+        torch.randn(num_experts, hidden, device=device, dtype=weight_dtype) * 0.05
+    )
+    router.e_score_correction_bias.data = (
+        torch.randn(num_experts, device=device, dtype=weight_dtype) * 0.05
+    )
+    tokens = (
+        torch.randn(m, hidden, device=device, dtype=torch.bfloat16) * 0.5
+    ).contiguous()
+
+    assert can_use_lingbot_router_triton(
+        tokens,
+        router.weight,
+        router.e_score_correction_bias,
+        score_func="sigmoid",
+        n_group=n_group,
+        topk_group=topk_group,
+        top_k=top_k,
+    )
+    ref_idx, ref_scores = router(tokens)
+
+    w_arg = (
+        router.weight
+        if weight_dtype == torch.bfloat16
+        else split_router_weight_bf16_ozaki(router.weight)
+    )
+    fus_idx, fus_scores = lingbot_router_ozaki(
+        tokens,
+        w_arg,
+        router.e_score_correction_bias,
+        n_group=n_group,
+        topk_group=topk_group,
+        top_k=top_k,
+        norm_topk_prob=True,
+        route_scale=2.5,
+    )
+    packed = lingbot_router_ozaki_packed(
+        tokens,
+        w_arg,
+        router.e_score_correction_bias,
+        n_group=n_group,
+        topk_group=topk_group,
+        top_k=top_k,
+        norm_topk_prob=True,
+        route_scale=2.5,
+    )
+
+    ref_sorted = ref_idx.sort(dim=-1).values
+    fus_sorted = fus_idx.sort(dim=-1).values
+    packed_ids = (packed >> 16).to(torch.int64)
+    packed_scores = (packed & 0xFFFF).to(torch.uint16).view(torch.bfloat16)
+    assert torch.equal(fus_sorted, ref_sorted)
+    assert torch.equal(packed_ids.sort(dim=-1).values, ref_sorted)
+
+    ref_map = torch.zeros(m, num_experts, device=device, dtype=torch.float32)
+    ref_map.scatter_(1, ref_idx, ref_scores.float())
+    fus_map = torch.zeros(m, num_experts, device=device, dtype=torch.float32)
+    fus_map.scatter_(1, fus_idx, fus_scores.float())
+    pack_map = torch.zeros(m, num_experts, device=device, dtype=torch.float32)
+    pack_map.scatter_(1, packed_ids, packed_scores.float())
+    torch.testing.assert_close(fus_map, ref_map, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(pack_map, fus_map, atol=0.0, rtol=0.0)
+
+    if weight_dtype == torch.float32:
+        p_before = router.forward_ozaki_packed(tokens).clone()
+        router.weight.neg_()
+        p_after = router.forward_ozaki_packed(tokens)
+        assert not torch.equal(p_before, p_after)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires NVIDIA CUDA",
+)
+@pytest.mark.parametrize(
+    "batch,heads,w_dtype", [(1, 16, torch.float32), (2, 12, torch.bfloat16)]
+)
+@torch.no_grad()
+def test_lingbot_qknorm_interleaved_rope_matches_reference_and_fp64_oracle(
+    batch, heads, w_dtype
+):
+    from sglang.kernels.ops.diffusion import (
+        can_use_lingbot_qknorm_rope,
+        lingbot_qknorm_interleaved_rope,
+    )
+    from sglang.multimodal_gen.runtime.layers.rotary_embedding import _apply_rotary_emb
+
+    device = torch.device("cuda")
+    torch.manual_seed(1)
+    seq_len, head_dim, eps = 65, 128, 1e-6
+    q = (
+        torch.randn(
+            batch, seq_len, heads, head_dim, device=device, dtype=torch.bfloat16
+        )
+        * 0.5
+    ).contiguous()
+    k = (
+        torch.randn(
+            batch, seq_len, heads, head_dim, device=device, dtype=torch.bfloat16
+        )
+        * 0.5
+    ).contiguous()
+    wq = (
+        torch.ones(head_dim, device=device, dtype=w_dtype)
+        + 0.1 * torch.randn(head_dim, device=device, dtype=w_dtype)
+    ).contiguous()
+    wk = (
+        torch.ones(head_dim, device=device, dtype=w_dtype)
+        + 0.1 * torch.randn(head_dim, device=device, dtype=w_dtype)
+    ).contiguous()
+    angles = torch.randn(
+        batch * seq_len, head_dim // 2, device=device, dtype=torch.float32
+    )
+    cos = angles.cos().contiguous()
+    sin = angles.sin().contiguous()
+
+    assert can_use_lingbot_qknorm_rope(q, k, wq, wk, cos, sin)
+    q_fus, k_fus = lingbot_qknorm_interleaved_rope(q, k, wq, wk, cos, sin, eps)
+
+    def _ref(t, w):
+        tf = t.float()
+        tn = (tf * torch.rsqrt(tf.pow(2).mean(-1, keepdim=True) + eps) * w.float()).to(
+            t.dtype
+        )
+        return _apply_rotary_emb(
+            tn.reshape(1, batch * seq_len, heads, head_dim),
+            cos,
+            sin,
+            is_neox_style=False,
+        ).reshape(batch, seq_len, heads, head_dim)
+
+    def _oracle(t, w):
+        td = t.double()
+        tn = td * torch.rsqrt(td.pow(2).mean(-1, keepdim=True) + eps) * w.double()
+        e, o = tn[..., 0::2], tn[..., 1::2]
+        c = cos.double().view(batch, seq_len, 1, head_dim // 2)
+        s = sin.double().view(batch, seq_len, 1, head_dim // 2)
+        out = torch.empty_like(tn)
+        out[..., 0::2] = e * c - o * s
+        out[..., 1::2] = e * s + o * c
+        return out
+
+    q_ref, k_ref = _ref(q, wq), _ref(k, wk)
+    q_ora, k_ora = _oracle(q, wq), _oracle(k, wk)
+    torch.testing.assert_close(q_fus, q_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(k_fus, k_ref, atol=2e-2, rtol=2e-2)
+    assert (q_fus.double() - q_ora).pow(2).mean().sqrt().item() <= (
+        q_ref.double() - q_ora
+    ).pow(2).mean().sqrt().item()
+    assert (k_fus.double() - k_ora).pow(2).mean().sqrt().item() <= (
+        k_ref.double() - k_ora
+    ).pow(2).mean().sqrt().item()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires NVIDIA CUDA",
+)
+@pytest.mark.parametrize(
+    "batch,hidden,has_next", [(1, 2048, True), (2, 384, True), (2, 2048, False)]
+)
+@torch.no_grad()
+def test_lingbot_post_norm_res_mod_matches_reference_and_fp64_oracle(
+    batch, hidden, has_next
+):
+    from sglang.kernels.ops.diffusion import (
+        can_use_lingbot_post_norm_res_mod,
+        lingbot_post_norm_gated_residual_mod,
+    )
+
+    device = torch.device("cuda")
+    torch.manual_seed(2)
+    seq_len, eps = 33, 1e-6
+    res = (
+        torch.randn(batch, seq_len, hidden, device=device, dtype=torch.bfloat16) * 0.5
+    ).contiguous()
+    upd = (
+        torch.randn(batch, seq_len, hidden, device=device, dtype=torch.bfloat16) * 0.5
+    ).contiguous()
+    wp = (
+        torch.ones(hidden, device=device, dtype=torch.float32)
+        + 0.1 * torch.randn(hidden, device=device)
+    ).contiguous()
+    wn = (
+        torch.ones(hidden, device=device, dtype=torch.float32)
+        + 0.1 * torch.randn(hidden, device=device)
+    ).contiguous()
+    mod6 = torch.randn(batch, 1, 6 * hidden, device=device, dtype=torch.float32) * 0.2
+    _, _, gate, shift, scale, _ = mod6.chunk(6, dim=-1)
+
+    if has_next:
+        assert can_use_lingbot_post_norm_res_mod(res, upd, wp, gate, wn, scale, shift)
+        x_fus, m_fus = lingbot_post_norm_gated_residual_mod(
+            res, upd, wp, gate, eps, w_next=wn, scale=scale, shift=shift, next_eps=eps
+        )
+    else:
+        assert can_use_lingbot_post_norm_res_mod(res, upd, wp, gate)
+        x_fus = lingbot_post_norm_gated_residual_mod(res, upd, wp, gate, eps)
+
+    uf = upd.float()
+    u_ref = (uf * torch.rsqrt(uf.pow(2).mean(-1, keepdim=True) + eps) * wp).to(
+        res.dtype
+    )
+    x_ref = res + (gate * u_ref).to(res.dtype)
+
+    ud = upd.double()
+    u_ora = ud * torch.rsqrt(ud.pow(2).mean(-1, keepdim=True) + eps) * wp.double()
+    x_ora = res.double() + gate.double() * u_ora
+
+    torch.testing.assert_close(x_fus, x_ref, atol=2e-2, rtol=2e-2)
+    assert (x_fus.double() - x_ora).pow(2).mean().sqrt().item() <= (
+        x_ref.double() - x_ora
+    ).pow(2).mean().sqrt().item()
+
+    if has_next:
+        xf = x_ref.float()
+        x_nref = (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps) * wn).to(
+            res.dtype
+        )
+        m_ref = (x_nref * (1.0 + scale) + shift).to(res.dtype)
+        m_ora = (
+            x_ora * torch.rsqrt(x_ora.pow(2).mean(-1, keepdim=True) + eps) * wn.double()
+        ) * (1.0 + scale.double()) + shift.double()
+        torch.testing.assert_close(m_fus, m_ref, atol=3e-2, rtol=3e-2)
+        assert (m_fus.double() - m_ora).pow(2).mean().sqrt().item() <= (
+            m_ref.double() - m_ora
+        ).pow(2).mean().sqrt().item()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires NVIDIA CUDA",
+)
+@torch.no_grad()
+def test_lingbot_silu_mul_2arg_and_shared_mlp_addmm_lora_guard():
+    from sglang.kernels.ops.diffusion import silu_mul_2arg
+    from sglang.multimodal_gen.runtime.layers.moe import LingBotVideoMLP
+
+    device = torch.device("cuda")
+    torch.manual_seed(3)
+    mlp = LingBotVideoMLP(128, 64).to(device=device, dtype=torch.bfloat16)
+    x = torch.randn(2, 33, 128, device=device, dtype=torch.bfloat16) * 0.5
+    residual = torch.randn(2, 33, 128, device=device, dtype=torch.bfloat16) * 0.5
+
+    g = mlp.gate_proj(x)
+    u = mlp.up_proj(x)
+    sm_ref = torch.nn.functional.silu(g) * u
+    sm_fus = silu_mul_2arg(g, u)
+    sm_ora = g.double() * torch.sigmoid(g.double()) * u.double()
+    assert (sm_fus.double() - sm_ora).pow(2).mean().sqrt().item() <= (
+        sm_ref.double() - sm_ora
+    ).pow(2).mean().sqrt().item()
+
+    ref = residual + mlp(x)
+    fus = mlp.forward_fused_add(x, residual)
+    torch.testing.assert_close(fus, ref, atol=2e-2, rtol=2e-2)
+
+    class _DeltaDown(torch.nn.Module):
+        def __init__(self, base):
+            super().__init__()
+            self.base = base
+            self.weight = base.weight
+            self.bias = None
+
+        def forward(self, inp):
+            return self.base(inp) + 0.5
+
+    mlp.down_proj = _DeltaDown(mlp.down_proj)
+    ref_wrapped = residual + mlp(x)
+    fus_wrapped = mlp.forward_fused_add(x, residual)
+    torch.testing.assert_close(fus_wrapped, ref_wrapped, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.version.hip is not None
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="requires NVIDIA Blackwell SM100/SM103",
+)
+@torch.no_grad()
+def test_lingbot_primsts_bf16_moe_parity_oracle_and_invertible_roundtrip():
+    from sglang.kernels.ops.diffusion import LINGBOT_VIDEO_FUSED_MOE
+    from sglang.multimodal_gen.runtime.layers.moe import (
+        LingBotVideoSparseMoeBlock,
+        _get_primsts_moe_ops,
+    )
+    from sglang.srt.runtime_context import get_context, publish
+    from sglang.srt.server_args import ServerArgs as SrtServerArgs
+
+    if _get_primsts_moe_ops() is None:
+        pytest.skip("FlashInfer Prims-TS BF16 MoE unavailable")
+    from sglang.srt.runtime_context import get_parallel
+
+    if get_context()._server_args is None:
+        publish(
+            SrtServerArgs(model_path="dummy", tp_size=1),
+            role="diffusion_gpu_worker",
+        )
+    with get_parallel().override(tp_group=None):
+        _run_primsts_roundtrip_body(LINGBOT_VIDEO_FUSED_MOE, LingBotVideoSparseMoeBlock)
+    return
+
+
+def _run_primsts_roundtrip_body(LINGBOT_VIDEO_FUSED_MOE, LingBotVideoSparseMoeBlock):
+    device = torch.device("cuda")
+    torch.manual_seed(4)
+    h, inter, num_experts, top_k = 2048, 768, 128, 8
+    block = LingBotVideoSparseMoeBlock(
+        hidden_size=h,
+        intermediate_size=inter,
+        num_experts=num_experts,
+        top_k=top_k,
+        score_func="sigmoid",
+        norm_topk_prob=True,
+        n_group=4,
+        topk_group=2,
+        routed_scaling_factor=2.5,
+        n_shared_experts=1,
+    ).to(device=device, dtype=torch.bfloat16)
+    for p in block.parameters():
+        p.normal_(mean=0.0, std=0.02)
+    block.router.e_score_correction_bias.normal_(mean=0.0, std=0.05)
+
+    w13_orig = block.experts.w13_weight.data.clone()
+    w2_orig = block.experts.w2.data.clone()
+    x = (torch.randn(1, 32, h, device=device, dtype=torch.bfloat16) * 0.5).contiguous()
+
+    # 1. Unmounted ("exact"): Triton MoE, raw weights untouched
+    out_exact_1 = block(x)
+    assert not block._primsts_weights_packed
+    assert torch.equal(block.experts.w13_weight.data, w13_orig)
+    assert torch.equal(block.experts.w2.data, w2_orig)
+
+    # 2. Mounted ("lossless"): SM100 Prims-TS BF16 MoE packs in-place keeping shapes
+    assert LINGBOT_VIDEO_FUSED_MOE.mount(block)
+    try:
+        out_fused = block(x)
+        assert block._primsts_weights_packed
+        assert block.experts.w13_weight.shape == w13_orig.shape
+        assert block.experts.w2.shape == w2_orig.shape
+    finally:
+        LINGBOT_VIDEO_FUSED_MOE.unmount(block)
+
+    # 3. Unmounted again ("exact"): bit-exact unshuffle & bit-exact output!
+    out_exact_2 = block(x)
+    assert not block._primsts_weights_packed
+    assert torch.equal(block.experts.w13_weight.data, w13_orig)
+    assert torch.equal(block.experts.w2.data, w2_orig)
+    assert torch.equal(out_exact_2, out_exact_1)
+
+    # 4. FP64 oracle check on routed + shared output
+    tokens_d = x.reshape(-1, h).double()
+    top_idx, top_w = block.router(x.reshape(-1, h))
+    ora = torch.zeros_like(tokens_d)
+    for t_i in range(tokens_d.shape[0]):
+        tok = tokens_d[t_i]
+        for k_i in range(top_k):
+            e_id = int(top_idx[t_i, k_i].item())
+            w_sc = float(top_w[t_i, k_i].double().item())
+            w13_e = w13_orig[e_id].double()
+            w2_e = w2_orig[e_id].double()
+            gu = tok @ w13_e.T
+            g_part, u_part = gu[:inter], gu[inter:]
+            act = (g_part * torch.sigmoid(g_part)) * u_part
+            ora[t_i] += w_sc * (act @ w2_e.T)
+    se = block.shared_experts
+    sg = tokens_d @ se.gate_proj.weight.double().T
+    su = tokens_d @ se.up_proj.weight.double().T
+    ora = (
+        ora + ((sg * torch.sigmoid(sg)) * su) @ se.down_proj.weight.double().T
+    ).reshape_as(x)
+
+    rms_triton = (out_exact_1.double() - ora).pow(2).mean().sqrt().item()
+    rms_primsts = (out_fused.double() - ora).pow(2).mean().sqrt().item()
+    torch.testing.assert_close(out_fused, out_exact_1, atol=2e-2, rtol=2e-2)
+    assert rms_primsts <= rms_triton * 1.05, (
+        f"rms_primsts={rms_primsts} > rms_triton={rms_triton}"
+    )
+
+    # 5. Moving device while packed automatically restores raw layout bit-for-bit
+    LINGBOT_VIDEO_FUSED_MOE.mount(block)
+    block(x)
+    assert block._primsts_weights_packed
+    block.cpu()
+    assert not block._primsts_weights_packed
+    assert torch.equal(block.experts.w13_weight.data, w13_orig.cpu())
+    assert torch.equal(block.experts.w2.data, w2_orig.cpu())
