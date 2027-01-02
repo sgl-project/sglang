@@ -597,6 +597,8 @@ class InvokeFormatDetector(BaseFormatDetector):
                     continue
                 pidx = ptxt.index('">')
                 pname = ptxt[:pidx].strip()
+                if pname in params:
+                    continue
                 pval = ptxt[pidx + 2 :].lstrip("\n").rstrip("\n")
                 params[pname] = self._parse_parameter(fname, pname, pval, tools)
             raw = {"name": fname, "arguments": params}

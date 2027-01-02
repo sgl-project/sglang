@@ -302,6 +302,8 @@ class MinimaxM2Detector(InvokeFormatDetector):
         new_params = {}
         for match in param_matches:
             param_name = match.group(1).strip()
+            if param_name in new_params:
+                continue
             param_value = match.group(2)
             new_params[param_name] = self._parse_parameter(
                 self._current_function_name, param_name, param_value, tools
@@ -332,7 +334,9 @@ class MinimaxM2Detector(InvokeFormatDetector):
 
             else:
                 # Additional parameters - add them incrementally
-                new_keys = set(new_params.keys()) - set(self._current_parameters.keys())
+                new_keys = [
+                    key for key in new_params if key not in self._current_parameters
+                ]
                 if new_keys:
                     # Build the continuation part (no closing brace yet)
                     continuation_parts = []

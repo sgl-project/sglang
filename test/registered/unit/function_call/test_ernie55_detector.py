@@ -157,6 +157,50 @@ class TestErnie5_5ToolCallStreaming(CustomTestCase):
                 sent += call.parameters
         self.assertEqual(sent, '{"path": "/tmp/abc')
 
+    def test_repeated_parameters_keep_first_value_once(self):
+        """Repeated parameters in one invoke must emit each key once with its first value in both parse modes."""
+        text = _block(
+            _invoke(
+                "f",
+                _param("path", "/first"),
+                _param("path", "/second"),
+                _param("n", "1"),
+                _param("n", "2"),
+                _param("x", "3.5"),
+            ),
+            _invoke("f", _param("path", "/next")),
+        )
+        expected_pairs = [
+            [("path", "/first"), ("n", 1), ("x", 3.5)],
+            [("path", "/next")],
+        ]
+        expected_history = [
+            {"name": "f", "arguments": {"path": "/first", "n": 1, "x": 3.5}},
+            {"name": "f", "arguments": {"path": "/next"}},
+        ]
+
+        _, calls = FunctionCallParser(_STREAM_TOOLS, "ernie55").parse_non_stream(text)
+        self.assertEqual(
+            [json.loads(c.parameters, object_pairs_hook=list) for c in calls],
+            expected_pairs,
+        )
+
+        for size in (1, 3, len(text)):
+            with self.subTest(chunk=size):
+                detector, args = Ernie5_5Detector(), {}
+                for chunk in _chunks(text, size):
+                    for call in detector.parse_streaming_increment(
+                        chunk, _STREAM_TOOLS
+                    ).calls:
+                        args[call.tool_index] = (
+                            args.get(call.tool_index, "") + call.parameters
+                        )
+                self.assertEqual(
+                    [json.loads(args[i], object_pairs_hook=list) for i in sorted(args)],
+                    expected_pairs,
+                )
+                self.assertEqual(detector.prev_tool_call_arr, expected_history)
+
 
 if __name__ == "__main__":
     unittest.main()
