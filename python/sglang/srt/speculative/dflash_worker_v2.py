@@ -36,6 +36,7 @@ from sglang.srt.kernel_plugins.nvidia.binding import (
 from sglang.srt.kernel_plugins.nvidia.kimi_k31_dflash_binding import (
     bind_dflash_runtime,
 )
+from sglang.srt.layers.attention.graph_variants import SeqLenBucketGraphVariants
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.layernorm_sp import is_muse_spark_architecture
 from sglang.srt.layers.logits_processor import (
@@ -727,6 +728,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.use_compact_draft_cache = self.draft_window_size is not None
         self.device = target_worker.device
         self.draft_kv_ring: Optional[DFlashDraftKVRing] = None
+        self._draft_reads_ring_seq_len_bound = False
         self.corrector_context: Optional[CorrectorContext] = None
         self.has_corrector = (
             parse_dflash_draft_config(
@@ -1383,7 +1385,17 @@ class DFlashWorkerV2(BaseSpecWorker):
         ):
             self.draft_model_runner.init_attention_backends()
         if self.draft_kv_ring is not None:
-            self.draft_model_runner.attn_backend.set_draft_kv_ring(self.draft_kv_ring)
+            draft_attn_backend = self.draft_model_runner.attn_backend
+            draft_attn_backend.set_draft_kv_ring(self.draft_kv_ring)
+            verify_variants = draft_attn_backend.get_decode_graph_variants(
+                capture_forward_mode=ForwardMode.TARGET_VERIFY,
+                captured_req_width=self.draft_block_size,
+            )
+            # Only verify variants keyed by max_seq_len_host read the ring's bound.
+            self._draft_reads_ring_seq_len_bound = (
+                isinstance(verify_variants, SeqLenBucketGraphVariants)
+                and verify_variants.uses_max_seq_len_host
+            )
         self._need_mamba_verify_commit = mambaish_config(
             self.model_runner.model_config
         ) is not None and hasattr(
@@ -4301,7 +4313,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 )
             forward_batch.out_cache_loc = ring_block_locs
             forward_batch.out_cache_loc_virtual = None
-            if self.draft_kv_ring.paged:
+            if self._draft_reads_ring_seq_len_bound:
                 # The draft attends only the keys above each request's floor.
                 forward_batch.max_seq_len_host = (
                     self.draft_kv_ring.max_relative_seq_len_host(
