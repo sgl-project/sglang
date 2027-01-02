@@ -988,7 +988,8 @@ class MambaPool:
                         is_kda=cache_params.is_kda,
                     )
 
-                if _is_cpu and _cpu_has_amx_support:
+                # The KDA pool already has the layout the CPU kernels use.
+                if _is_cpu and _cpu_has_amx_support and not cache_params.is_kda:
                     from sglang.srt.layers.amx_utils import _init_amx_conv_state
 
                     # CPU uses a different layout of conv_state for kernel optimization

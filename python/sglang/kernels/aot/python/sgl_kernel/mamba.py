@@ -67,7 +67,7 @@ def causal_conv1d_fn_cpu(
         "causal_conv1d_fn_cpu does not support output_split_size"
     )
     return torch.ops.sgl_kernel.causal_conv1d_fwd_cpu(
-        mixed_qkv_transposed,
+        mixed_qkv_transposed.transpose(0, 1).contiguous().transpose(0, 1),
         conv_weights,
         bias,
         conv_states,
