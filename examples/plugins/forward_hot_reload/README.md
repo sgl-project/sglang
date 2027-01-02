@@ -38,7 +38,9 @@ The candidate file must implement `make_forward(original_forward)` returning a c
 ## Safety and limitations
 
 - Opt-in only (`SGLANG_FORWARD_HOT_RELOAD=1`). **Never** expose this as an unauthenticated public HTTP endpoint.
-- Tested baseline and supported scope: one engine, TP-only on the same node, eager prefill, fully idle Scheduler. Ranks agree within their TP group only, so more than one DP rank (`--dp-size` replicas or DP attention) and PP are refused; other parallel modes require explicit validation. A call made while the Scheduler still counts a request that has just returned waits up to 10 s for it to go idle.
+- Use one engine on one node with eager prefill. TP supports attention DP (`--attn-dp-size N`) and fixed-size expert parallelism (`--ep-size N`), separately or together. Replica DP (`--dp-size > 1`), pipeline parallelism (`--pp-size > 1`) and elastic EP, including joiners, are refused.
+- Attention DP requires **global control broadcast**. With `--enable-dp-attention-local-control-broadcast`, one shard can enter the RPC while another runs an MLP synchronization batch. The plugin refuses this mode before any TP collective. With global broadcast, the full TP group agrees on idleness, capture and rollback across all attention shards and experts. A busy rank blocks the swap on every rank. The client retries for up to 10 s.
+- Results include `attn_dp_size` and `ep_size`. Copy-in capture covers both TP and attention-TP communicators that support it. SGLang's DeepEP adapter manages dispatch mode changes and low-latency buffer cleanup during capture and replay.
 - Per-rank preflight and rollback remain. A failure of rollback may terminate the process; evaluate untrusted or unstable candidate kernels in an isolated child engine, not on live customer workloads.
 - Prefill CUDA graphs are recaptured only with `prefill_graphs=True` (experimental, see below), and speculative draft graphs are not reloaded. Graph recapture uses the upstream APIs; do not assume all future SGLang versions retain identical graph lifetime semantics.
 - This plugin's existing TP result path writes rank files under a temporary directory, so every participating rank must be able to access it. It is not a distributed control plane for arbitrary multi-host placement.
@@ -66,6 +68,10 @@ python -m pytest examples/plugins/forward_hot_reload/tests/test_process_state_gu
 python -m pytest examples/plugins/forward_hot_reload/tests/test_custom_allreduce.py -v
 # Requires a working SGLang environment and GPU:
 python -m pytest examples/plugins/forward_hot_reload/tests/test_e2e.py -v -s
+# Two GPUs, TP2 with attention DP2. Omit the MoE model to skip the EP2 case.
+SGLANG_FORWARD_HOT_RELOAD_TEST_DP_EP=1 \
+SGLANG_FORWARD_HOT_RELOAD_TEST_MOE_MODEL=Qwen/Qwen3-30B-A3B \
+python -m pytest examples/plugins/forward_hot_reload/tests/test_e2e_dp_ep.py -v -s
 # Another model and engine settings (prefill must stay eager), and more repeated swaps:
 SGLANG_FORWARD_HOT_RELOAD_TEST_MODEL=deepseek-ai/DeepSeek-V4.1-Flash \
 SGLANG_FORWARD_HOT_RELOAD_TEST_SERVER_ARGS='["--tp", "2", "--cuda-graph-backend-prefill", "disabled"]' \

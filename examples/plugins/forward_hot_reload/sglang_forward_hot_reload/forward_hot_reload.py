@@ -58,7 +58,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-from . import BUSY_REFUSAL, custom_allreduce
+from . import BUSY_REFUSAL, _PreCollectiveRefusal, custom_allreduce
 from .prefill_recapture import (
     recapture_prefill_and_decode,
     validate_prefill_backend,
@@ -80,10 +80,14 @@ def _enabled() -> bool:
     return os.environ.get("SGLANG_FORWARD_HOT_RELOAD") == "1"
 
 
-def _parallel():
-    from sglang.srt.runtime_context import get_parallel
+def _topology():
+    from sglang.srt.runtime_context import (
+        get_exec,
+        get_parallel,
+        is_control_broadcast_local,
+    )
 
-    return get_parallel()
+    return get_parallel(), get_exec().moe, is_control_broadcast_local()
 
 
 def _graph_config():
@@ -217,15 +221,15 @@ def _deadline(seconds):
 
 
 def _slot(runner) -> ForwardSlot:
-    slot = getattr(runner, "forward_hot_reload_slot", None)
+    slot = vars(runner).get("forward_hot_reload_slot")
     if slot is None:
         slot = runner.forward_hot_reload_slot = ForwardSlot(runner.model)
     return slot
 
 
 def _has_prefill_graph(runner) -> bool:
-    graph = getattr(runner, "prefill_cuda_graph_runner", None)
-    return graph not in (None, getattr(runner, "eager_runner", None))
+    graph = runner.prefill_cuda_graph_runner
+    return graph is not None and graph is not runner.eager_runner
 
 
 @contextlib.contextmanager
@@ -358,6 +362,8 @@ def _unwind(scheduler, name, what: str) -> None:
 
 
 def _report(scheduler, status_dir, result: dict) -> str:
+    parallel, _, _ = _topology()
+    result.update(attn_dp_size=parallel.attn_dp_size, ep_size=parallel.ep_size)
     text = json.dumps(result)
     if status_dir is not None:
         rank = dist.get_rank(scheduler.tp_group.cpu_group)
@@ -372,22 +378,54 @@ def _cpu_backend(scheduler) -> str:
     return dist.get_backend(scheduler.tp_group.cpu_group)
 
 
-def _preflight(scheduler, runner, slot, *, prefill_graphs=False):
-    if not _enabled():
-        raise RuntimeError(
-            "set SGLANG_FORWARD_HOT_RELOAD=1 in the engine's environment"
+def _prepare(scheduler):
+    # Reject before even the first TP gather. With local broadcast another
+    # attention-DP shard can be in MLP sync instead of handling this RPC.
+    parallel, moe, local_broadcast = _topology()
+    if parallel.pp_size > 1:
+        raise _PreCollectiveRefusal(
+            "forward hot reload does not support pipeline parallelism (--pp-size > 1)"
         )
-    parallel = _parallel()
-    # Ranks agree within their TP group only, so two DP ranks (replicas or
-    # attention DP groups) could go on serving different forwards.
-    if parallel.num_dp_ranks > 1 or parallel.pp_size > 1:
-        raise RuntimeError("forward hot reload supports tensor parallelism only")
+    if parallel.dp_size > 1:
+        raise _PreCollectiveRefusal(
+            "forward hot reload does not support replica DP (--dp-size > 1)"
+        )
+    if (
+        moe.elastic_ep_backend is not None
+        or parallel.max_ep_size is not None
+        or moe.ep_join_mode is not None
+    ):
+        raise _PreCollectiveRefusal(
+            "forward hot reload does not support elastic EP or EP joiners"
+        )
+    if parallel.attn_dp_size > 1 and local_broadcast:
+        raise _PreCollectiveRefusal(
+            "attention-DP forward hot reload requires global control broadcast. "
+            "Disable --enable-dp-attention-local-control-broadcast"
+        )
     backend = _cpu_backend(scheduler)
     if backend != dist.Backend.GLOO:
-        # The capture exit check is a monitored barrier, which only Gloo has.
-        raise RuntimeError(
+        # The capture exit check needs Gloo's monitored barrier.
+        raise _PreCollectiveRefusal(
             f"forward hot reload needs a Gloo TP CPU group, not {backend}"
         )
+
+    def check_idle():
+        if not _enabled():
+            raise RuntimeError(
+                "set SGLANG_FORWARD_HOT_RELOAD=1 in the engine's environment"
+            )
+        if not scheduler.is_fully_idle():
+            raise RuntimeError(BUSY_REFUSAL)
+
+    # Global control broadcast reaches the whole TP group in one step.
+    # EP collectives can span attention shards, so keep consensus TP-wide.
+    _all_ranks(scheduler, check_idle)
+    runner = scheduler.tp_worker.model_runner
+    return runner, _slot(runner)
+
+
+def _preflight(runner, slot, *, prefill_graphs=False):
     if _has_prefill_graph(runner):
         if not prefill_graphs:
             raise RuntimeError(
@@ -413,8 +451,6 @@ def _preflight(scheduler, runner, slot, *, prefill_graphs=False):
         )
     if slot.broken:
         raise RuntimeError("an earlier swap left this engine without a known forward")
-    if not scheduler.is_fully_idle():
-        raise RuntimeError(BUSY_REFUSAL)
     return slot.active
 
 
@@ -544,15 +580,14 @@ def hot_reload_forward(
         # The fallback runs the original outer forward, which reaches the
         # candidate layer forward again.
         raise ValueError("eager_fallback=True cannot cover a prefill layer candidate")
-    runner = scheduler.tp_worker.model_runner
-    slot = _slot(runner)
+    runner, slot = _prepare(scheduler)
     if build_timeout_s is None:
         build_timeout_s = float(
             os.environ.get(BUILD_TIMEOUT_ENV, DEFAULT_BUILD_TIMEOUT_S)
         )
 
     def preflight():
-        active = _preflight(scheduler, runner, slot, prefill_graphs=prefill_graphs)
+        active = _preflight(runner, slot, prefill_graphs=prefill_graphs)
         if active == ORIGINAL:
             # The engine has served on its original state and is about to leave
             # it: this is the state a later restore must find again.
@@ -635,13 +670,10 @@ def hot_reload_forward(
 
 
 def restore_forward(scheduler, *, status_dir=None) -> str:
-    runner = scheduler.tp_worker.model_runner
-    slot = _slot(runner)
+    runner, slot = _prepare(scheduler)
     _all_ranks(
         scheduler,
-        lambda: _preflight(
-            scheduler, runner, slot, prefill_graphs=_has_prefill_graph(runner)
-        ),
+        lambda: _preflight(runner, slot, prefill_graphs=_has_prefill_graph(runner)),
     )
     capture_s = calls = custom_ar_capture = None
     if slot.active != ORIGINAL:
@@ -713,14 +745,13 @@ def set_recapture_shapes(
     later swap, rollback and restore captures them too. None goes back to the
     launch configuration. Set them before measuring the original, so that both
     sides of a comparison replay the same shapes."""
-    runner = scheduler.tp_worker.model_runner
-    slot = _slot(runner)
+    runner, slot = _prepare(scheduler)
     prefill_graphs = _has_prefill_graph(runner)
     decode_bs = _sizes(decode_bs)
     prefill_tokens = _sizes(prefill_tokens)
 
     def preflight():
-        active = _preflight(scheduler, runner, slot, prefill_graphs=prefill_graphs)
+        active = _preflight(runner, slot, prefill_graphs=prefill_graphs)
         if active != ORIGINAL:
             raise RuntimeError(
                 "restore the original forward before changing the recapture shapes"
