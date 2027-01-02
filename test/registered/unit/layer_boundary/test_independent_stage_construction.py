@@ -50,6 +50,72 @@ class TestIndependentStageConstruction(CustomTestCase):
         self.assertFalse(baseline.gathers_attn_cp_input)
         self.assertEqual(owned, replace(baseline, gathers_attn_cp_input=True))
 
+    def test_attention_facts_and_contracts_for_output_on_cp_shards(self):
+        from sglang.srt.layers.layer_boundary import SumGroup, TokenAxis
+
+        baseline = facts_of(declare_attn(tp_group=SumGroup.TP))
+        complete = facts_of(
+            declare_attn(
+                tp_group=SumGroup.TP,
+                output_complete=True,
+                output_on_cp_shards=True,
+            )
+        )
+        self.assertFalse(baseline.output_complete)
+        self.assertFalse(baseline.output_on_cp_shards)
+        self.assertEqual(
+            complete,
+            replace(baseline, output_complete=True, output_on_cp_shards=True),
+        )
+        with self.assertRaises(ValueError):
+            declare_attn(tp_group=SumGroup.TP, output_on_cp_shards=True)
+        with self.assertRaises(ValueError):
+            declare_attn(
+                tp_group=SumGroup.ATTN_TP,
+                output_complete=True,
+                output_on_cp_shards=True,
+            )
+        with self.assertRaises(ValueError):
+            declare_attn(
+                tp_group=SumGroup.TP,
+                in_token_order=True,
+                output_complete=True,
+                output_on_cp_shards=True,
+            )
+
+        parallel = fixture.parallel_of(
+            attn_dp=1,
+            attn_tp=1,
+            attn_cp=4,
+            enable_prefill_cp=True,
+            enable_cp_tp_group_sharing=True,
+            cp_strategy="interleave",
+            moe_dense_tp_size=1,
+        )
+        norm = fixture.Norm()
+        with fixture.planning(parallel, a2a=True, dsa_cp=True), layer_stack():
+            attn_decl = declare_attn(
+                tp_group=SumGroup.TP,
+                gathers_attn_cp_input=True,
+                output_complete=True,
+                output_on_cp_shards=True,
+            )
+            ffn_decl = declare_ffn(sparse=True)
+            b_attn, _ = append_stages((attn_decl, norm), (ffn_decl, norm))
+
+        cp_edges = b_attn.plan.edges[BatchVariant.CONTEXT_PARALLEL]
+        self.assertEqual(
+            cp_edges.incoming.need.gathered_by_compute, {TokenAxis.ATTN_CP}
+        )
+        self.assertIn(TokenAxis.ATTN_CP, cp_edges.outgoing.produced.layout.sharded)
+        self.assertIsNone(cp_edges.outgoing.produced.group)
+        self.assertFalse(cp_edges.outgoing.produced.always_partial)
+        self.assertTrue(b_attn.plan.outputs_on_cp_shards(BatchVariant.CONTEXT_PARALLEL))
+
+        ord_edges = b_attn.plan.edges[BatchVariant.ORDINARY]
+        self.assertIsNone(ord_edges.outgoing.produced.group)
+        self.assertFalse(ord_edges.outgoing.produced.always_partial)
+
     def test_line_connections_carry_the_stack_decisions(self):
         # Dense FFNs on this rank's rows (attention DP, dense TP 1): one before
         # a trailing attention that always leaves its sum, one ending the line.

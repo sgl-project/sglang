@@ -32,13 +32,16 @@ from sglang.srt.layers.layer_boundary.residual.add_norm import NORM_READOUT, PLA
 
 class ProducerReduction(Enum):
     """Who completes the sum a stage's output owes: exactly one completer for
-    each output, the boundary. Compute completes it only where an FFN fuses
-    it with a reduction its computation needs (``output_complete``).
+    each output, normally the boundary. Compute may complete it instead via
+    ``output_complete`` (an FFN fusing a reduction its computation needs, or a
+    full-TP attention that exchanges shards into a replicated output
+    projection).
 
     ALWAYS_PARTIAL is attention-only: finish() hands the partial sum to the
-    next stage's input as its declared sum. EXIT_SCOPED, for an FFN or a
-    single-stage mixer: the exit completes the sum, or carries it to the next
-    stage's input.
+    next stage's input as its declared sum unless ``output_complete`` clears
+    the owed reduction, in which case finish() records a complete output.
+    EXIT_SCOPED, for an FFN or a single-stage mixer: the exit completes the
+    sum, or carries it to the next stage's input.
     """
 
     ALWAYS_PARTIAL = auto()

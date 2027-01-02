@@ -325,15 +325,18 @@ class StageDeclaration:
         exit_rows: Required FFN output rows at the layer or branch exit.
         writes_at_handoff: Whether this FFN writes its output into the residual
             at its exit because the next stage is on another pipeline rank.
-        output_complete: Whether the FFN's compute completes its own output
-            sum, so the exit owes none. For an FFN whose output sum is fused
-            with a reduction its computation needs anyway.
-        output_on_cp_shards: Whether, on a CP extend whose FFN input is
-            gathered over attention CP, the compute returns only this rank's
-            CP rows, every one valid, with the sum complete (how is its own
-            choice). The output then lands on the residual's rows with no
-            take-back. Requires a complete sparse output; every other path
-            keeps the gathered-rows output.
+        output_complete: Whether the stage's compute completes its own output
+            sum, so the exit or next entry owes none. For an FFN whose output
+            sum is fused with a reduction its computation needs anyway, or a
+            full-TP attention that exchanges shards into a replicated output
+            projection.
+        output_on_cp_shards: Whether, on a CP extend whose input is gathered
+            over attention CP, the compute returns only this rank's CP rows,
+            every one valid, with the sum complete (how is its own choice).
+            The output then lands on the residual's rows with no take-back.
+            Requires a complete output on a sparse FFN or full-TP
+            always-partial attention; every other path keeps the gathered-rows
+            output.
         sum_impl: Optional implementation of the declared output sum using
             the model's custom collective. Its batch predicate, when supplied,
             preserves eligibility for carrying that sum to the consumer.
@@ -392,16 +395,24 @@ class StageDeclaration:
         _check_update(self.update)
         _check_read(self.read)
         if self.output_on_cp_shards and not (
-            self.kind is StageKind.FFN
-            and self.sparse
+            (
+                (self.kind is StageKind.FFN and self.sparse)
+                or (
+                    self.kind is StageKind.ATTENTION
+                    and self.tp_group is SumGroup.TP
+                    and not self.in_token_order
+                    and self.reduction is ProducerReduction.ALWAYS_PARTIAL
+                )
+            )
             and self.output_complete
             and self.sum_impl is None
             and self.row_transport is None
             and self.output_transform is None
         ):
             raise ValueError(
-                "output_on_cp_shards needs a sparse FFN whose compute completes "
-                "its output, with no custom sum, transport or output transform"
+                "output_on_cp_shards needs a sparse FFN or full-TP "
+                "always-partial attention whose compute completes its output, "
+                "with no custom sum, transport or output transform"
             )
 
 
@@ -488,6 +499,8 @@ def declare_attn(
     ordinary_tp_group=None,
     attn_tp_gather=None,
     in_token_order=False,
+    output_complete=False,
+    output_on_cp_shards=False,
     sum_impl=None,
     row_transport=None,
 ):
@@ -497,7 +510,8 @@ def declare_attn(
         read: Input operation; defaults to normalization with quantization support.
         update: Operation that adds this stage's output to the residual.
         reduction: ALWAYS_PARTIAL for an attention whose sum the next stage's
-            input always completes; EXIT_SCOPED for a mixer whose exit decides.
+            input always completes (unless ``output_complete=True`` clears the
+            outstanding sum); EXIT_SCOPED for a mixer whose exit decides.
         gathers_attn_tp_input: Whether compute gathers attention-TP input slices itself.
         gathers_attn_cp_input: Compute owns the interleave CP input gather.
         output_transform: Optional operation on the output once its sum is
@@ -513,6 +527,10 @@ def declare_attn(
             CP extend its input is gathered into that order, and the next
             stage's input completes the sum and takes this rank's shard back.
             Requires ALWAYS_PARTIAL.
+        output_complete: Whether the compute completes its own output sum, so
+            the next stage owes none. Cannot be combined with sum_impl.
+        output_on_cp_shards: Whether the compute returns only this rank's CP
+            rows of a CP extend's gathered input (see StageDeclaration).
         sum_impl: Model-specific implementation of the declared output sum.
 
 
@@ -537,6 +555,8 @@ def declare_attn(
         ordinary_tp_group=ordinary_tp_group,
         attn_tp_gather=attn_tp_gather,
         in_token_order=in_token_order,
+        output_complete=output_complete,
+        output_on_cp_shards=output_on_cp_shards,
         sum_impl=sum_impl,
         row_transport=row_transport,
     )
@@ -827,6 +847,16 @@ def _resolve_stage(
         )
     elif tp_group is not SumGroup.ATTN_TP:
         raise ValueError("attention heads must be partitioned over ATTN_TP or TP")
+    if stage.output_complete:
+        owes = False
+    on_residual_cp_shards = (
+        stage.output_on_cp_shards
+        and stage.output_complete
+        and variant is BatchVariant.CONTEXT_PARALLEL
+        and not sp
+        and TokenAxis.ATTN_CP in attention.sharded
+        and TokenAxis.ATTN_CP not in compute_rows.sharded
+    )
     # On a CP extend a token-order stage takes the whole sequence.
     in_token_order = stage.in_token_order and variant is BatchVariant.CONTEXT_PARALLEL
     if in_token_order:
@@ -841,7 +871,7 @@ def _resolve_stage(
             in_token_order=in_token_order,
         ),
         OutputContract(
-            local if sp else compute_rows,
+            local if sp else (attention if on_residual_cp_shards else compute_rows),
             group=group if owes else None,
             always_partial=owes
             and (
