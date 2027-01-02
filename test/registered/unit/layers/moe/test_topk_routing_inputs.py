@@ -251,8 +251,13 @@ class TestTopKRoutingInputs(CustomTestCase):
                 e_score_correction_bias_vl=torch.zeros(4),
             ),
         )
-        with patch(
-            "sglang.srt.multimodal.dsv41.vl_routing.is_cuda", return_value=False
+        # Eager path, -1 padded ids; on a ROCm build _is_hip would pad with 0.
+        with (
+            patch(
+                "sglang.srt.multimodal.dsv41.vl_routing.is_cuda_alike",
+                return_value=False,
+            ),
+            patch("sglang.srt.multimodal.dsv41.vl_routing._is_hip", False),
         ):
             with forward_context(
                 ForwardContext(attn_backend=object()), forward_batch=_batch(2)

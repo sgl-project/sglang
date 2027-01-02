@@ -112,7 +112,7 @@ class TestAiterMegaMoeVisionRouting(CustomTestCase):
             # The padded-row fill is a Triton kernel.
             patch.object(mega_moe_flydsl, "_fill_padded_rows", _fill_padded_rows),
             patch(
-                "sglang.srt.multimodal.dsv41.vl_routing.is_cuda",
+                "sglang.srt.multimodal.dsv41.vl_routing.is_cuda_alike",
                 return_value=False,
             ),
             patch.object(topk_module, "_is_cuda", False),
