@@ -94,6 +94,17 @@ def hc_combine_norm(
 
     Matches ``GatedResidual.combine`` followed by
     ``GroupedGemmaRMSNorm(group_size=hidden_size)``, both accumulated in fp32."""
+    if block_output.is_xpu:
+        from sgl_kernel import hc_combine_norm as xpu_hc_combine_norm
+
+        return xpu_hc_combine_norm(
+            residual,
+            block_output,
+            F.linear(normed_residual, inject_weight),
+            norm_weight,
+            eps,
+            hc_count,
+        )
     rows = residual.shape[0]
     combined = torch.empty_like(residual)
     normalized = torch.empty_like(residual)

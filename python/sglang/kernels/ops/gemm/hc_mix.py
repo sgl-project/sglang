@@ -10,6 +10,7 @@ Row counts beyond ``_FUSED_MIX_MAX_ROWS`` stay on the torch.compile path.
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 
@@ -166,6 +167,18 @@ def _deterministic_inference() -> bool:
 def fused_hc_mix_supported(
     hyper_input_normed: torch.Tensor, w_down: torch.Tensor, w_up: torch.Tensor
 ) -> bool:
+    if hyper_input_normed.is_xpu:
+        return (
+            hyper_input_normed.dtype == torch.bfloat16
+            and w_down.is_xpu
+            and w_up.is_xpu
+            and w_down.dtype == torch.bfloat16
+            and w_up.dtype == torch.bfloat16
+            and hyper_input_normed.dim() == 2
+            and hyper_input_normed.is_contiguous()
+            and w_down.is_contiguous()
+            and w_up.is_contiguous()
+        )
     # The persistent kernel accumulates the down projection with
     # device-scope atomics, so summation order varies across replays.
     if _deterministic_inference():
@@ -192,6 +205,12 @@ def fused_hc_mix(
     hc: int,
     hs: int,
 ) -> torch.Tensor:
+    if hyper_input_normed.is_xpu:
+        from sgl_kernel import hc_gate_mix, hc_silu
+
+        hidden = F.linear(hyper_input_normed, w_down)
+        gate = F.linear(hc_silu(hidden, hc), w_up)
+        return hc_gate_mix(hyper_input_normed, gate, hc)
     rows, k = hyper_input_normed.shape
     lowrank = w_down.shape[0]
     rows_pad = 16
