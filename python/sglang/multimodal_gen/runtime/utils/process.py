@@ -174,7 +174,7 @@ _NO_FULL_GC = 2**31 - 1
 
 
 @contextlib.contextmanager
-def defer_full_gc_for_imports() -> Iterator[None]:
+def defer_full_gc_for_imports(young: bool = False) -> Iterator[None]:
     """Run no automatic full garbage collection while a process imports its runtime.
 
     Imports create long-lived modules, classes and functions and little garbage,
@@ -184,6 +184,9 @@ def defer_full_gc_for_imports() -> Iterator[None]:
     usual. Restoring the entry thresholds lets automatic full collections resume
     after the block; nested or concurrent blocks restore them when the last one
     exits.
+
+    ``young`` defers the young collections too. It is for a block that ends with
+    ``gc.freeze()``: otherwise the first collection after it traces every new object.
     """
     global _full_gc_deferrals, _gc_thresholds
     # Python 3.14.0-3.14.4 uses incremental GC and ignores threshold2
@@ -195,7 +198,8 @@ def defer_full_gc_for_imports() -> Iterator[None]:
     with _full_gc_lock:
         if _full_gc_deferrals == 0:
             _gc_thresholds = gc.get_threshold()
-            gc.set_threshold(*_gc_thresholds[:2], _NO_FULL_GC)
+            first = _NO_FULL_GC if young else _gc_thresholds[0]
+            gc.set_threshold(first, _gc_thresholds[1], _NO_FULL_GC)
         _full_gc_deferrals += 1
     try:
         yield

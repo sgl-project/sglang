@@ -19,7 +19,9 @@ Keep module scope limited to the standard library and import-neutral types.
 
 from __future__ import annotations
 
+import atexit
 import ctypes
+import gc
 import importlib
 import logging
 import multiprocessing
@@ -214,7 +216,7 @@ def _bootstrap_scheduler_process(
     if report_early_imports:
         _warn_if_runtime_imported_early()
 
-    with cache_package_distributions(), defer_full_gc_for_imports():
+    with cache_package_distributions(), defer_full_gc_for_imports(young=True):
         # Platform initialization is the first extensible runtime action. In
         # particular it precedes plugin callbacks and hook target resolution, both
         # of which may import arbitrary runtime modules.
@@ -252,6 +254,12 @@ def _bootstrap_scheduler_process(
         # Resolve the function from its module after hook application. A ``from``
         # binding created earlier would retain the unpatched callable.
         from sglang.multimodal_gen.runtime.managers import gpu_worker
+
+        # Each later full collection would trace the million objects of these
+        # imports again. nanobind reports them as leaked if they are still
+        # frozen at exit.
+        gc.freeze()
+        atexit.register(gc.unfreeze)
 
     _hash_triton_early()
     if spec.gpu_setup is not None:

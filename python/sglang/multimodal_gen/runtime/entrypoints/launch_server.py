@@ -1,5 +1,7 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
+import atexit
+import gc
 import importlib
 import multiprocessing as mp
 import os
@@ -909,6 +911,11 @@ def launch_by_pipeline_name(
 def dispatch_launch(server_args: ServerArgs):
     """Route to the correct launch function based on --disagg-role."""
     apply_plugin_hooks()
+    # The modules imported so far stay. Frozen, they are not traced by the full
+    # collection that is due now, nor by those of the HTTP server. nanobind
+    # reports them as leaked if they are still frozen at exit.
+    gc.freeze()
+    atexit.register(gc.unfreeze)
 
     if "NCCL_NVLS_ENABLE" not in os.environ or server_args.enable_nccl_nvls:
         os.environ["NCCL_NVLS_ENABLE"] = str(int(server_args.enable_nccl_nvls))

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Move automatic cyclic GC out of worker execution, without freezing objects."""
+"""Move automatic cyclic GC out of worker execution."""
 
 import gc
 import os
