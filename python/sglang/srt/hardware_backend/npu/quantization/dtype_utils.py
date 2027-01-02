@@ -12,6 +12,22 @@ def _get_float8_e8m0fnu_dtype():
     return getattr(torch, "float8_e8m0fnu", None)
 
 
+def wrap_e8m0_weight_loader(weight_loader):
+    """Preserve exponent bytes when loading typed E8M0 scales into uint8."""
+    if weight_loader is None:
+        return None
+
+    def load(param, loaded_weight, *args, **kwargs):
+        if (
+            param.dtype == torch.uint8
+            and loaded_weight.dtype == _get_float8_e8m0fnu_dtype()
+        ):
+            loaded_weight = loaded_weight.view(torch.uint8)
+        return weight_loader(param, loaded_weight, *args, **kwargs)
+
+    return load
+
+
 def _get_float4_e2m1fn_x2_dtype():
     # The packed-FP4 dtype MUST come from torch_npu (an int enum, e.g. 296), not
     # from torch. The NPU ops that consume it -- npu_dynamic_mx_quant(dst_type=),

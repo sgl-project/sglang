@@ -8,7 +8,6 @@ into the draft's own embedding parameter, touching only the shard that holds it.
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import re
@@ -19,7 +18,11 @@ from torch import nn
 
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.layers.utils.common import PPMissingLayer
-from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.model_loader.weight_utils import (
+    default_weight_loader,
+    read_safetensors_tensor,
+    read_safetensors_weight_map,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -157,13 +160,6 @@ def _safetensors_keys(path: str) -> List[str]:
         return list(f.keys())
 
 
-def _read_safetensors_tensor(path: str, key: str) -> torch.Tensor:
-    import safetensors
-
-    with safetensors.safe_open(path, framework="pt", device="cpu") as f:
-        return f.get_tensor(key)
-
-
 def prepare_checkpoint_files(
     model_path: str, *, revision: Optional[str], load_config: LoadConfig
 ) -> Tuple[str, List[str], bool]:
@@ -190,17 +186,16 @@ def load_embedding_tensor(
     if use_safetensors:
         index_file = os.path.join(folder, SAFETENSORS_INDEX_NAME)
         if os.path.exists(index_file):
-            with open(index_file) as f:
-                weight_map = json.load(f).get("weight_map", {}) or {}
+            weight_map = read_safetensors_weight_map(index_file)
             key = _pick_embedding_key(weight_map.keys())
             if key is not None:
                 shard = os.path.join(folder, weight_map[key])
-                return key, _read_safetensors_tensor(shard, key)
+                return key, read_safetensors_tensor(shard, key)
         keys_by_file = {path: _safetensors_keys(path) for path in weight_files}
         key = _pick_embedding_key(k for keys in keys_by_file.values() for k in keys)
         if key is not None:
             shard = next(p for p, keys in keys_by_file.items() if key in keys)
-            return key, _read_safetensors_tensor(shard, key)
+            return key, read_safetensors_tensor(shard, key)
     else:
         from sglang.srt.model_loader.weight_utils import pt_weights_iterator
 

@@ -9,6 +9,7 @@ from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
     _get_float4_e2m1fn_x2_dtype,
     _get_float8_e8m0fnu_dtype,
+    wrap_e8m0_weight_loader,
 )
 from sglang.srt.hardware_backend.npu.quantization.linear_utils import (
     cache_linear_bias_fp32,
@@ -353,7 +354,9 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
                 input_size=input_size,
                 output_size=output_size,
                 params_dtype=params_dtype,
-                weight_loader=extra_weight_attrs.get("weight_loader"),
+                weight_loader=wrap_e8m0_weight_loader(
+                    extra_weight_attrs.get("weight_loader")
+                ),
                 is_checkpoint_fp8_serialized=True,
                 skip_block_quant_check=skip_block_quant_check,
             )

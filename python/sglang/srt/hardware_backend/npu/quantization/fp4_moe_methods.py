@@ -9,6 +9,9 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
+    wrap_e8m0_weight_loader,
+)
 from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUW4A8MXFP4MoEMethod,
 )
@@ -25,15 +28,6 @@ if TYPE_CHECKING:
 
 # MXFP4 group size, fixed at 32 by the msmodelslim export format.
 MXFP4_BLOCK_SIZE = 32
-
-
-def _wrap_mxfp4_scale_weight_loader(weight_loader):
-    def load_scale(param, loaded_weight, *args, **kwargs):
-        if param.dtype == torch.uint8 and loaded_weight.dtype == torch.float8_e8m0fnu:
-            loaded_weight = loaded_weight.view(torch.uint8)
-        return weight_loader(param, loaded_weight, *args, **kwargs)
-
-    return load_scale
 
 
 class NPUW4A8MXFP4FusedMoEMethod(FusedMoEMethodBase):
@@ -94,9 +88,7 @@ class NPUW4A8MXFP4FusedMoEMethod(FusedMoEMethodBase):
         scale_attrs = dict(extra_weight_attrs)
         scale_attrs["quant_method"] = FusedMoeWeightScaleSupported.BLOCK.value
         if weight_loader := scale_attrs.get("weight_loader"):
-            scale_attrs["weight_loader"] = _wrap_mxfp4_scale_weight_loader(
-                weight_loader
-            )
+            scale_attrs["weight_loader"] = wrap_e8m0_weight_loader(weight_loader)
         w13_weight_scale = torch.nn.Parameter(
             torch.zeros(
                 (

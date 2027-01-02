@@ -291,6 +291,9 @@ class DSparkMiniMaxDraftModel(DSparkDraftMixin, MiniMaxDraftBackbone):
 
     def load_weights(self, weights):
         self._drop_ctx_kv_snapshots()
+        quarot = self._dspark_quarot_config
+        if quarot is not None:
+            weights = quarot.prepare_weights(weights, self.config.vocab_size)
         params = dict(self.named_parameters())
         loaded = set()
         loaded_shards = {}
@@ -323,6 +326,11 @@ class DSparkMiniMaxDraftModel(DSparkDraftMixin, MiniMaxDraftBackbone):
             loader = getattr(param, "weight_loader", default_weight_loader)
             if shard is None:
                 loader(param, weight)
+                if quarot is not None and name == "fc.weight":
+                    # ColumnParallelLinear has selected this rank's output rows.
+                    # Fold only those rows, always after loading a fresh FC.
+                    local_fc = param.detach()
+                    local_fc.copy_(quarot.rotation.fold_fc(local_fc.cpu()))
             else:
                 loader(param, weight, shard)
                 loaded_shards.setdefault(name, set()).add(shard)

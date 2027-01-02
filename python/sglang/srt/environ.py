@@ -1539,6 +1539,8 @@ class Envs:
     # ModelSlim QuaRot target: use checkpoint-local vocab and fold Q into the FC
     # weights at load time. False preserves the existing loading behavior.
     SGLANG_NPU_GLM_DSPARK_APPLY_QUAROT_TO_DRAFT = EnvBool(False)
+    # Opt in for a MiniMax ModelSlim QuaRot target and original-coordinate BF16 draft.
+    SGLANG_NPU_MINIMAX_DSPARK_APPLY_QUAROT_TO_BF16_DRAFT = EnvBool(False)
     # Fuse a single replicated MXFP8 shared expert into MegaMoE on Ascend 950.
     SGLANG_ENABLE_NPU_MEGA_MOE_SHARED = EnvBool(False)
     SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT = EnvBool(False)
