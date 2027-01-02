@@ -99,11 +99,20 @@ def build_embeddings_request(index: int, item_count: int) -> tuple:
 
 def validate_embeddings_response(response_data: dict) -> bool:
     """Validate embeddings API response."""
+    data = response_data.get("data")
     return (
-        "data" in response_data
-        and len(response_data["data"][0]["embedding"]) == MATRYOSHKA_DIMENSIONS
-        if MATRYOSHKA_DIMENSIONS
-        else True
+        isinstance(data, list)
+        and bool(data)
+        and all(
+            isinstance(item, dict)
+            and isinstance(item.get("embedding"), list)
+            and bool(item["embedding"])
+            and (
+                MATRYOSHKA_DIMENSIONS is None
+                or len(item["embedding"]) == MATRYOSHKA_DIMENSIONS
+            )
+            for item in data
+        )
     )
 
 
