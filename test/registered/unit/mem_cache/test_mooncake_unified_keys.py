@@ -608,7 +608,10 @@ class TestMooncakeUnifiedLinker(CustomTestCase):
         if linker.load_mode == "prefetch":
             return linker.prefetch([transfer]).result(timeout=5)
         self.assertTrue(linker.load("request", [transfer]))
-        return linker.finish_layer_wise_loading(linker.start_layer_wise_loading())
+        index = linker.start_layer_wise_loading()
+        return linker.finish_layer_wise_loading(
+            index
+        ) and not linker.take_failed_load_rids(index)
 
     # Two objects per read cap staging at one page of two head groups, so a
     # two-page transfer stages twice in every direction.
@@ -751,19 +754,22 @@ class TestMooncakeUnifiedLinker(CustomTestCase):
                 )
                 layout = linker.page_staging.layout.page_layout
                 if load_mode == "prefetch":
-                    get = ("batch_get_into", layout.head_group_bytes)
+                    gets = {("batch_get_into", layout.head_group_bytes)}
                 else:
-                    get = (
-                        "batch_get_into_multi_buffer_ranges",
-                        (2 * layout.layer_bytes,),
-                    )
+                    gets = {
+                        ("batch_get_into_multi_buffer_ranges", (layout.layer_bytes,)),
+                        (
+                            "batch_get_into_multi_buffer_ranges",
+                            (2 * layout.layer_bytes,),
+                        ),
+                    }
                 self.assertEqual(
                     {
                         (name, tuple(size) if isinstance(size, list) else size)
                         for name, sizes in calls
                         for size in sizes
                     },
-                    {get, ("batch_put_from", layout.head_group_bytes)},
+                    {*gets, ("batch_put_from", layout.head_group_bytes)},
                 )
 
 

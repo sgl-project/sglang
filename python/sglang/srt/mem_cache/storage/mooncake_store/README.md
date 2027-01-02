@@ -76,7 +76,10 @@ workload.
 
 For example, `"linker_load_layer_group":[4,8,12]` on a 36-layer PP stage reads
 groups of 4, 8, 12 and 12 layers. Each stage repeats the last width as needed
-and clips the final group.
+and clips the final group. When `linker_load_layer_group` is a single integer,
+layer 0 is read in its own group by default so the forward pass can start while
+later groups transfer; set `"linker_fast_first_layer":false` (or `true` with an
+explicit list) to override.
 
 ### Staged loads
 
