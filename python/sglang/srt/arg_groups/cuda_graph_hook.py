@@ -183,6 +183,14 @@ def disable_breakable_cudagraph_if_incompatible(server_args: Any):
 
     rules = [
         (
+            "EKA-1 grouped prefill",
+            # The BF16 grouped GEMM can read its expert offsets on the host.
+            lambda: (
+                getattr(model_config_of(server_args).hf_config, "model_type", None)
+                == "eka_v1"
+            ),
+        ),
+        (
             "KDA hybrid linear attention",
             # GLM-5.3 Flash is BCG-validated; other KDA models stay off by default.
             lambda: (

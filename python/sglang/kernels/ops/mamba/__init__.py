@@ -110,6 +110,7 @@ del _mod, _fn
 
 
 # Public entry points inventoried by logical operator group (RFC #29630).
+register_op("mamba.eka_scan", KernelBackend.TRITON, spec.CUDA_ONLY)
 for _op in (
     "mamba.fused_qwen4_short_conv_state",
     "mamba.fused_qwen4_varlen_conv",
