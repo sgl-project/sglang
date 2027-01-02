@@ -18,6 +18,7 @@ from sglang.srt.constrained.torch_ops.token_filter_torch_ops import (
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(0, "base-a-test-cpu")
+register_cpu_ci(est_time=4, stage="nightly", runner_config="cpu-intel-ut")
 
 
 def _get_allowed_tokens(vocab_mask, batch_idx, max_token_id):

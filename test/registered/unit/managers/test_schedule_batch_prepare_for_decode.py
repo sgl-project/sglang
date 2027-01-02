@@ -13,6 +13,7 @@ maybe_stub_sgl_kernel()
 from sglang.srt.managers.schedule_batch import ScheduleBatch  # noqa: E402
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, stage="nightly", runner_config="cpu-intel-ut")
 
 
 def _make_req():

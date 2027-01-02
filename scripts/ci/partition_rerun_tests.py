@@ -11,8 +11,8 @@ from pathlib import Path
 PARTITION_SECONDS = 40 * 60
 # A single test estimated above this cannot finish inside the Run test step.
 STEP_TIMEOUT_SECONDS = 60 * 60
-# CPU suites whose per-commit job runs on ubuntu-latest, the only CPU pool here.
-UBUNTU_CPU_SUITES = {"base-a-test-cpu"}
+# CPU suites using the shared ubuntu-latest stage, the only CPU pool here.
+UBUNTU_CPU_SUITES = {"base-a-test-cpu", "weekly-test-cpu"}
 # rerun-test never builds sgl-kernel, so `$b200_runner` resolves to this pool.
 B200_RERUN_RUNNER = "4-gpu-b200"
 
@@ -64,6 +64,10 @@ def _registrations(path, backend):
     except (OSError, SyntaxError, ValueError):
         return None
     found = [r for r in registrations if r.backend == backend]
+    if backend == ci_register.HWBackend.CPU:
+        # A zero estimate on a dedicated runner must not invalidate Ubuntu's estimate.
+        ubuntu = [r for r in found if r.effective_suite in UBUNTU_CPU_SUITES]
+        found = ubuntu or found
     if any(not math.isfinite(r.est_time) or r.est_time <= 0 for r in found):
         return None
     return found
@@ -115,7 +119,7 @@ def estimate_seconds(command, root, mode, runs_on="", suite=""):
             if r.runner_config and labels.get(r.runner_config) == runs_on
         ]
     elif mode == "cpu":
-        matching = [r.est_time for r in found if r.effective_suite in UBUNTU_CPU_SUITES]
+        return max(r.est_time for r in found)
     else:
         # An npu or amd dispatch names the suite it runs.
         matching = [r.est_time for r in found if r.effective_suite == suite]

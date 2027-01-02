@@ -15,7 +15,11 @@ from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag
 from sglang.srt.kv_canary.storage.api import PoolKind
 from sglang.srt.kv_canary.sweep_plan_builder import build_verify_plan_radix_sweep
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
-from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cpu_ci,
+    register_cuda_ci,
+)
 from sglang.test.kv_canary.fixtures import (
     DEFAULT_DEVICE,
     add_unified_child,
@@ -28,6 +32,7 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=14, stage="extra-a", runner_config="1-gpu-small")
 register_amd_ci(est_time=30, suite="extra-a-test-1-gpu-small-amd")
+register_cpu_ci(est_time=9, stage="nightly", runner_config="cpu-intel-ut")
 
 
 class TestSelfUnitSweepPlanBuilder(CustomTestCase):

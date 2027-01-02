@@ -8,6 +8,7 @@ from sglang.test.function_call_fixtures import weather_and_search_tools
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(2, "base-a-test-cpu")
+register_cpu_ci(est_time=8, stage="nightly", runner_config="cpu-intel-ut")
 
 
 class TestHermesDetector(CustomTestCase):

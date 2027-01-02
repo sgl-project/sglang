@@ -16,6 +16,7 @@ from sglang.srt.models.mistral import Mistral3ForConditionalGeneration
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=28, suite="base-a-test-cpu")
+register_cpu_ci(est_time=26, stage="nightly", runner_config="cpu-intel-ut")
 
 NUM_LAYERS = 4
 TOKENS = 3

@@ -25,6 +25,7 @@ import sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state a
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=3, stage="weekly", runner_config="cpu")
+register_cpu_ci(est_time=9, stage="nightly", runner_config="cpu-intel-ut")
 
 
 def _config(*, num_nextn_predict_layers, num_hidden_layers=1):

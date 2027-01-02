@@ -18,6 +18,7 @@ register_xpu_ci(
     est_time=20,
     suite="extra-test-1-gpu-xpu",
 )
+register_cpu_ci(est_time=8, stage="nightly", runner_config="cpu-intel-ut")
 
 
 def _make_corpus(match_type="BFS", **kwargs):

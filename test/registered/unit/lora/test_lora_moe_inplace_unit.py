@@ -8,6 +8,7 @@ the real LoRA wrapper must disable it on the shared runner config object.
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, stage="nightly", runner_config="cpu-intel-ut")
 
 import types
 import unittest

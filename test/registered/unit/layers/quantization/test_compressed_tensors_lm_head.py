@@ -3,6 +3,7 @@
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, stage="nightly", runner_config="cpu-intel-ut")
 
 import unittest
 from unittest.mock import patch
@@ -66,10 +67,15 @@ class TestGetLmHeadScheme(CustomTestCase):
         )
 
         config = _config(["lm_head"])
-        with patch(
-            "sglang.srt.layers.quantization.compressed_tensors."
-            "compressed_tensors.CompressedTensorsConfig._check_scheme_supported",
-            return_value=True,
+        with (
+            patch(
+                "sglang.srt.layers.quantization.compressed_tensors."
+                "compressed_tensors._is_cpu",
+                False,
+            ),
+            patch.object(
+                CompressedTensorsConfig, "_check_scheme_supported", return_value=True
+            ),
         ):
             scheme = config.get_lm_head_scheme(_Head(), "language_model.lm_head")
         self.assertIsInstance(scheme, CompressedTensorsW8A8Fp8)

@@ -12,6 +12,7 @@ from sglang.test.nixl_utils import nixl_peer_layout
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, stage="nightly", runner_config="cpu-intel-ut")
 
 NUM_LAYERS = 78
 ITEM_LEN = 576

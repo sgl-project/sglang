@@ -57,6 +57,7 @@ from sglang.test.communicator_patch import COMMUNICATOR_MODULES, patch_communica
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
+register_cpu_ci(est_time=16, stage="nightly", runner_config="cpu-intel-ut")
 
 HIDDEN = 4
 

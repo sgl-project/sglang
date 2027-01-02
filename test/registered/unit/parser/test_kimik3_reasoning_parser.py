@@ -15,6 +15,7 @@ from sglang.srt.parser.reasoning_parser import KimiK3Detector
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
+register_cpu_ci(est_time=5, stage="nightly", runner_config="cpu-intel-ut")
 
 
 def _stream(detector: KimiK3Detector, chunks: list[str]) -> tuple[str, str]:

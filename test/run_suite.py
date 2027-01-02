@@ -196,6 +196,7 @@ NIGHTLY_SUITES = {
     ],
     HWBackend.CPU: [
         "nightly-test-cpu-intel",
+        "nightly-test-cpu-intel-ut",
     ],
     HWBackend.NPU: [
         "nightly-test-1-npu-a3",

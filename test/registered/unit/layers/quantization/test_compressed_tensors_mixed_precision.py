@@ -10,6 +10,7 @@ for every group. Both are config-parsing paths, so these tests run on CPU.
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=8, stage="nightly", runner_config="cpu-intel-ut")
 
 import ast
 import re
@@ -669,6 +670,10 @@ class TestNestedConfigGroupsAndW4AFP8(CustomTestCase):
                     self.assertEqual(layer.w13_weight_scale.dtype, torch.bfloat16)
 
         with (
+            patch(
+                "sglang.srt.layers.quantization.compressed_tensors.compressed_tensors._is_cpu",
+                False,
+            ),
             patch.object(
                 CompressedTensorsConfig, "_check_scheme_supported", return_value=True
             ),

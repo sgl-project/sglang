@@ -15,6 +15,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, stage="nightly", runner_config="cpu-intel-ut")
 
 # Calls that complete a TP / EP sum of a stage output in compute. A fused
 # kernel that carries the sum inside it counts as well: every MoE finalize

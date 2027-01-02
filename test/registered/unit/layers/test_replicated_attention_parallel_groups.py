@@ -12,11 +12,12 @@ from sglang.srt.layers import linear
 from sglang.srt.layers.layer_boundary.factories import layer_stack
 from sglang.srt.runtime_context import SpawnRanks, reset_context
 from sglang.srt.server_args import ServerArgs
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.parallel_groups import parallel_scope, publish, rank_size
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=20, stage="nightly", runner_config="1-gpu-small")
+register_cpu_ci(est_time=10, stage="nightly", runner_config="cpu-intel-ut")
 
 
 def build_attention(model, variant, *, width=32, head_dim=8, quant_config=None):

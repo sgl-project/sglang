@@ -9,6 +9,7 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, stage="nightly", runner_config="cpu-intel-ut")
 
 
 def _fake_mooncake_modules(fake_store_cls):

@@ -44,6 +44,7 @@ def _fresh_digests():
 
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=5, stage="nightly", runner_config="cpu-intel-ut")
 
 
 def _write(path: pathlib.Path, text: str) -> pathlib.Path:
