@@ -28,7 +28,7 @@ class HarmonyBrowserTool(Tool):
         if not self.enabled:
             print_warning_once(
                 "Native web search is not configured (set SGLANG_WEB_SEARCH_PROVIDER "
-                "or a provider API key), browsing is disabled"
+                "and any required provider key), browsing is disabled"
             )
             return
 

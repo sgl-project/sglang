@@ -2,6 +2,7 @@
 """Provider selection for SGLang's native web search backends."""
 
 from sglang.srt.entrypoints.search.base import SearchClient
+from sglang.srt.entrypoints.search.contextdev_client import ContextDevClient
 from sglang.srt.entrypoints.search.epochal_client import (
     EpochalClient,
     EpochalSearchConfig,
@@ -9,7 +10,7 @@ from sglang.srt.entrypoints.search.epochal_client import (
 from sglang.srt.entrypoints.search.exa_client import ExaClient, ExaSearchConfig
 from sglang.srt.environ import envs
 
-SUPPORTED_WEB_SEARCH_PROVIDERS = ("epochal", "exa")
+SUPPORTED_WEB_SEARCH_PROVIDERS = ("epochal", "exa", "contextdev")
 _DISABLED_WEB_SEARCH_PROVIDERS = frozenset({"", "none", "off", "disabled"})
 
 
@@ -54,6 +55,8 @@ def create_web_search_backend() -> SearchClient | None:
     provider = _selected_provider()
     if provider is None:
         return None
+    if provider == "contextdev":
+        return ContextDevClient(envs.CONTEXT_DEV_API_KEY.get())
     if provider == "exa":
         api_key = _clean(envs.EXA_API_KEY.get())
         if not api_key:

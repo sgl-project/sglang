@@ -8,6 +8,8 @@ SGLang can run **`web_search`** and **`web_fetch`** on the server, so a model ca
 
 Native web search is opt-in. Select a provider with `SGLANG_WEB_SEARCH_PROVIDER=epochal` or `SGLANG_WEB_SEARCH_PROVIDER=exa`, or set a vendor key (`EPOCHAL_API_KEY`, `EXA_API_KEY`) and SGLang selects that provider for you. With no provider and no key, a request that asks for web search is rejected and no query leaves the server. [Epochal](https://epochal.com) serves a keyless free tier that is shared and rate-limited per IP; `EPOCHAL_API_KEY` ([console.epochal.com/keys](https://console.epochal.com/keys)) raises those limits.
 
+For [Context.dev](https://docs.context.dev/search/web), set both `SGLANG_WEB_SEARCH_PROVIDER=contextdev` and `CONTEXT_DEV_API_KEY` on the server. The key alone never selects this backend. Queries and requested page URLs go to Context.dev. Search uses result descriptions, not paid highlights, and ignores location hints. Fetch requests fresh main-content Markdown. [Pricing](https://docs.context.dev/account/credits): 1 credit per 10 web results (+1 with highlights) and 1 per standard scrape. Each tool call makes a separate request, with no automatic retries or API redirects.
+
 ## Launch server
 
 Set `--tool-call-parser` to match your model (see [Tool Parser](/docs/advanced_features/tool_parser)):
@@ -122,10 +124,11 @@ for block in message.content:
 
 | Environment variable | Default | Description |
 | --- | --- | --- |
-| `SGLANG_WEB_SEARCH_PROVIDER` | unset (disabled) | `epochal` or `exa`; `none` (or `off` / `disabled`) keeps web search off even when a vendor key is set. |
+| `SGLANG_WEB_SEARCH_PROVIDER` | unset (disabled) | `epochal`, `exa` or `contextdev`; `none` (or `off` / `disabled`) keeps web search off even when a vendor key is set. |
+| `CONTEXT_DEV_API_KEY` | unset | Required for `contextdev`. Does not enable web search on its own. |
 | `EPOCHAL_API_KEY` | unset | Epochal API key ([console.epochal.com/keys](https://console.epochal.com/keys)). Selects Epochal when no provider is named; optional once it is. |
 | `EXA_API_KEY` | unset | Exa API key. Selects Exa when no provider is named; required for `SGLANG_WEB_SEARCH_PROVIDER=exa`. |
-| `SGLANG_WEB_SEARCH_NUM_RESULTS` | `10` | Results per query. Epochal accepts 1–20 and Exa accepts 1–100. |
+| `SGLANG_WEB_SEARCH_NUM_RESULTS` | `10` | Results per query. Epochal accepts 1–20. Exa and Context.dev accept 1–100. |
 | `SGLANG_WEB_SEARCH_MAX_CALLS` | `8` | Web calls per request, excluding the Harmony browser. |
 
 ## Limitations
