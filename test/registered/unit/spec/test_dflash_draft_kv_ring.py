@@ -83,6 +83,11 @@ class TestResolveDraftKVRing(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1"):
             self._resolve(args, draft_cfg=draft_cfg)
 
+    def test_flashinfer_mla_draft_is_rejected(self):
+        args = _args(speculative_draft_attention_backend="flashinfer", dcp_size=1)
+        with _switch(), patch.object(current_platform, "is_cuda", return_value=True):
+            self._assert_rejected(args)
+
     def test_on_for_a_sliding_mla_draft(self):
         for backend in ("cutedsl_mla", "trtllm_mla"):
             with self.subTest(backend=backend), _switch():
@@ -108,7 +113,7 @@ class TestResolveDraftKVRing(CustomTestCase):
                 disaggregation_decode_host_receive_threshold=0.5,
             ),
             "unified": _args(enable_unified_memory=True),
-            "flashinfer": _args(speculative_draft_attention_backend="flashinfer"),
+            "triton": _args(speculative_draft_attention_backend="triton"),
         }
         for name, args in cases.items():
             with self.subTest(name), _switch():
@@ -148,6 +153,22 @@ class TestResolveMHADraftKVRing(CustomTestCase):
             "trtllm_mha 128-token pages": _mha_args(page_size=128),
             "fa3": _mha_args(speculative_draft_attention_backend="fa3", page_size=256),
             "fa4": _mha_args(speculative_draft_attention_backend="fa4", page_size=256),
+            "flashinfer 1-token pages": _mha_args(
+                speculative_draft_attention_backend="flashinfer", page_size=1
+            ),
+            "flashinfer 256-token pages": _mha_args(
+                speculative_draft_attention_backend="flashinfer", page_size=256
+            ),
+            "flashinfer prefill over nixl": _mha_args(
+                speculative_draft_attention_backend="flashinfer",
+                disaggregation_mode="prefill",
+                disaggregation_transfer_backend="nixl",
+            ),
+            "flashinfer decode over mooncake": _mha_args(
+                speculative_draft_attention_backend="flashinfer",
+                disaggregation_mode="decode",
+                disaggregation_transfer_backend="mooncake",
+            ),
             "fa3 prefill over nixl": _mha_args(
                 speculative_draft_attention_backend="fa3",
                 disaggregation_mode="prefill",
@@ -391,10 +412,10 @@ PAGE = 64
 MHA_WINDOW_LEFT = 2047
 
 
-def _paged_ring(req_to_token_rows=4, block=BLOCK):
+def _paged_ring(req_to_token_rows=4, block=BLOCK, page_size=PAGE):
     return DFlashDraftKVRing(
         rows_per_req=draft_kv_ring_paged_rows_per_req(
-            window_left=MHA_WINDOW_LEFT, block_size=block, page_size=PAGE
+            window_left=MHA_WINDOW_LEFT, block_size=block, page_size=page_size
         ),
         dcp_size=1,
         req_to_token_rows=req_to_token_rows,
@@ -402,11 +423,38 @@ def _paged_ring(req_to_token_rows=4, block=BLOCK):
         window_left=MHA_WINDOW_LEFT,
         dcp_rank=0,
         pool=_NO_MEM_POOL,
-        page_size=PAGE,
+        page_size=page_size,
     )
 
 
 class TestPagedDraftKVRing(CustomTestCase):
+    def test_pack_kv_indices_matches_locs(self):
+        reqs = torch.tensor([0, 1, 2, 3, 5])
+        floors = torch.tensor([0, 0, 500, 1200, 300], dtype=torch.int32)
+        lengths = torch.tensor([10, 64, 500, 8195, 2900], dtype=torch.int32)
+        for page in (1, 64):
+            with self.subTest(page=page):
+                ring = _paged_ring(req_to_token_rows=8, block=16, page_size=page)
+                ring.min_pos[reqs] = floors
+                relative = ring.relative_seq_lens(reqs, lengths)
+                self.assertEqual(relative[2].item(), 0)
+                window = relative.clamp(max=MHA_WINDOW_LEFT)
+                starts = relative - window
+                indptr = torch.zeros(len(reqs) + 1, dtype=torch.int32)
+                indptr[1:] = (window + 16).cumsum(0)
+                out = torch.full((int(indptr[-1]),), -1, dtype=torch.int32)
+                ring.pack_kv_indices(
+                    req_pool_indices=reqs, indptr=indptr, out=out, kv_start_idx=starts
+                )
+                for i, req in enumerate(reqs):
+                    got = out[indptr[i] : indptr[i + 1]].long()
+                    positions = torch.arange(got.numel()) + floors[i] + starts[i]
+                    torch.testing.assert_close(
+                        got, ring.locs(req.expand_as(positions), positions)
+                    )
+                    self.assertEqual(got.unique().numel(), got.numel())
+                    self.assertTrue((got >= ring.sink_rows).all())
+
     def test_geometry_is_whole_pages(self):
         for block in (1, 8, 16):
             rows = draft_kv_ring_paged_rows_per_req(
