@@ -665,9 +665,11 @@ def _read_headers(
     headers, file_of = {}, {}
     for source in sources:
         for file in source.weight_files:
-            tensors = read_safetensors_meta_tensors(file).items()
+            tensors = (
+                (source.source.prefix + name, tensor)
+                for name, tensor in read_safetensors_meta_tensors(file).items()
+            )
             for name, tensor in _rename_mxfp8_scales(model=model, weights=tensors):
-                name = source.source.prefix + name
                 if name in headers:
                     # Both would be read, and the last write would win.
                     raise ValueError(f"{name} is in {file_of[name]} and in {file}")

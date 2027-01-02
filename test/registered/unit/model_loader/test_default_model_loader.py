@@ -464,6 +464,36 @@ class TestDefaultModelLoader(CustomTestCase):
         files = {"a": tensors, "b": {"proj.weight": torch.zeros(2, 4)}}
         with self.assertRaisesRegex(ValueError, "proj.weight is in .*a.* and .*b"):
             self._load_small(Model, files, layout=True)
+        # Prefixed MXFP8 sources rename weight_scale after applying the prefix,
+        # and a corrupt shard header is rejected rather than silently skipped.
+        with tempfile.TemporaryDirectory() as path:
+            prefixed = os.path.join(path, "prefixed.safetensors")
+            save_file(
+                {
+                    "weight": tensors["proj.weight"],
+                    "weight_scale": tensors["proj.weight_scale"],
+                },
+                prefixed,
+            )
+            source = DefaultModelLoader.ResolvedSource(
+                source=DefaultModelLoader.Source(path, None, prefix="proj."),
+                hf_folder=path,
+                weight_files=(prefixed,),
+                use_safetensors=True,
+            )
+            headers, _ = loader_mod._read_headers(model=Model(), sources=(source,))
+            self.assertIn("proj.weight_scale_inv", headers)
+            bad = os.path.join(path, "bad.safetensors")
+            with open(bad, "wb"):
+                pass
+            bad_source = DefaultModelLoader.ResolvedSource(
+                source=DefaultModelLoader.Source(path, None),
+                hf_folder=path,
+                weight_files=(bad,),
+                use_safetensors=True,
+            )
+            with self.assertRaisesRegex(ValueError, "Invalid safetensors header"):
+                loader_mod._read_headers(model=Model(), sources=(bad_source,))
 
     def test_only_the_header_of_a_file_without_needed_tensors_is_read(self):
         class Model(nn.Module):

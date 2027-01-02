@@ -306,16 +306,25 @@ _SAFETENSORS_DTYPES = {
 }
 
 
-def _read_safetensors_header(path: str) -> Dict[str, dict]:
+def _read_safetensors_header(path: str, *, strict: bool = False) -> Dict[str, dict]:
     """The tensor entries of a safetensors header, by name."""
     with open(path, "rb") as f:
         header_len_bytes = f.read(8)
         if len(header_len_bytes) < 8:
+            if strict:
+                raise ValueError(f"Invalid safetensors header in {path}")
             return {}
         (header_len,) = struct.unpack("<Q", header_len_bytes)
         if header_len <= 0 or header_len > 100 * 1024 * 1024:
+            if strict:
+                raise ValueError(f"Invalid safetensors header in {path}")
             return {}
-        header = json.loads(f.read(header_len))
+        header_bytes = f.read(header_len)
+        if len(header_bytes) < header_len:
+            if strict:
+                raise ValueError(f"Truncated safetensors header in {path}")
+            return {}
+        header = json.loads(header_bytes)
     header.pop("__metadata__", None)
     return header
 
@@ -324,13 +333,22 @@ def _read_safetensors_header_keys(path: str) -> Set[str]:
     return set(_read_safetensors_header(path))
 
 
+def _meta_tensor_from_safetensors(entry: dict) -> torch.Tensor:
+    dtype_name = entry["dtype"]
+    shape = list(entry["shape"])
+    if dtype_name == "F4" and hasattr(torch, "float4_e2m1fn_x2"):
+        if not shape or shape[-1] % 2:
+            raise ValueError(f"Invalid packed F4 shape {tuple(shape)}")
+        shape[-1] //= 2
+        return torch.empty(shape, dtype=torch.float4_e2m1fn_x2, device="meta")
+    return torch.empty(shape, dtype=_SAFETENSORS_DTYPES[dtype_name], device="meta")
+
+
 def read_safetensors_meta_tensors(path: str) -> Dict[str, torch.Tensor]:
     """A meta tensor with the dtype and shape of each tensor in the file."""
     return {
-        name: torch.empty(
-            entry["shape"], dtype=_SAFETENSORS_DTYPES[entry["dtype"]], device="meta"
-        )
-        for name, entry in _read_safetensors_header(path).items()
+        name: _meta_tensor_from_safetensors(entry)
+        for name, entry in _read_safetensors_header(path, strict=True).items()
     }
 
 
@@ -1541,26 +1559,28 @@ def safetensors_weights_iterator(
             sorted(hf_weights_files), num_threads=prefetch_num_threads
         )
 
-    for st_file in tqdm(
-        hf_weights_files,
-        desc="Loading safetensors checkpoint shards",
-        disable=not enable_tqdm,
-        bar_format=BAR_FORMAT,
-        position=tqdm._get_free_pos(),
-    ):
-        if disable_mmap:
-            with open(st_file, "rb") as f:
-                result = safetensors.torch.load(f.read())
-                for name in sorted(result.keys()):
-                    yield name, result[name]
-        else:
-            with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
-                for name in f.keys():
-                    yield name, f.get_tensor(name)
-        if drop_cache_after_load:
-            _drop_file_cache_after_load(st_file)
-    if prefetch_handle is not None:
-        prefetch_handle.stop()
+    try:
+        for st_file in tqdm(
+            hf_weights_files,
+            desc="Loading safetensors checkpoint shards",
+            disable=not enable_tqdm,
+            bar_format=BAR_FORMAT,
+            position=tqdm._get_free_pos(),
+        ):
+            if disable_mmap:
+                with open(st_file, "rb") as f:
+                    result = safetensors.torch.load(f.read())
+                    for name in sorted(result.keys()):
+                        yield name, result[name]
+            else:
+                with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
+                    for name in f.keys():
+                        yield name, f.get_tensor(name)
+            if drop_cache_after_load:
+                _drop_file_cache_after_load(st_file)
+    finally:
+        if prefetch_handle is not None:
+            prefetch_handle.stop()
 
 
 def get_pp_stage_load_group() -> LoadGroup:
@@ -1808,57 +1828,59 @@ def buffered_multi_thread_safetensors_weights_iterator(
     # Sliding window: max_workers loading + 1 prefetched.
     buffer_size = max_workers + 1
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        file_iter = iter(hf_weights_files)
-        pending: collections.deque = collections.deque()
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            file_iter = iter(hf_weights_files)
+            pending: collections.deque = collections.deque()
 
-        next_file = next(file_iter, None)
-        inflight_bytes = 0
+            next_file = next(file_iter, None)
+            inflight_bytes = 0
 
-        def fill_window():
-            nonlocal next_file, inflight_bytes
-            while next_file is not None and len(pending) < buffer_size:
-                size = os.path.getsize(next_file)
-                if (
-                    max_inflight_bytes is not None
-                    and pending
-                    and inflight_bytes + size > max_inflight_bytes
-                ):
-                    break
-                pending.append(
-                    (next_file, size, executor.submit(_load_file, next_file))
-                )
-                inflight_bytes += size
-                next_file = next(file_iter, None)
+            def fill_window():
+                nonlocal next_file, inflight_bytes
+                while next_file is not None and len(pending) < buffer_size:
+                    size = os.path.getsize(next_file)
+                    if (
+                        max_inflight_bytes is not None
+                        and pending
+                        and inflight_bytes + size > max_inflight_bytes
+                    ):
+                        break
+                    pending.append(
+                        (next_file, size, executor.submit(_load_file, next_file))
+                    )
+                    inflight_bytes += size
+                    next_file = next(file_iter, None)
 
-        fill_window()
+            fill_window()
 
-        with tqdm(
-            total=len(hf_weights_files),
-            desc="Multi-thread loading shards",
-            disable=not enable_tqdm,
-            bar_format=BAR_FORMAT,
-            position=tqdm._get_free_pos(),
-        ) as pbar:
-            while pending:
-                st_file, size, future = pending.popleft()
-                state_dict = future.result()
-                del future  # let GC reclaim the Future's internal result
+            with tqdm(
+                total=len(hf_weights_files),
+                desc="Multi-thread loading shards",
+                disable=not enable_tqdm,
+                bar_format=BAR_FORMAT,
+                position=tqdm._get_free_pos(),
+            ) as pbar:
+                while pending:
+                    st_file, size, future = pending.popleft()
+                    state_dict = future.result()
+                    del future  # let GC reclaim the Future's internal result
 
-                # Replenish the window.
-                inflight_bytes -= size
-                fill_window()
+                    # Replenish the window.
+                    inflight_bytes -= size
+                    fill_window()
 
-                for name in sorted(state_dict.keys()):
-                    yield name, state_dict[name]
-                del state_dict
-                if drop_cache_after_load:
-                    # DONTNEED reduces page-cache pressure after copying weights,
-                    # but later mmap-backed tensor access may fault pages again.
-                    _drop_file_cache_after_load(st_file)
-                pbar.update(1)
-    if prefetch_handle is not None:
-        prefetch_handle.stop()
+                    for name in sorted(state_dict.keys()):
+                        yield name, state_dict[name]
+                    del state_dict
+                    if drop_cache_after_load:
+                        # DONTNEED reduces page-cache pressure after copying weights,
+                        # but later mmap-backed tensor access may fault pages again.
+                        _drop_file_cache_after_load(st_file)
+                    pbar.update(1)
+    finally:
+        if prefetch_handle is not None:
+            prefetch_handle.stop()
 
 
 def _load_pt_file(bin_file: str) -> dict:
