@@ -239,12 +239,15 @@ from sglang.srt.models.deepseek_v41_vit import Aligner, ViT
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     GPU_PLAN_KEY,
     PACKED_PATCHES_KEY,
-    image_token_types,
     materialize_image_gpu,
     num_image_tokens,
     unpack_patches,
 )
-from sglang.srt.multimodal.mm_utils import get_dp_encoder_lb_assignment
+from sglang.srt.multimodal.mm_utils import (
+    finalize_dp_encoder_item_pins,
+    plan_dp_encoder_item_assignment,
+)
+from sglang.srt.multimodal.transport.cuda_ipc import DP_ENCODER_RANK_KEY
 from sglang.srt.runtime_context import (
     get_device,
     get_exec,
@@ -664,19 +667,20 @@ def _fused_rmsnorm_fp8_quant(hidden_states, weight, eps, e8m0: bool = False):
 
 
 def make_hc_mixing_params(
-    hc_mult: int, hidden_size: int
+    hc_mult: int, hidden_size: int, *, identity: bool = False
 ) -> Tuple[
     nn.Parameter, nn.Parameter, nn.Parameter, nn.Parameter, nn.Parameter, nn.Parameter
 ]:
-    mix_hc = (2 + hc_mult) * hc_mult
+    mix_hc = 2 * hc_mult if identity else (2 + hc_mult) * hc_mult
+    scales = 2 if identity else 3
     hc_dim = hc_mult * hidden_size
     return (
         nn.Parameter(torch.empty(mix_hc, hc_dim, dtype=torch.float32)),
         nn.Parameter(torch.empty(mix_hc, hc_dim, dtype=torch.float32)),
         nn.Parameter(torch.empty(mix_hc, dtype=torch.float32)),
         nn.Parameter(torch.empty(mix_hc, dtype=torch.float32)),
-        nn.Parameter(torch.empty(3, dtype=torch.float32)),
-        nn.Parameter(torch.empty(3, dtype=torch.float32)),
+        nn.Parameter(torch.empty(scales, dtype=torch.float32)),
+        nn.Parameter(torch.empty(scales, dtype=torch.float32)),
     )
 
 
@@ -3487,6 +3491,10 @@ class MQALayer(MqaAttentionBase):
 
 
 class DeepseekV4DecoderLayerBase(nn.Module):
+    # The stage declarations of this layer class; DeepseekV4Model reads the
+    # config-only form from the class it builds.
+    stage_builder = staticmethod(hc_boundary.stages)
+
     def __init__(
         self,
         config: DeepSeekV4Config,
@@ -3537,23 +3545,15 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             )
             else None
         )
-        self.mlp = deepseek_v2.DeepseekV2MoE(
+        self.mlp = self._build_mlp(
             config=config,
-            quant_config=moe_quant_config_override or quant_config,
+            quant_config=quant_config,
+            moe_quant_config_override=moe_quant_config_override,
             prefix=add_prefix("mlp", prefix),
-            layer_id=self.layer_id,
-            alt_stream=moe_alt_stream,
-            routed_quant_stream=moe_routed_quant_stream,
+            moe_alt_stream=moe_alt_stream,
+            moe_routed_quant_stream=moe_routed_quant_stream,
             is_nextn=is_nextn,
-            is_deepseek_v4=True,
-            vl_correction_bias=config.model_type == "deepseek_v41"
-            and config.vision_n_layers > 0
-            and not getattr(config, "language_model_only", False),
         )
-
-        if _use_aiter:
-            # V4.1 runs its FP4 routed experts on MXFP8 activations
-            self.mlp.experts.fp8_activations = config.model_type == "deepseek_v41"
 
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
@@ -3570,7 +3570,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             self.hc_ffn_base,
             self.hc_attn_scale,
             self.hc_ffn_scale,
-        ) = make_hc_mixing_params(hc_mult, config.hidden_size)
+        ) = self._make_hc_mixing_params(hc_mult=hc_mult, hidden_size=config.hidden_size)
         self.rms_norm_eps = config.rms_norm_eps
         self.dsa_enable_prefill_cp = is_dsa_enable_prefill_cp()
         self.use_fused_mhc_post_pre = _use_fused_mhc_post_pre()
@@ -3626,6 +3626,37 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             alt_streams=alt_streams,
             compress_ratio_override=compress_ratio_override,
         )
+
+    def _build_mlp(
+        self,
+        *,
+        config: DeepSeekV4Config,
+        quant_config: Optional[QuantizationConfig],
+        moe_quant_config_override: Optional[QuantizationConfig],
+        prefix: str,
+        moe_alt_stream: Optional[torch.cuda.Stream],
+        moe_routed_quant_stream: Optional[torch.cuda.Stream],
+        is_nextn: bool,
+    ) -> nn.Module:
+        mlp = deepseek_v2.DeepseekV2MoE(
+            config=config,
+            quant_config=moe_quant_config_override or quant_config,
+            prefix=prefix,
+            layer_id=self.layer_id,
+            alt_stream=moe_alt_stream,
+            routed_quant_stream=moe_routed_quant_stream,
+            is_nextn=is_nextn,
+            is_deepseek_v4=True,
+            vl_correction_bias=config.model_type == "deepseek_v41"
+            and config.vision_n_layers > 0
+            and not getattr(config, "language_model_only", False),
+        )
+        if _use_aiter:
+            # V4.1 runs its FP4 routed experts on MXFP8 activations
+            mlp.experts.fp8_activations = config.model_type == "deepseek_v41"
+        return mlp
+
+    _make_hc_mixing_params = staticmethod(make_hc_mixing_params)
 
     def _init_hyper_connections(self) -> None:
         """(Re)bind the two hyper-connections to the current mixing weights."""
@@ -3688,6 +3719,19 @@ class DeepseekV4DecoderLayerBase(nn.Module):
                 # row count.
                 self._hc_attn_bf16_parts = split_bf16_hc_weight(self.hc_attn_fn.data)
                 self._hc_ffn_bf16_parts = split_bf16_hc_weight(self.hc_ffn_fn.data)
+                if get_platform().is_sm90:
+                    from sglang.kernels.ops.layernorm.mhc_mix_sinkhorn_sm103 import (
+                        pack_hc_weight_sm103,
+                    )
+
+                    self._hc_attn_sm103_packed = pack_hc_weight_sm103(
+                        self._hc_attn_bf16_parts[0],
+                        self._hc_attn_bf16_parts[1],
+                    )
+                    self._hc_ffn_sm103_packed = pack_hc_weight_sm103(
+                        self._hc_ffn_bf16_parts[0],
+                        self._hc_ffn_bf16_parts[1],
+                    )
             else:
                 from sglang.kernels.ops.layernorm.mhc import split_tf32_hc_weight
                 from sglang.srt.layers.deep_gemm_wrapper.configurer import (
@@ -4000,7 +4044,7 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
         super().__init__(*args, **kwargs)
         self.self_attn.wo_b.reduce_results = False
         self.mlp.reduce_results = False
-        declarations = hc_boundary.stages(self.config, self.layer_id, layer=self)
+        declarations = self.stage_builder(self.config, self.layer_id, layer=self)
         self.attn_boundary, self.ffn_boundary = append_stages(
             (declarations[0], self.input_layernorm),
             (declarations[1], self.post_attention_layernorm),
@@ -4015,6 +4059,18 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
             forward_batch=forward_batch,
             x_quant=quantized,
             defer_all_reduce=True,
+        )
+
+    def _run_boundary_ffn(self, hidden_states, forward_batch):
+        transport = self.ffn_boundary.transport_context(forward_batch)
+        return self.mlp(
+            hidden_states,
+            forward_batch,
+            input_ids=transport.input_ids,
+            input_ids_global=transport.input_ids_global,
+            skip_shared_experts=transport.do_shared_local,
+            return_moe_output=transport.return_moe_output,
+            leave_output_sum=True,
         )
 
     def _bind_attention_transport(
@@ -4058,17 +4114,8 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
         hidden_states = self.ffn_boundary.prepare(
             hidden_states, forward_batch, read_context=call
         )
-        transport = self.ffn_boundary.transport_context(forward_batch)
         with self.ffn_boundary.exit(forward_batch) as output:
-            hidden_states = self.mlp(
-                hidden_states,
-                forward_batch,
-                input_ids=transport.input_ids,
-                input_ids_global=transport.input_ids_global,
-                skip_shared_experts=transport.do_shared_local,
-                return_moe_output=transport.return_moe_output,
-                leave_output_sum=True,
-            )
+            hidden_states = self._run_boundary_ffn(hidden_states, forward_batch)
             return output.finish(hidden_states)
 
     @functools.cached_property
@@ -4195,6 +4242,7 @@ class DeepseekV4Model(nn.Module):
     decoder_replay_tail: Optional[DecoderReplayTail] = None
     lora_bounded_replay = False
     engram_kv_stream = None
+    decoder_layer_cls = DeepseekV4DecoderLayer
 
     def __init__(
         self,
@@ -4263,7 +4311,7 @@ class DeepseekV4Model(nn.Module):
         self.engram_layout = EngramLayout.from_config(config)
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
-            lambda idx, prefix: DeepseekV4DecoderLayer(
+            lambda idx, prefix: self.decoder_layer_cls(
                 config=config,
                 layer_id=idx,
                 quant_config=quant_config,
@@ -4275,7 +4323,7 @@ class DeepseekV4Model(nn.Module):
             ),
             prefix=add_prefix("layers", prefix),
             final_read=hc_boundary.FinalRead() if _is_cuda else None,
-            stage_facts=functools.partial(hc_boundary.stages, config)
+            stage_facts=functools.partial(self.decoder_layer_cls.stage_builder, config)
             if _is_cuda
             else None,
         )
@@ -5237,10 +5285,76 @@ def _v41_vision_a2a_supported() -> bool:
     )
 
 
+def _encode_dsv41_image_features(
+    model, item, device: torch.device, dtype: torch.dtype
+) -> torch.Tensor:
+    item.reconstruct(device.index)
+    h, w = int(item.n_vit_h), int(item.n_vit_w)
+    feature = item.feature
+    if isinstance(feature, torch.Tensor):
+        pixels = (
+            feature
+            if feature.device == device
+            else feature.to(device, non_blocking=True)
+        )
+    else:
+        pixels = torch.as_tensor(feature, device=device)
+    plan = item.model_specific_data.get(GPU_PLAN_KEY)
+    if plan is not None:
+        patches = materialize_image_gpu(pixels, plan).to(dtype)
+    elif item.model_specific_data.get(PACKED_PATCHES_KEY):
+        patches = unpack_patches(pixels, dtype)
+    else:
+        patches = pixels.to(dtype)
+    return model.aligner(model.vision(patches, h, w), h, w).to(dtype)
+
+
+def _build_dsv41_image_span(
+    features: torch.Tensor,
+    lh: int,
+    lw: int,
+    image_start: torch.Tensor,
+    image_newline: torch.Tensor,
+    image_end: torch.Tensor,
+) -> torch.Tensor:
+    """Assemble [IMAGE_START] + ([IMAGE]*lw + [IMAGE_NEW_LINE])*lh + [IMAGE_END] without host sync."""
+    hidden_size = image_start.shape[0]
+    dtype = image_start.dtype
+    span = torch.empty(
+        (num_image_tokens(lh, lw), hidden_size),
+        device=image_start.device,
+        dtype=dtype,
+    )
+    span[0] = image_start
+    body = span[1:-1].view(lh, lw + 1, hidden_size)
+    body[:, :lw, :] = features.to(dtype).view(lh, lw, hidden_size)
+    body[:, lw, :] = image_newline
+    span[-1] = image_end
+    return span
+
+
+def _broadcast_dsv41_image_span(model, item, owner: int) -> torch.Tensor:
+    """Encode a pinned single image on its owner rank and broadcast its aligner features."""
+    parallel = get_parallel()
+    device, dtype = model.image_start.device, model.image_start.dtype
+    r = model.config.vision_downsample_ratio
+    lh = (int(item.n_vit_h) + r - 1) // r
+    lw = (int(item.n_vit_w) + r - 1) // r
+    if parallel.attn_tp_rank == owner:
+        feat = _encode_dsv41_image_features(model, item, device, dtype).contiguous()
+    else:
+        feat = model.image_start.new_empty((lh * lw, model.config.hidden_size))
+    parallel.attn_tp_group.broadcast(feat, src=owner)
+    return _build_dsv41_image_span(
+        feat, lh, lw, model.image_start, model.image_newline, model.image_end
+    )
+
+
 class DeepseekV4ForCausalLM(
     nn.Module, LanguageModelInputPreparation, CPBoundedTailLogits
 ):
     supports_cuda_vmm_feature_transport = True
+    model_cls = DeepseekV4Model
     vision_weight_prefixes = (
         "vision.",
         "aligner.",
@@ -5318,7 +5432,7 @@ class DeepseekV4ForCausalLM(
         self.use_data_parallel = (
             self.vision is not None and get_mm().mm_enable_dp_encoder
         )
-        self.model = DeepseekV4Model(
+        self.model = self.model_cls(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
         self.pp_group = get_parallel().pp_group
@@ -5434,70 +5548,102 @@ class DeepseekV4ForCausalLM(
     def get_image_feature(self, items):
         """Return complete spans for the shared MM cache and chunk scheduler."""
         require_vision_tower(self.vision, type(self).__name__)
-        # Attention TP ranks see the same items, so all of them enter the all-gather.
-        if (
-            self.use_data_parallel
-            and len(items) > 1
-            and get_parallel().attn_tp_size > 1
-        ):
-            return self._get_image_feature_dp(items)
+        if not items:
+            return []
+        # attention TP ranks see the same items, so all of them enter the collective;
+        # a single unpinned item stays local to avoid broadcast overhead, while a
+        # single item already pinned to an owner rank (deferred IPC/VMM re-encode
+        # after cache eviction or chunked prefill) broadcasts directly from its owner
+        if self.use_data_parallel and get_parallel().attn_tp_size > 1:
+            if len(items) == 1:
+                owner = items[0].model_specific_data.get(DP_ENCODER_RANK_KEY)
+                if owner is not None:
+                    return [_broadcast_dsv41_image_span(self, items[0], owner)]
+            else:
+                return self._get_image_feature_dp(items)
         return self._encode_spans(items)
 
     def _get_image_feature_dp(self, items):
         parallel = get_parallel()
+        device, dtype = self.image_start.device, self.image_start.dtype
         r = self.config.vision_downsample_ratio
+        hidden_size = self.config.hidden_size
         grids = [(int(item.n_vit_h), int(item.n_vit_w)) for item in items]
-        lengths = [
-            num_image_tokens((h + r - 1) // r, (w + r - 1) // r) for h, w in grids
-        ]
-        order, counts, _ = get_dp_encoder_lb_assignment(
-            sizes=[h * w for h, w in grids], num_gpus=parallel.attn_tp_size
+        llm_grids = [((h + r - 1) // r, (w + r - 1) // r) for h, w in grids]
+        feat_lengths = [lh * lw for lh, lw in llm_grids]
+
+        lb_assignment, to_pin = plan_dp_encoder_item_assignment(
+            items,
+            [h * w for h, w in grids],
+            parallel.attn_tp_size,
         )
+        order, counts, _ = lb_assignment
         bounds = [0, *itertools.accumulate(counts)]
         shards = [order[a:b] for a, b in itertools.pairwise(bounds)]
-        capacity = max(sum(lengths[i] for i in shard) for shard in shards)
-        local = self.image_start.new_empty((capacity, self.config.hidden_size))
-        row = 0
-        for span in self._encode_spans(
-            [items[i] for i in shards[parallel.attn_tp_rank]]
+        local_features = [
+            _encode_dsv41_image_features(self, items[i], device, dtype)
+            for i in shards[parallel.attn_tp_rank]
+        ]
+
+        # gather aligner features (smaller than full spans) and assemble exact-owned spans locally
+        capacity = max(sum(feat_lengths[i] for i in shard) for shard in shards)
+        if (
+            len(local_features) == 1
+            and local_features[0].shape[0] == capacity
+            and local_features[0].is_contiguous()
         ):
-            local[row : row + len(span)] = span
-            row += len(span)
+            local = local_features[0]
+        else:
+            local = self.image_start.new_empty((capacity, hidden_size))
+            row = 0
+            for feat in local_features:
+                n = feat.shape[0]
+                local[row : row + n].copy_(feat)
+                row += n
+        # release per-image tensors before all_gather allocates the gathered buffer
+        local_features.clear()
         gathered = parallel.attn_tp_group.all_gather(local, dim=0)
-        # The embedding cache clones what it keeps, so views are enough here.
+        del local
+        finalize_dp_encoder_item_pins(
+            items, to_pin, lb_assignment, local_rank=parallel.attn_tp_rank
+        )
+
+        # each span owns its own storage so gathered is freed on return and
+        # embedding_cache never clones or pins the full batch buffer
         spans = [None] * len(items)
         for owner, shard in enumerate(shards):
             row = owner * capacity
             for i in shard:
-                spans[i] = gathered[row : row + lengths[i]]
-                row += lengths[i]
+                n = feat_lengths[i]
+                lh, lw = llm_grids[i]
+                spans[i] = _build_dsv41_image_span(
+                    gathered[row : row + n],
+                    lh,
+                    lw,
+                    self.image_start,
+                    self.image_newline,
+                    self.image_end,
+                )
+                row += n
         return spans
 
     def _encode_spans(self, items):
-        spans = []
         device, dtype = self.image_start.device, self.image_start.dtype
+        r = self.config.vision_downsample_ratio
+        spans = []
         for item in items:
-            item.reconstruct(device.index)
             h, w = int(item.n_vit_h), int(item.n_vit_w)
-            pixels = torch.as_tensor(item.feature, device=device)
-            plan = item.model_specific_data.get(GPU_PLAN_KEY)
-            if plan is not None:
-                patches = materialize_image_gpu(pixels, plan).to(dtype)
-            elif item.model_specific_data.get(PACKED_PATCHES_KEY):
-                patches = unpack_patches(pixels, dtype)
-            else:
-                patches = pixels.to(dtype)
-            features = self.aligner(self.vision(patches, h, w), h, w)
-            r = self.config.vision_downsample_ratio
-            types = image_token_types((h + r - 1) // r, (w + r - 1) // r).to(device)
-            span = torch.empty(
-                (len(types), self.config.hidden_size), device=device, dtype=dtype
+            features = _encode_dsv41_image_features(self, item, device, dtype)
+            spans.append(
+                _build_dsv41_image_span(
+                    features,
+                    (h + r - 1) // r,
+                    (w + r - 1) // r,
+                    self.image_start,
+                    self.image_newline,
+                    self.image_end,
+                )
             )
-            span[types == 0] = self.image_start
-            span[types == 1] = features.to(dtype)
-            span[types == 2] = self.image_newline
-            span[types == 3] = self.image_end
-            spans.append(span)
         return spans
 
     def _prepare_mm_embeddings(self, input_ids, forward_batch):
@@ -5836,7 +5982,9 @@ class DeepseekV4ForCausalLM(
 
         # The only deployments whose fused-collective gates can fire; registration
         # must happen eagerly here, before graph capture.
-        if get_platform().is_blackwell and mhc.fused_mhc_tp_ok(get_parallel().tp_size):
+        if (
+            get_platform().is_blackwell or get_platform().is_sm90
+        ) and mhc.fused_mhc_tp_ok(get_parallel().tp_size):
             from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
                 register_fused_all_reduce_comm,
             )

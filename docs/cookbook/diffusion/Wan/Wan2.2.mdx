@@ -114,6 +114,21 @@ The command builder also exposes single- and multi-GPU recipes for **RTX PRO 600
 | RTX 4090 (24 GB) | 1 / 2 / 4 | `1×1×1` / `1×2×1` / `1×4×1` | 1–2 GPUs: `--performance-mode memory --layerwise-offload-components dit,text_encoder`; 4 GPUs: `--performance-mode memory --layerwise-offload-components text_encoder` | At 4 GPUs (`TP=4`), one active 7 GiB expert stays whole on GPU while UMT5 streams; **Resident** is also selectable for 480p or Online FP8 (720p/81f activations are tight on 24 GB). Default attention: `FlashAttention`. |
 | RTX 4090 (24 GB) | 8 | `1×8×1` | `--performance-mode speed` | `TP=8` shards A14B + UMT5 to ~8.9 GiB/GPU, leaving ~15 GiB per card for 720p activations. |
 
+### 3.4 Fixed-tile BF16 projections on one RTX 5090
+
+On a single RTX 5090 (SM120) with cuBLASLt 13.1.1, a single-GPU BF16 T2V A14B
+server automatically enables a pinned cuBLASLt algorithm for three DiT
+projections at 832×480 and 1280×720 (81 frames) when serving `quality: "exact"`
+requests (default Wan requests use `quality: "lossless"`). The first call for
+each shape compares the result with Torch bit for bit and falls back to Torch
+if the kernel is unavailable or the check fails. Other GPUs, multi-GPU runs,
+LoRA/quantized services, and other cuBLASLt versions stay on the Torch path.
+
+On one RTX 5090 with layerwise DiT offload and a 33 GiB service memory limit,
+a 40-step `quality: "exact"` request took 725.47 → 665.90 seconds at 832×480
+and 2,593.8 → 2,459.6 seconds at 1280×720. The MP4 files and all decoded RGB
+frames matched the Torch path byte for byte.
+
 ## 4. Model Invocation
 
 ### 4.1 Basic Usage

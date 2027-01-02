@@ -3,10 +3,14 @@
 import contextlib
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import torch
 
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
 from sglang.srt.runtime_context import (
+    get_exec,
     get_parallel,
     get_schedule,
     get_server_args,
@@ -762,6 +766,59 @@ class TestAllSWAConfigurator(CustomTestCase):
 class TestEagleConfigurator(CustomTestCase):
     """EAGLE: draft KV cache must be accounted for so total allocation fits in budget."""
 
+    def test_draft_is_charged_at_its_own_kv_dtype_without_index_bytes(self):
+        """A BF16 MTP draft next to a narrower target KV cache, or a target with an
+        SDSA index cache the dense draft lacks, must be charged its own bytes:
+        per-head K/V for MHA, one kv_lora_rank + qk_rope_head_dim latent for MLA."""
+        from sglang.srt.mem_cache.kv_cache_configurator import (
+            pool_sizing as pool_configurator,
+        )
+
+        def draft_bytes(*, use_mla_backend, draft_dtype):
+            mr = _make_model_runner(
+                self,
+                num_kv_heads=4,
+                head_dim=64,
+                v_head_dim=64,
+                num_layers=8,
+                use_mla_backend=use_mla_backend,
+                speculative_algorithm="EAGLE",
+                speculative_num_steps=1,
+                speculative_num_draft_tokens=2,
+                speculative_eagle_topk=1,
+            )
+            mr.kv_cache_dtype = torch.float8_e4m3fn
+            mr.spec_algorithm.is_eagle.return_value = True
+            mr.spec_algorithm.is_none.return_value = False
+            with (
+                mock_cpu_env(),
+                patch("torch._utils._element_size", side_effect=lambda d: d.itemsize),
+                patch.object(
+                    pool_configurator.DefaultPoolConfigurator,
+                    "_compute_sdsa_cell_size",
+                    return_value=100,
+                ),
+            ):
+                target = pool_configurator.DefaultPoolConfigurator(mr)._cell_size
+                mr.draft_runners = (
+                    _make_draft_runner(mr, num_layers=1, kv_cache_dtype=draft_dtype),
+                )
+                return pool_configurator.DefaultPoolConfigurator(mr)._cell_size - target
+
+        # The fixture's MLA latent is kv_lora_rank 512 + qk_rope_head_dim 64.
+        for use_mla_backend, draft_dtype, expected in (
+            (False, torch.bfloat16, 4 * 128 * 2),
+            (False, torch.float8_e4m3fn, 4 * 128),
+            (True, torch.bfloat16, 576 * 2),
+        ):
+            with self.subTest(use_mla_backend=use_mla_backend, draft_dtype=draft_dtype):
+                self.assertEqual(
+                    draft_bytes(
+                        use_mla_backend=use_mla_backend, draft_dtype=draft_dtype
+                    ),
+                    expected,
+                )
+
     def test_eagle_does_not_exceed_budget(self):
         """Total memory (target + draft KV cache) must not exceed available."""
         available = 10_000_000
@@ -1369,6 +1426,61 @@ class TestSWAPoolFloor(CustomTestCase):
             + cfg._get_c128_state_fixed_bytes(max_running_requests)
             + cfg._get_c2_state_fixed_bytes(max_running_requests)
         )
+
+
+class TestDSV4BF16DecodeWorkspace(CustomTestCase):
+    def test_planner_budgets_the_workspace_each_stage_allocates(self):
+        """The backend allocates the gather workspace outside the KV pool, as wide as
+        its own stage's ratios need; the planner must set aside exactly those bytes."""
+        from sglang.srt.layers.attention.deepseek_v4_backend import (
+            DeepseekV4AttnBackend,
+        )
+        from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+        from sglang.srt.mem_cache.kv_cache_configurator import DSV4PoolConfigurator
+
+        runner = _make_model_runner(
+            self,
+            num_layers=3,
+            head_dim=512,
+            v_head_dim=512,
+            page_size=256,
+            sliding_window_size=128,
+            max_running_requests=256,
+        )
+        # Shape-only tensors: the 1M-context reservation is sized, not allocated.
+        runner.device = torch.device("meta")
+        runner.dsv4_main_kv_bf16 = True
+        runner.kv_cache_dtype_str = "bfloat16"
+        cfg = runner.model_config
+        cfg.context_len = 1 << 20
+        cfg.qk_nope_head_dim, cfg.index_head_dim, cfg.window_size = 448, 128, 128
+        cfg.compress_ratios = [0, 4, 128]
+        cfg.hf_config = cfg.hf_text_config = SimpleNamespace(
+            index_n_heads=64, index_topk=512, kv_source_layer_ids=()
+        )
+        runner.req_to_token_pool.row_width = cfg.context_len + 256
+        # The model-wide ratios; sources_by_ratio below holds the stage's own.
+        pool = Mock(spec=DeepSeekV4TokenToKVPool, present_ratios=(4, 128))
+        pool.swa_page_size, pool.main_kv_bf16, pool.use_bf16_indexer = 256, True, False
+        runner.token_to_kv_pool = pool
+        graphs = CudaGraphConfig(decode=PhaseConfig(bs=[1, 8, 64]))
+        # 512 c4 or 8256 c128 indices plus the 128-row SWA window, aligned to 128;
+        # 15 running requests hold 16 slots, under the largest graph bucket.
+        for start, end, num_reqs, expected in (
+            (0, 2, 256, (64, 640)),
+            (2, 3, 256, (64, 8448)),
+            (0, 3, 15, (16, 8448)),
+        ):
+            runner.layer_info.start_layer, runner.layer_info.end_layer = start, end
+            pool.num_req_slots = num_reqs + 1
+            with get_exec().graph.override(cuda_graph_config=graphs):
+                planner = DSV4PoolConfigurator(runner)
+                pool.sources_by_ratio = planner.stage_owner_layers
+                workspace = DeepseekV4AttnBackend(runner).bf16_decode_workspace
+                budget = planner._bf16_decode_workspace_fixed_bytes(num_reqs)
+            shape = (workspace.max_num_queries, workspace.max_index_width)
+            self.assertEqual(shape, expected)
+            self.assertEqual(budget, workspace.nbytes)
 
 
 class TestDSV4LowRatioBudget(CustomTestCase):

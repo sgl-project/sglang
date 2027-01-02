@@ -254,8 +254,15 @@ impl ToolCallOptions {
 
     /// Unless the prompt opened reasoning, the grammar is active at token zero.
     /// In particular, MiniMax's implicit <think> must not swallow the JSON array.
-    pub fn reasoning_parser<T>(&self, name: Option<T>, force_reasoning: Option<bool>) -> Option<T> {
-        name.filter(|_| !self.guided() || force_reasoning == Some(true))
+    /// Without a tool parser, `tool_constraint` built no grammar for a forced
+    /// choice, so the output is unconstrained and the split must stay on.
+    pub fn reasoning_parser<T>(
+        &self,
+        name: Option<T>,
+        tool_parser: Option<&str>,
+        force_reasoning: Option<bool>,
+    ) -> Option<T> {
+        name.filter(|_| tool_parser.is_none() || !self.guided() || force_reasoning == Some(true))
     }
 
     fn family(&self, parser: &str) -> Option<&'static str> {
@@ -766,6 +773,30 @@ mod tests {
             Some(ToolConstraint::JsonSchema(schema)) => serde_json::from_str(&schema).unwrap(),
             other => panic!("expected a JSON schema, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn guided_reasoning_gate_needs_a_tool_parser() {
+        let guided = ToolCallOptions {
+            choice: Some(ChatCompletionToolChoiceOption::Required),
+            uses_structural_tag: false,
+        };
+        assert_eq!(
+            guided.reasoning_parser(Some("minimax"), None, None),
+            Some("minimax")
+        );
+        assert_eq!(
+            guided.reasoning_parser(Some("minimax"), Some("minimax-m2"), None),
+            None
+        );
+        assert_eq!(
+            guided.reasoning_parser(Some("minimax"), Some("minimax-m2"), Some(true)),
+            Some("minimax")
+        );
+        assert_eq!(
+            ToolCallOptions::default().reasoning_parser(Some("minimax"), Some("minimax-m2"), None),
+            Some("minimax")
+        );
     }
 
     #[test]

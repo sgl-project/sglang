@@ -29,7 +29,7 @@ _AR_ARCHITECTURES = {
 
 def model_boundary_reduction(config):
     """One default for a model's dense and MoE layers, including its MTP."""
-    if getattr(config, "model_type", None) in ("deepseek_v4", "deepseek_v41"):
+    if getattr(config, "model_type", None) in ("deepseek_v4", "deepseek_v41", "nex_n3"):
         return "rs+rsv" if envs.SGLANG_DP_USE_REDUCE_SCATTER.get() else "rsv"
     architectures = set(getattr(config, "architectures", None) or ())
     if architectures & _RSV_ARCHITECTURES:

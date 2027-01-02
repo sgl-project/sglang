@@ -145,6 +145,9 @@ _EXPORTS: dict[str, str] = {
     "rmsnorm_cast_before_weight_scale_bitexact": "norm.rmsnorm_cast_before_weight_bitexact",
     "rmsnorm_cast_before_weight_modulate_bitexact": "norm.rmsnorm_cast_before_weight_bitexact",
     "rmsnorm_cast_before_weight_rope_bitexact": "norm.rmsnorm_cast_before_weight_bitexact",
+    "can_use_rmsnorm_4096_bitexact": "norm.rmsnorm_4096_bitexact",
+    "rmsnorm_4096_bitexact": "norm.rmsnorm_4096_bitexact",
+    "residual_add_rmsnorm_4096_bitexact": "norm.rmsnorm_4096_bitexact",
     "can_use_wan_norm_silu_post": "norm.wan_norm_silu_post",
     "wan_norm_silu_post": "norm.wan_norm_silu_post",
     "can_use_wan_rmsnorm_silu": "norm.wan_rmsnorm_silu_triton",
@@ -206,9 +209,16 @@ _EXPORTS: dict[str, str] = {
     "timestep_embedding": "modulate.timestep_embedding_jit",
     "fused_temb_table_slices": "modulate.wan_temb_table_slices_triton",
     # Rotary embeddings and the QK-norm chains fused around them
+    "can_use_nomas_img_qk_norm_rope_bitexact": "rope.nomas_dit_qk_norm_rope_bitexact",
+    "can_use_nomas_qkv_norm_rope_pack_bitexact": "rope.nomas_dit_qk_norm_rope_bitexact",
+    "can_use_nomas_txt_qk_norm_bitexact": "rope.nomas_dit_qk_norm_rope_bitexact",
     "fused_nomas_qk_norm_mrope": "rope.nomas_qk_norm_mrope_triton",
+    "nomas_img_qk_norm_rope_bitexact": "rope.nomas_dit_qk_norm_rope_bitexact",
+    "nomas_qkv_norm_rope_pack_bitexact": "rope.nomas_dit_qk_norm_rope_bitexact",
+    "nomas_txt_qk_norm_bitexact": "rope.nomas_dit_qk_norm_rope_bitexact",
     "try_fused_flux2_qkv_epilogue": "sglang.kernels.kda_kernels.flux2_qkv_epilogue_jit",
     "hunyuan_qkv_rope_pack": "rope.hunyuan_qkv_pack_triton",
+    "fused_nomas_qk_norm_mrope_onepass": "rope.nomas_qk_norm_mrope_triton",
     "joint_qkv_cat": "layout.joint_qkv_cat_triton",
     "can_use_ltx2_qknorm_split_rope_cuda": "sglang.kernels.kda_kernels.ltx2_qknorm_split_rope_jit",
     "ltx2_qknorm_split_rope_cuda": "sglang.kernels.kda_kernels.ltx2_qknorm_split_rope_jit",
@@ -238,12 +248,14 @@ _EXPORTS: dict[str, str] = {
     "fused_interleaved_rope_fp64": "rope.interleaved_rope_fp64_jit",
     "fused_relu_interleaved_rope_fp64": "rope.interleaved_rope_fp64_jit",
     "fused_inplace_helios_qk_rope": "rope.helios_qk_rope_jit",
+    "fused_sensenova_qknorm_3d_rope": "rope.sensenova_qknorm_3d_rope_jit",
     "apply_rotary_embedding": "rope.rotary_triton",
     "fused_complex_rope": "rope.complex_rope_triton",
     "can_use_qknorm_complex_rope_cuda": "rope.qknorm_complex_rope_jit",
     "qknorm_complex_rope_cuda": "rope.qknorm_complex_rope_jit",
     "qknorm_complex_rope_pack_": "rope.qknorm_complex_rope_jit",
     "magi2_qkv_norm_rope_perm": "rope.magi2_qkv_norm_rope_triton",
+    "magi2_sink_perm_head_gate": "rope.magi2_unmerge_gate_triton",
     "magi2_unmerge_perm_head_gate_from_sdma_fp8": "rope.magi2_unmerge_gate_triton",
     # Tensor layout transformations fused with downstream quantization
     "try_flux2_token_cat_fp8": "sglang.kernels.kda_kernels.flux2_token_cat_fp8_triton",
@@ -319,6 +331,7 @@ _EXPORTS: dict[str, str] = {
     "fused_causal_conv3d_cat_pad": "layout.causal_conv3d_cat_pad_triton",
     "pack_qkv_destination_major": "layout.ulysses_qkv_triton",
     "pack_qkv_destination_major_cpu": "layout.ulysses_qkv_cpu",
+    "Magi2DirectEPExchange": "layout.magi2_ep8_triton",
     "Magi2EP8Exchange": "layout.magi2_ep8_triton",
     "copy_head_groups": "layout.head_group_copy_triton",
     "prebuild_copy_head_groups": "layout.head_group_copy_triton",
@@ -362,6 +375,7 @@ _EXPORTS: dict[str, str] = {
     "tensors_equal": "sites.bitexact_gate",
     "FLUX2_NVFP4_SWIGLU_QUANT": "sites.flux2_nvfp4_swiglu_quant_site",
     "FUSED_GATE_RMSNORM": "sites.fused_gate_rmsnorm_site",
+    "FUSED_GATE_RMSNORM_FP32": "sites.fused_gate_rmsnorm_site",
     "WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT": "sites.wan_rocm_flydsl_norm_scale_shift_site",
     "fused_rmsnorm_scale": "sites.fused_gate_rmsnorm_site",
     "fused_rmsnorm_tanh_residual": "sites.fused_gate_rmsnorm_site",
@@ -387,6 +401,7 @@ _EXPORTS: dict[str, str] = {
     "MINIMAX_H3_NORM_MODULATE": "sites.minimax_h3_norm_modulate_site",
     "NVFP4_BIAS_GELU": "sites.nvfp4_bias_gelu_site",
     "QWEN_IMAGE_ADDED_QKV": "sites.qwen_image_added_qkv_site",
+    "QWEN_IMAGE_SM90_TAIL_ATTN": "sites.qwen_image_sm90_tail_attn_site",
     "SANA_VIDEO_LINEAR_ATTENTION": "sites.sana_video_linear_attention_site",
     "try_sana_video_linear_attention": "sites.sana_video_linear_attention_site",
     "SANA_VIDEO2_SOFTMAX_ATTENTION": "sites.sana_video2_softmax_attention_site",
@@ -613,7 +628,31 @@ _register(
     spec.CUDA_SM100_PLUS,
     op="nomas_qk_norm_mrope",
 )
+_register(
+    "fused_nomas_qk_norm_mrope_onepass",
+    KernelBackend.TRITON,
+    spec.CUDA_SM90_PLUS,
+    op="nomas_qk_norm_mrope_onepass",
+)
+_register(
+    "rmsnorm_4096_bitexact",
+    KernelBackend.TRITON,
+    spec.CUDA_SM90_PLUS,
+    op="rmsnorm_4096_bitexact",
+)
+_register(
+    "residual_add_rmsnorm_4096_bitexact",
+    KernelBackend.TRITON,
+    spec.CUDA_SM90_PLUS,
+    op="residual_add_rmsnorm_4096_bitexact",
+)
 _register("fused_ltx25_decoder_rope", KernelBackend.JIT, op="ltx25_decoder_rope")
+_register(
+    "fused_sensenova_qknorm_3d_rope",
+    KernelBackend.JIT,
+    frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+    op="sensenova_qknorm_3d_rope",
+)
 _register(
     "fused_rope_rotate_half_fp32", KernelBackend.TRITON, op="rope_rotate_half_fp32"
 )
@@ -694,6 +733,7 @@ _register(
     "quantize_magi2_experts_nvfp4", KernelBackend.FLASHINFER, spec.CUDA_SM100_OR_SM103
 )
 _register("magi2_route_tokens", KernelBackend.TRITON, spec.CUDA_OR_HIP)
+_register("magi2_sink_perm_head_gate", KernelBackend.TRITON)
 for _symbol in (
     "magi2_modality_rmsnorm",
     "magi2_mhc_pre_mix",

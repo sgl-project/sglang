@@ -2,6 +2,7 @@
 
 import tempfile
 import unittest
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -323,6 +324,131 @@ class TestOrdinaryWeightLoading(unittest.TestCase):
             )
             torch.testing.assert_close(
                 model.proj.weight, checkpoint_weight.T, rtol=0, atol=0
+            )
+
+
+class TestDeviceTensorCastAsRead(unittest.TestCase):
+    """A checkpoint read onto a device in a wider dtype than the model runs."""
+
+    def test_each_source_tensor_is_released_before_the_next_is_read(self):
+        # meta tensors stand in for a device: no data, but not on the host
+        meta_sd = {
+            name: torch.empty(4, dtype=torch.bfloat16, device="meta")
+            for name in ("a", "b", "c")
+        }
+        sources: list[weakref.ref] = []
+        alive_after_each: list[int] = []
+
+        def read():
+            for name in meta_sd:
+                tensor = torch.empty(4, dtype=torch.float32, device="meta")
+                sources.append(weakref.ref(tensor))
+                yield name, tensor
+                del tensor
+                alive_after_each.append(sum(ref() is not None for ref in sources))
+
+        state_dict, _ = fsdp_load.hf_to_custom_state_dict(
+            read(),
+            fsdp_load.get_param_names_mapping({}),
+            cast=fsdp_load._cast_device_tensor_as_read(meta_sd),
+        )
+
+        self.assertEqual(alive_after_each, [0, 0, 0])
+        self.assertEqual(
+            {tensor.dtype for tensor in state_dict.values()}, {torch.bfloat16}
+        )
+
+    def test_a_copied_source_is_released_before_the_next_copy(self):
+        sources: list[weakref.ref] = []
+        alive_at_each_copy: list[int] = []
+
+        def copy_weight(param, loaded_weight):
+            alive_at_each_copy.append(sum(ref() is not None for ref in sources))
+            param.data.copy_(loaded_weight)
+
+        model = _UniformDtypeModel()
+        for name in ("a", "b", "c"):
+            param = nn.Parameter(torch.empty(4, device="meta"))
+            param.weight_loader = copy_weight
+            model.register_parameter(name, param)
+
+        def read():
+            for index, name in enumerate(("a", "b", "c")):
+                tensor = torch.full((4,), float(index))
+                sources.append(weakref.ref(tensor))
+                yield name, tensor
+
+        fsdp_load.load_model_from_full_model_state_dict(
+            model,
+            read(),
+            checkpoint_load_device=torch.device("cpu"),
+            param_dtype=torch.float32,
+            strict=True,
+            param_names_mapping=fsdp_load.get_param_names_mapping({}),
+        )
+
+        self.assertEqual(alive_at_each_copy, [3, 2, 1])
+        self.assertEqual([param[0].item() for param in model.parameters()], [0, 1, 2])
+
+    def test_host_quantized_and_unknown_tensors_are_left_alone(self):
+        cast = fsdp_load._cast_device_tensor_as_read(
+            {
+                "host": torch.empty(4, dtype=torch.bfloat16, device="meta"),
+                "fp8": torch.empty(4, dtype=torch.float8_e4m3fn, device="meta"),
+                "index": torch.empty(4, dtype=torch.int64, device="meta"),
+            }
+        )
+        host = torch.empty(4, dtype=torch.float32)
+        fp8 = torch.empty(4, dtype=torch.float32, device="meta")
+        index = torch.empty(4, dtype=torch.float32, device="meta")
+        unknown = torch.empty(4, dtype=torch.float32, device="meta")
+
+        self.assertIs(cast("host", host), host)
+        self.assertIs(cast("fp8", fp8), fp8)
+        self.assertIs(cast("index", index), index)
+        self.assertIs(cast("unknown", unknown), unknown)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_direct_cuda_load_peaks_below_the_checkpoint_size(self):
+        count, width = 8, 1024
+        with torch.device("meta"):
+            model = _UniformDtypeModel()
+            for index in range(count):
+                setattr(
+                    model,
+                    f"proj{index}",
+                    ReplicatedLinear(width, width, bias=False).to(torch.bfloat16),
+                )
+        device = torch.device("cuda:0")
+        generator = torch.Generator().manual_seed(0)
+        weights = [torch.randn(width, width, generator=generator) for _ in range(count)]
+        checkpoint_bytes = sum(weight.numel() * 4 for weight in weights)
+
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats(device)
+        before = torch.cuda.memory_allocated(device)
+        fsdp_load.load_model_from_full_model_state_dict(
+            model,
+            (
+                (f"proj{index}.weight", weight.to(device))
+                for index, weight in enumerate(weights)
+            ),
+            checkpoint_load_device=device,
+            param_dtype=torch.bfloat16,
+            strict=True,
+            param_names_mapping=fsdp_load.get_param_names_mapping({}),
+            allow_device_tensor_assignment=True,
+        )
+        peak = torch.cuda.max_memory_allocated(device) - before
+
+        # bf16 model (half the checkpoint) plus one fp32 tensor in flight
+        self.assertLess(peak, checkpoint_bytes)
+        for index, weight in enumerate(weights):
+            torch.testing.assert_close(
+                getattr(model, f"proj{index}").weight.cpu(),
+                weight.to(torch.bfloat16),
+                rtol=0,
+                atol=0,
             )
 
 

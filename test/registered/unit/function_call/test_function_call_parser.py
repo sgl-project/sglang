@@ -5597,6 +5597,10 @@ class TestGemma4Detector(CustomTestCase):
         self.assertIsInstance(result[3], dict)
         self.assertEqual(result[3]["key"], "val")
 
+    def test_parse_gemma4_array_keeps_brackets_inside_nested_strings(self):
+        result = _parse_gemma4_array('[<|"|>a]b<|"|>,<|"|>c<|"|>]')
+        self.assertEqual(result, [["a]b", "c"]])
+
     def test_parse_gemma4_value_types(self):
         self.assertIs(_parse_gemma4_value("true"), True)
         self.assertIs(_parse_gemma4_value("false"), False)

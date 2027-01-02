@@ -122,6 +122,10 @@ def _reference_hy4_ihc_pre(x, hc_fn, hc_scale, hc_base):
     return y, post
 
 
+def _refuse_hpc(*args):
+    raise AssertionError("this call must run on the in-tree kernels")
+
+
 def _ihc_pre_inputs(num_tokens, hidden_size, hc_mult=4):
     x = torch.randn(
         num_tokens, hc_mult, hidden_size, device="cuda", dtype=torch.bfloat16
@@ -212,6 +216,72 @@ class TestHy4DecodeKernels(CustomTestCase):
                     torch.testing.assert_close(
                         actual[1], expected[1], atol=1e-5, rtol=1e-5
                     )
+
+    def test_post_eps_moves_only_the_post_gate(self):
+        """post_eps replaces hc_eps on the post gate and nowhere else, and never
+        reaches hpc.fuse_ihc_pre, which adds one eps to both gates."""
+        torch.manual_seed(0)
+        hc_eps = 0.25
+        for num_tokens in (3, hy4_ihc._IHC_TOKEN_BLOCKED_MIN_T):
+            x, hc_fn, hc_scale, hc_base = _ihc_pre_inputs(num_tokens, 4096)
+            with self.subTest(num_tokens=num_tokens):
+                with patch.object(hy4_ihc, "_hpc_ihc_op", return_value=None):
+                    y, post = hy4_ihc.fused_hy4_ihc_pre(
+                        x, hc_fn, hc_scale, hc_base, 2.0, 1e-6, hc_eps
+                    )
+                with patch.object(hy4_ihc, "_hpc_ihc_op", return_value=_refuse_hpc):
+                    y_no_eps, post_no_eps = hy4_ihc.fused_hy4_ihc_pre(
+                        x, hc_fn, hc_scale, hc_base, 2.0, 1e-6, hc_eps, post_eps=0.0
+                    )
+                self.assertTrue(torch.equal(y_no_eps, y))
+                torch.testing.assert_close(
+                    post_no_eps + hc_eps, post, rtol=0, atol=1e-6
+                )
+
+    def test_batch_invariant_rows_do_not_depend_on_the_batch(self):
+        """batch_invariant keeps the in-tree per-token stage 1 past the
+        token-blocked threshold, so a row computes the same bits alone or in a
+        prefill batch."""
+        torch.manual_seed(0)
+        num_tokens = 2 * hy4_ihc._IHC_TOKEN_BLOCKED_MIN_T
+        x, hc_fn, hc_scale, hc_base = _ihc_pre_inputs(num_tokens, 4096)
+        with patch.object(hy4_ihc, "_hpc_ihc_op", return_value=_refuse_hpc):
+            batch = hy4_ihc.fused_hy4_ihc_pre(
+                x, hc_fn, hc_scale, hc_base, 2.0, 1e-6, 1e-6, batch_invariant=True
+            )
+            alone = hy4_ihc.fused_hy4_ihc_pre(
+                x[:3], hc_fn, hc_scale, hc_base, 2.0, 1e-6, 1e-6, batch_invariant=True
+            )
+        for in_batch, single in zip(batch, alone):
+            self.assertTrue(torch.equal(in_batch[:3], single))
+
+    def test_round_gated_output_rounds_before_the_residual_add(self):
+        """round_gated_output rounds the post gate, then gate * output, to BF16
+        before the fp32 residual add; the default still rounds the sum alone."""
+        torch.manual_seed(0)
+        num_tokens, hc_mult, hidden_size = 5, 4, 4096
+        output = torch.randn(
+            num_tokens, hidden_size, device="cuda", dtype=torch.bfloat16
+        )
+        residual = torch.randn(
+            num_tokens, hc_mult, hidden_size, device="cuda", dtype=torch.bfloat16
+        )
+        post = 2.0 * torch.rand(num_tokens, hc_mult, device="cuda")
+        out_f32, res_f32 = output.float()[:, None, :], residual.float()
+        gate = post.to(torch.bfloat16).float()[:, :, None]
+        gated = (gate * out_f32).to(torch.bfloat16).float()
+        rounded = (gated + res_f32).to(torch.bfloat16)
+        sum_rounded = (post[:, :, None] * out_f32 + res_f32).to(torch.bfloat16)
+        self.assertFalse(torch.equal(rounded, sum_rounded))
+
+        with patch.object(hy4_ihc, "_hpc_ihc_op", return_value=_refuse_hpc):
+            actual = hy4_ihc.fused_hy4_ihc_post(
+                output, residual, post, round_gated_output=True
+            )
+        with patch.object(hy4_ihc, "_hpc_ihc_op", return_value=None):
+            default = hy4_ihc.fused_hy4_ihc_post(output, residual, post)
+        self.assertTrue(torch.equal(actual, rounded))
+        self.assertTrue(torch.equal(default, sum_rounded))
 
     def test_token_blocked_split_k_matches_fp64_reference(self):
         """From _IHC_TOKEN_BLOCKED_MIN_T tokens the pre kernel sums in another

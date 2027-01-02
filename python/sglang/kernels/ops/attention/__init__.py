@@ -257,6 +257,13 @@ register_op(
     spec.HIP_ONLY,
     target="sglang.kernels.ops.attention.dsv4.compress:compress_forward_bf16in",
 )
+# Gluon kernel for decode rows over an FP8 KV cache (gate: srt qwen_sparse_attn_backend).
+register_op(
+    "attention.launch_gluon_qsa_sparse_attention_gfx950",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    module="qsa_sparse_attention_gluon_gfx950",
+)
 # Called through ops.attention.kda_fused_decode_gfx950, which checks for gfx950.
 register_op(
     "attention.kda_decode_gfx950",
@@ -533,6 +540,12 @@ register_op(
     frozenset({CapabilityRequirement.MLU}),
     module="topk_page_table_mlu",
 )
+register_op(
+    "attention.remap_dsa_seed_",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.MLU}),
+    module="topk_page_table_mlu",
+)
 # DSA prefill indexer top-k (sampled-threshold candidates + top-k), SM100 builds only. The optional
 # HALOps wheel serves the same ops for shapes the in-repo kernels do not take.
 for _fn in ("fp8_indexer_topk", "fp4_indexer_topk"):
@@ -654,6 +667,7 @@ for _mod, _fn in (
     ("dsa.flashindexer_select_heads", "flashindexer_select_heads_fused"),
     ("dsv4.fp4_indexer", "finish_prefill_indexer_topk"),
     ("dsv4.candidate_blocks", "select_candidate_block_ids_triton"),
+    ("dsv4.bf16_indexer", "bf16_indexer_logits"),
     ("dfly", "build_dfly_sparse_indices_stacked"),
 ):
     register_op(f"attention.{_fn}", KernelBackend.TRITON, spec.CUDA_ONLY, module=_mod)
