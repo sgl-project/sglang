@@ -189,9 +189,8 @@ pub fn fetch_with_policy(
     if src.starts_with("http://") || src.starts_with("https://") {
         return http_get(src, budget, policy);
     }
-    if src.starts_with("file://")
-        || src.starts_with('/') && policy.allow_local && std::path::Path::new(src).exists()
-    {
+    let path = std::path::Path::new(src);
+    if src.starts_with("file://") || (path.is_absolute() && policy.allow_local && path.exists()) {
         return fetch_local_with_policy(src, budget, policy);
     }
     if let Some(rest) = src.strip_prefix("data:") {
@@ -199,16 +198,22 @@ pub fn fetch_with_policy(
             .split_once(',')
             .ok_or_else(|| "media fetch: malformed data: URL".to_string())?
             .1;
-        return decode_base64_budgeted(encoded, budget);
+        return decode_base64(encoded, budget, "");
     }
     // Python treats any other string as bare base64.
-    decode_base64_budgeted(src, budget)
+    let reason = match (path.is_absolute(), policy.allow_local) {
+        (false, _) => return decode_base64(src, budget, ""),
+        (true, true) => "no such file exists",
+        (true, false) => "local media files are not allowed",
+    };
+    let dots = src.chars().nth(100).map_or("", |_| "...");
+    decode_base64(src, budget, &format!(" (and {reason}: {src:.100}{dots})"))
 }
 
 /// Reserve the maximum decoded size before allocating. The reservation is
 /// reconciled with the exact size afterwards because trailing padding can
 /// reduce the result by up to two bytes.
-fn decode_base64_budgeted(encoded: &str, budget: &ByteBudget) -> Result<Vec<u8>, String> {
+fn decode_base64(encoded: &str, budget: &ByteBudget, hint: &str) -> Result<Vec<u8>, String> {
     let encoded = encoded.trim();
     let padding = encoded
         .as_bytes()
@@ -237,7 +242,7 @@ fn decode_base64_budgeted(encoded: &str, budget: &ByteBudget) -> Result<Vec<u8>,
         }
         Err(error) => {
             budget.release(estimate);
-            Err(format!("media fetch: base64 decode: {error}"))
+            Err(format!("media fetch: base64 decode: {error}{hint}"))
         }
     }
 }
@@ -408,13 +413,27 @@ mod tests {
 
     #[test]
     fn bad_base64_fails() {
-        assert!(fetch_bytes("!!not-base64!!").is_err());
+        let expected = "media fetch: base64 decode: Invalid symbol 33, offset 1.";
+        assert_eq!(fetch_bytes("a!!!").unwrap_err(), expected);
+        assert_eq!(fetch_bytes("data:,/!!!").unwrap_err(), expected);
     }
 
     #[test]
     fn missing_file_fails() {
         assert!(fetch_bytes("file:///definitely/not/here.jpg").is_err());
-        assert!(fetch_bytes("/definitely/not/here.jpg").is_err());
+        let cut = format!("/{}", "x".repeat(99));
+        let expected = format!(
+            "media fetch: base64 decode: Invalid symbol 46, offset 100. (and no such file exists: {cut}...)"
+        );
+        assert_eq!(fetch_bytes(&format!("{cut}.")).unwrap_err(), expected);
+        let policy = MediaPolicy {
+            allow_local: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            fetch_with_policy("/dev/zero", &ByteBudget::new(1024), &policy).unwrap_err(),
+            "media fetch: base64 decode: Invalid input length: 9 (and local media files are not allowed: /dev/zero)"
+        );
     }
 
     #[test]
