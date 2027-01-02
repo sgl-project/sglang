@@ -5,6 +5,7 @@
 """Qwen sparse attention with logical block IDs throughout the NPU path."""
 
 from functools import lru_cache
+from inspect import signature
 from itertools import accumulate, groupby
 
 import torch
@@ -42,6 +43,7 @@ _GBSA_FP32_SOFTMAX = 0
 _FIA_FULL_MASK = 0
 _FIA_HIGH_PRECISION = 0
 _INDEXER_RIGHT_ALIGNED_CAUSAL_MASK = 3
+_FP8_QUANT_MODE = 1
 
 _GBSA_QUERY_BLOCK_SIZE = 1
 _GBSA_MIN_KV_LENGTH = 1
@@ -50,7 +52,21 @@ _PADDING_PAGE_ID = 0
 _INVALID_BLOCK_ID = -1
 
 
-def try_fused_norm_rope(tensor, rope_positions, norm, rotary):
+_NORM_PARAMS = signature(qsa_rmsnorm_mrope).parameters
+_HAS_FUSED_E4M3 = "output_dtype" in _NORM_PARAMS
+_HAS_CACHE_STORE = _HAS_FUSED_E4M3 and {"cache", "cache_slots"} <= _NORM_PARAMS.keys()
+
+
+def try_fused_norm_rope(
+    tensor,
+    rope_positions,
+    norm,
+    rotary,
+    *,
+    output_dtype=None,
+    cache=None,
+    cache_slots=None,
+):
     """Normalize and rotate indexer Q or K in one call, or return None to fall back."""
     if not (
         # The fused rotation uses NeoX pairs and interleaves axes for image positions.
@@ -70,6 +86,11 @@ def try_fused_norm_rope(tensor, rope_positions, norm, rotary):
     lookup_positions = (
         rope_positions.ndim == 2 and rope_positions.size(-1) <= _ROPE_LOOKUP_MAX_ROWS
     )
+    options = {}
+    if _HAS_FUSED_E4M3 and output_dtype == torch.float8_e4m3fn:
+        options["output_dtype"] = output_dtype
+        if cache is not None:
+            options.update(cache=cache, cache_slots=cache_slots)
     return qsa_rmsnorm_mrope(
         tensor,
         norm.weight,
@@ -80,6 +101,7 @@ def try_fused_norm_rope(tensor, rope_positions, norm, rotary):
         getattr(rotary, "mrope_section", None) or (),
         rotary.rotary_dim,
         positions=rope_positions if lookup_positions else None,
+        **options,
     )
 
 
@@ -228,6 +250,7 @@ class LightningIndexerMetadata:
         cu_q,
         profile,
         *,
+        k_descale=None,
         query_rows=None,
         short_blocks=None,
     ):
@@ -244,6 +267,11 @@ class LightningIndexerMetadata:
             profile.head_dim**-0.5,
             dtype=torch.float32,
             device=pages.device,
+        )
+        self.k_descale = k_descale
+        # Match only the scored rows, including partial prefill batches.
+        self.q_descale = (
+            torch.ones_like(self.weights) if k_descale is not None else None
         )
         self.pages = torch.empty_like(pages, memory_format=torch.contiguous_format)
         self.block_counts = torch.empty_like(lengths)
@@ -280,13 +308,22 @@ class LightningIndexerMetadata:
         # which requires the number of query heads to be a multiple of 8.
         # This model has only 4 indexer heads, so generating it would be wasted work.
         if is_npu_arch35():
-            schedule = lightning_indexer_v2_metadata(
+            make_schedule = lightning_indexer_v2_metadata
+            options = self.options
+            if self.k_descale is not None:
+                from sgl_kernel_npu.operators.indexer import (
+                    quant_lightning_indexer_metadata,
+                )
+
+                make_schedule = quant_lightning_indexer_metadata
+                options = dict(options, quant_mode=_FP8_QUANT_MODE)
+            schedule = make_schedule(
                 self.profile.n_heads,
                 self.profile.kv_heads,
                 self.profile.head_dim,
                 self.profile.block_topk,
                 batch_size=pages.size(0),
-                **self.options,
+                **options,
             )
             if self.schedule is None:
                 self.schedule = schedule
@@ -297,16 +334,32 @@ class LightningIndexerMetadata:
 def _lightning_indexer(index_q, compressed_k, metadata: LightningIndexerMetadata):
     """Score the rows that need top-k and return block IDs in query order."""
     if metadata.query_rows is not None:
-        index_q = index_q.index_select(0, metadata.query_rows)
-    blocks, _ = lightning_indexer_v2(
-        index_q.contiguous(),
-        compressed_k,
-        metadata.weights,
-        metadata.profile.block_topk,
-        block_table=metadata.pages,
-        metadata=metadata.schedule,
-        **metadata.options,
+        if metadata.k_descale is not None:
+            # Copy FP8 rows as bytes without requiring FP8 IndexSelect.
+            index_q = (
+                index_q.view(torch.uint8)
+                .index_select(0, metadata.query_rows)
+                .view(torch.float8_e4m3fn)
+            )
+        else:
+            index_q = index_q.index_select(0, metadata.query_rows)
+    args = (index_q.contiguous(), compressed_k, metadata.weights)
+    options = dict(
+        metadata.options, block_table=metadata.pages, metadata=metadata.schedule
     )
+    if metadata.k_descale is not None:
+        from sgl_kernel_npu.operators.indexer import quant_lightning_indexer
+
+        blocks, _ = quant_lightning_indexer(
+            *args,
+            metadata.q_descale,
+            metadata.k_descale,
+            metadata.profile.block_topk,
+            _FP8_QUANT_MODE,
+            **options,
+        )
+    else:
+        blocks, _ = lightning_indexer_v2(*args, metadata.profile.block_topk, **options)
     blocks = torch.where(metadata.valid, blocks.squeeze(1), _INVALID_BLOCK_ID)
     if metadata.query_rows is not None:
         blocks = metadata.short_blocks.index_copy(0, metadata.query_rows, blocks)
@@ -416,7 +469,12 @@ def build_indexer_and_attention_metadata(
             visible = torch.minimum(visible, indexer_metadata.get_seqlens_expanded())
 
     # In both layouts, visible now holds one KV length per query.
-    npu_qsa = NPUQSAIndexerMetadata(indexer_metadata.is_cuda_graph, mode, spec_info)
+    npu_qsa = NPUQSAIndexerMetadata(
+        indexer_metadata.is_cuda_graph,
+        mode,
+        spec_info,
+        k_descale=indexer_metadata.token_to_kv_pool.qsa_k_descale,
+    )
     npu_attention = NPUQSAAttentionMetadata(page_size, visible)
     if use_per_request_prefill:
         sizes = batch.extend_seq_lens_cpu
@@ -441,7 +499,8 @@ def build_indexer_and_attention_metadata(
 class NPUQSAIndexerMetadata:
     """NPU inputs for writing index keys and selecting blocks."""
 
-    def __init__(self, is_graph, mode, spec_info):
+    def __init__(self, is_graph, mode, spec_info, *, k_descale=None):
+        self.k_descale = k_descale
         # The ring holds the unfinished block and the whole verify window.
         # For example, 3 pending keys plus 8 new keys fit in 16 slots.
         self.direct_ring_store = is_graph and (
@@ -512,6 +571,7 @@ class NPUQSAIndexerMetadata:
                 visible,
                 cu_q,
                 profile,
+                k_descale=self.k_descale,
                 query_rows=query_rows,
                 short_blocks=self.short_blocks,
             )
@@ -527,6 +587,7 @@ class NPUQSAIndexerMetadata:
             visible,
             cu_q[:: self.queries_per_row].int(),
             profile,
+            k_descale=self.k_descale,
         )
 
     def refresh_graph(self, indexer_metadata):
@@ -541,6 +602,52 @@ class NPUQSAIndexerMetadata:
                 visible[last_query_rows],
                 visible,
             )
+
+
+def cast_indexer_input(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Match the CUDA QSA kernel's saturating E4M3 cast with unit descales."""
+    if dtype == torch.float8_e4m3fn and x.dtype != dtype:
+        # A direct NPU cast can turn finite outliers into NaNs.
+        limit = torch.finfo(dtype).max
+        x = x.clamp(-limit, limit)
+    return x.to(dtype)
+
+
+def try_store_compressed_keys(cache, slots, pooled, positions, norm, rotary):
+    """Write the rotated E4M3 key to its final slot without staging a dense tensor."""
+    if not (
+        _HAS_CACHE_STORE
+        and cache.dtype == torch.float8_e4m3fn
+        and cache.is_contiguous()
+        and pooled.size(1) == 1
+        and slots.numel() == pooled.size(0)
+        and slots.is_contiguous()
+    ):
+        return False
+    return (
+        try_fused_norm_rope(
+            pooled,
+            positions,
+            norm,
+            rotary,
+            output_dtype=cache.dtype,
+            cache=cache,
+            cache_slots=slots.view(-1),
+        )
+        is not None
+    )
+
+
+def store_compressed_keys(cache, slots, keys):
+    """Write compressed keys without asking Triton to cast masked zeros to FP8."""
+    from sgl_kernel_npu.operators.mem_cache import qsa_store_cache_rows
+
+    rows = cast_indexer_input(keys, cache.dtype)
+    if cache.dtype == torch.float8_e4m3fn:
+        # Each E4M3 element occupies one byte. Preserve its bits on both sides.
+        cache = cache.view(torch.uint8)
+        rows = rows.view(torch.uint8)
+    qsa_store_cache_rows(cache.unsqueeze(1), slots, rows)
 
 
 def store_pending_ring(pool, layer_id, state_slots, token_k, rope_positions):
