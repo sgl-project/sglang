@@ -1129,6 +1129,13 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 self._full_per_token += index_elements * torch._utils._element_size(
                     pool_cls.index_k_with_scale_buffer_dtype
                 )
+                # Hy4 window layers share the full DSA row format. The index
+                # ring is already budgeted per request by the configurator.
+                if (
+                    model_config.hf_config.architectures[0]
+                    == "HYV4FlashForConditionalGeneration"
+                ):
+                    swa_kv_elements = full_kv_elements
             self._swa_per_token = swa_kv_elements * kv_size
         else:
             full_kv_elements = model_config.get_num_kv_heads(tp_size) * (

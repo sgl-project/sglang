@@ -316,6 +316,17 @@ class SWAKVPool(BaseSWAKVPool):
         # -1 in kv_indices maps to -1 via the sentinel appended to the mapping.
         return self.full_to_swa_index_mapping[kv_indices]
 
+    @property
+    def index_page_size(self) -> int:
+        return self.full_kv_pool.index_page_size
+
+    def get_indexpool_raw_key_buffer(self, layer_id: int) -> Optional[torch.Tensor]:
+        # The request ring uses global layer IDs, unlike the per-token pool.
+        return self.full_kv_pool.get_indexpool_raw_key_buffer(layer_id)
+
+    def get_indexpool_mrope_buffer(self) -> Optional[torch.Tensor]:
+        return self.full_kv_pool.get_indexpool_mrope_buffer()
+
     def _window_loc(self, window_locs):
         assert window_locs is not None and self.WINDOW_SUB_POOL in window_locs, (
             f"a sliding-window layer's write loc carries no ids for "

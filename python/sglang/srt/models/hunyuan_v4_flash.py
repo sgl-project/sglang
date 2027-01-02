@@ -369,6 +369,14 @@ class FlashWindowIndexer(nn.Module):
             self.window,
             self.index_topk,
         )
+        # PAGED indices address physical slots. RAGGED indices address the
+        # gathered prefix and must stay logical until the gather.
+        if metadata.topk_transform_method == TopkTransformMethod.PAGED:
+            from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+            pool = get_token_to_kv_pool()
+            if isinstance(pool, SWAKVPool):
+                indices = pool.translate_loc_from_full_to_swa(indices).to(torch.int32)
         layout._window_cache[key] = indices
         return indices
 

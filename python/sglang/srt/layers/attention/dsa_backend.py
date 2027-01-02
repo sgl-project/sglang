@@ -70,7 +70,10 @@ from sglang.srt.configs.model_config import (
     get_dsa_index_kpool,
 )
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.base_attn_backend import (
+    AttentionBackend,
+    SharedReadEnds,
+)
 from sglang.srt.layers.attention.dsa.dsa_backend_fused_qpad import (
     DeepseekSparseAttnBackendFusedQPadMixin,
 )
@@ -155,6 +158,7 @@ from sglang.srt.layers.dcp.prefill_route import DcpOwnedRoute
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import (
@@ -897,6 +901,7 @@ class DeepseekSparseAttnBackend(
     # branch of __init__ allocates one.
     _multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None
     draft_decode_len: int = 0
+    _hy4_swa_layers: frozenset[int] = frozenset()
     _uses_paged_mqa_indexer: bool = True
     _paged_mqa_logits_backend: DSAPagedMQALogitsBackend = (
         DSAPagedMQALogitsBackend.DEEPGEMM
@@ -1022,6 +1027,15 @@ class DeepseekSparseAttnBackend(
         assert model_runner.req_to_token_pool is not None
         self.req_to_token_pool = model_runner.req_to_token_pool
         self.token_to_kv_pool = model_runner.token_to_kv_pool
+        if (
+            isinstance(self.token_to_kv_pool, SWAKVPool)
+            and hf_config.architectures[0] == "HYV4FlashForConditionalGeneration"
+        ):
+            self._hy4_swa_layers = frozenset(
+                i
+                for i, (_, is_swa) in self.token_to_kv_pool.layers_mapping.items()
+                if is_swa
+            )
         self._kv_shard_pool = get_kv_shard_pool(self.token_to_kv_pool)
         self.hisparse_coordinator = model_runner.hisparse_coordinator
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
@@ -3289,6 +3303,27 @@ class DeepseekSparseAttnBackend(
 
         self.forward_metadata = metadata
 
+    def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
+        if self._hy4_swa_layers and (fm.is_decode() or fm.is_target_verify()):
+            return SharedReadEnds.POST_REPLAY
+        return super().shared_read_ends(fm)
+
+    def _hy4_swa_slots(self, forward_batch, slots):
+        # Hy4 resets this cache every forward, including graph capture.
+        cache = forward_batch.hy4f_layouts
+        key = ("swa_slots", id(slots))
+        if key not in cache:
+            cache[key] = self.token_to_kv_pool.translate_loc_from_full_to_swa(slots)
+        return cache[key]
+
+    def _write_loc_for_layer(self, forward_batch, layer) -> KVWriteLoc:
+        if layer.layer_id not in self._hy4_swa_layers:
+            return KVWriteLoc.for_layer(forward_batch, layer)
+        slots = self._hy4_swa_slots(forward_batch, forward_batch.out_cache_loc)
+        return KVWriteLoc.for_layer(
+            forward_batch, layer, window_locs={SWAKVPool.WINDOW_SUB_POOL: slots}
+        )
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -3361,7 +3396,7 @@ class DeepseekSparseAttnBackend(
             if save_kv_cache:
                 self.kv_layers.layer(layer.layer_id).store_mla(
                     layer,
-                    KVWriteLoc.for_layer(forward_batch, layer),
+                    self._write_loc_for_layer(forward_batch, layer),
                     k,
                     k_rope,
                 )
@@ -3621,6 +3656,12 @@ class DeepseekSparseAttnBackend(
                 # as the slot table) and differ only in the kernel they call.
                 if _has_prefix:
                     assert page_table_1_flattened is not None
+                    if layer.layer_id in self._hy4_swa_layers:
+                        page_table_1_flattened = (
+                            self._hy4_swa_slots(forward_batch, page_table_1_flattened)
+                            .clamp_min(0)
+                            .to(torch.int32)
+                        )
                     kv_cache = dequantize_k_cache_paged_dsa(
                         kv_cache, page_table_1_flattened
                     )
@@ -3793,7 +3834,7 @@ class DeepseekSparseAttnBackend(
             if save_kv_cache:
                 self.kv_layers.layer(layer.layer_id).store_mla(
                     layer,
-                    KVWriteLoc.for_layer(forward_batch, layer),
+                    self._write_loc_for_layer(forward_batch, layer),
                     k,
                     k_rope,
                 )
@@ -5276,7 +5317,7 @@ class DeepseekSparseAttnBackend(
                 k = k[:n_store]
                 k_rope = k_rope[:n_store]
                 cp_store_cache_loc = forward_batch.out_cache_loc[:n_store]
-            write_loc = KVWriteLoc.for_layer(forward_batch, layer)
+            write_loc = self._write_loc_for_layer(forward_batch, layer)
             if cp_store_cache_loc is not None:
                 # cp_store_cache_loc is a prefix of out_cache_loc, so it keeps
                 # the batch's physical mark.
