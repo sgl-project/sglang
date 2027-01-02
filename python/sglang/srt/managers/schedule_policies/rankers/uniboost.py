@@ -93,8 +93,8 @@ class UniBoostRanker(BaseRanker):
             return self.gamma_ada.gamma
         return self.gamma
 
-    def _rank_key(self, r: Req) -> tuple[int, float]:
-        return self.prefill_rank(r, prefill_work(self.tree_cache, r), 0)
+    def _rank_key(self, r: Req, processed_tokens: int) -> tuple[int, float]:
+        return self.prefill_rank(r, prefill_work(self.tree_cache, r), processed_tokens)
 
     def sort(
         self,
@@ -104,4 +104,4 @@ class UniBoostRanker(BaseRanker):
         processed_tokens: int = 0,
         running_reqs: Optional[List[Req]] = None,
     ) -> None:
-        waiting_queue.sort(key=self._rank_key)
+        waiting_queue.sort(key=lambda r: self._rank_key(r, processed_tokens))

@@ -12,6 +12,7 @@ from sglang.srt.managers.schedule_policies.bounded_lpm import BoundedLpmAdmissio
 from sglang.srt.managers.schedule_policies.policy import SchedulePolicy
 from sglang.srt.managers.schedule_policies.rankers.base import (
     BaseRanker,
+    LeaderKey,
     NoMatch,
     QueueMatch,
     prefill_work,
@@ -292,7 +293,7 @@ class SchedulePlanner:
             )
         elif isinstance(plan, QueueMatch):
             temporary_deprioritized = self._compute_prefix_matches(
-                waiting_queue, plan.leader_key
+                waiting_queue, plan.leader_key, processed_tokens=processed_tokens
             )
             ranker.sort(
                 waiting_queue,
@@ -450,7 +451,9 @@ class SchedulePlanner:
     def _compute_prefix_matches(
         self,
         waiting_queue: List[Req],
-        leader_key: Optional[Callable[[Req], float | tuple[float, ...]]] = None,
+        leader_key: Optional[LeaderKey] = None,
+        *,
+        processed_tokens: int = 0,
     ) -> Set[int]:
         temporary_deprioritized: Set[int] = set()
 
@@ -494,7 +497,7 @@ class SchedulePlanner:
 
         if leader_key is not None:
             # The first of a shared-prefix group runs.
-            candidates.sort(key=lambda c: leader_key(c[0]))
+            candidates.sort(key=lambda c: leader_key(c[0], processed_tokens))
 
         seen_in_batch_prefixes: Set[tuple] = set()
         for r, key in candidates:
@@ -570,7 +573,9 @@ class SchedulePlanner:
                     self._match_for_ranking(r)
             rank(waiting_queue, set())
         window = waiting_queue[: plan.window]
-        temporary_deprioritized = self._compute_prefix_matches(window, plan.leader_key)
+        temporary_deprioritized = self._compute_prefix_matches(
+            window, plan.leader_key, processed_tokens=processed_tokens
+        )
         rank(window, temporary_deprioritized)
         # As in LPM and shortest-prefill-first, a request sharing a leader's
         # uncached prefix waits at the end of the queue until the leader has

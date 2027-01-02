@@ -395,7 +395,7 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
         self.assertEqual([req.rid for req in queue], ["short", "other", "long"])
 
     def test_aged_request_leads_its_shared_prefix(self):
-        """A fresh sibling must not push an aged leader behind unrelated work."""
+        """Shared-prefix leaders must follow admission even when the token clock lags."""
         planner = _make_planner(
             "shortest-prefill-first", shortest_prefill_aging_factor=0.5
         )
@@ -412,6 +412,14 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
                     [fresh, other, old], processed_tokens=tokens
                 )
                 self.assertEqual([r.rid for r in order], ["old", "other", "fresh"])
+
+        with self.subTest("the default clock gives no aging credit"):
+            old = _make_req("old", "", [1] * 1000)
+            fresh = _make_req("fresh", "", [1] * 64)
+            other = _make_req("other", "", [9] * 200)
+            fresh.arrival_processed_tokens = other.arrival_processed_tokens = 3000
+            order = planner.calc_priority([old, fresh, other])
+            self.assertEqual([r.rid for r in order], ["fresh", "other", "old"])
 
     def test_aging_bounds_a_wait(self):
         planner = _make_planner(
