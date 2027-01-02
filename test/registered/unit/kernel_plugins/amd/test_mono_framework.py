@@ -651,5 +651,141 @@ class TestMonokernelFramework(CustomTestCase):
         self.assertEqual(deadline_s(30), 15.0)
 
 
+class _Scale:
+    """A standalone provider that the registry can import without a GPU."""
+
+    def __init__(self, weight):
+        self.weight = weight
+
+    def blocker(self, x):
+        return None if x.dtype == self.weight.dtype else "dtype mismatch"
+
+    def warm_up(self):
+        self.factor = self.weight.item()
+
+    def __call__(self, x):
+        return x * self.factor
+
+
+def _pack(weight, *, supported):
+    if not supported:
+        return "unsupported layout"
+    weight.zero_()
+    raise OSError("packing failed")
+
+
+_NOT_A_FACTORY = 123
+
+
+def _blank_refusal():
+    return "   "
+
+
+def _incomplete_handle():
+    return lambda x: x
+
+
+class TestStandaloneOperators(CustomTestCase):
+    def setUp(self):
+        from sglang.kernels.plugin_kernels.amd import operators
+
+        self.ops = operators
+        self.enterContext(patch.dict(operators._REGISTRY, clear=True))
+        self.arch = SimpleNamespace(hip=SimpleNamespace(gcn_arch="test_isa"))
+        self.enterContext(
+            patch.object(operators, "current_arch", return_value=self.arch)
+        )
+        self.register = partial(
+            operators.register, devices=frozenset({"test_isa"}), api_version=(1, 0)
+        )
+
+    def test_only_compatible_factories_can_load(self):
+        """Require the same major API version and at least SGLang's minor version before import."""
+        self.assertIn("registered", self.ops.unavailable("absent"))
+        self.assertIn("registered", self.ops.prepare("absent"))
+        path = "missing_provider:prepare_scale"
+        self.register(name="scale", path=path)
+        self.register(name="scale", path=path)
+        with self.assertRaisesRegex(ValueError, "scale"):
+            self.register(name="scale", path="other:prepare_scale")
+        self.register(name="older", path=path, api_version=(0, 1))
+        self.register(name="newer", path=path, api_version=(2, 1))
+        with patch.object(self.ops, "OPERATOR_API_VERSION", (1, 1)):
+            for name in ("older", "newer", "scale"):
+                self.assertIn("API", self.ops.unavailable(name))
+                self.assertIn("API", self.ops.prepare(name))
+        self.assertIn("missing_provider", self.ops.unavailable("scale"))
+        self.assertIn("missing_provider", self.ops.prepare("scale"))
+        self.arch.hip = None
+        self.assertIn("HIP", self.ops.unavailable("scale"))
+        self.assertIn("HIP", self.ops.prepare("scale"))
+
+    def test_register_rejects_malformed_metadata(self):
+        """Reject malformed names, module paths, device sets, and API versions upfront."""
+        for bad_name in ("", "  "):
+            with self.assertRaises(ValueError):
+                self.register(name=bad_name, path=f"{__name__}:_Scale")
+        for bad_path in ("no_colon", "..rel:fn", "a..b:fn", "mod:not-an-id"):
+            with self.assertRaises(ValueError):
+                self.register(name="bad_path", path=bad_path)
+        for bad_devices in ("test_isa", frozenset(), frozenset({""})):
+            with self.assertRaises(ValueError):
+                self.ops.register(
+                    name="bad_devices",
+                    path=f"{__name__}:_Scale",
+                    devices=bad_devices,
+                    api_version=(1, 0),
+                )
+        for bad_api in ((1,), (1, -1), (True, 0), "1.0"):
+            with self.assertRaises(ValueError):
+                self.ops.register(
+                    name="bad_api",
+                    path=f"{__name__}:_Scale",
+                    devices=frozenset({"test_isa"}),
+                    api_version=bad_api,
+                )
+
+    def test_prepared_calls_keep_their_own_weights(self):
+        """The registry shares factory paths, never bound weights or device state."""
+        self.register(name="scale", path=f"{__name__}:_Scale", api_version=(1, 1))
+        self.assertIsNone(self.ops.unavailable("scale"))
+        first = self.ops.prepare("scale", torch.tensor(2))
+        second = self.ops.prepare("scale", torch.tensor(-3))
+        self.arch.hip.gcn_arch = "other_isa"
+        self.assertIn("other_isa", self.ops.unavailable("scale"))
+        self.assertIn("other_isa", self.ops.prepare("scale", torch.tensor(5)))
+        first.warm_up()
+        second.warm_up()
+        self.assertIsNone(first.blocker(torch.tensor(1)))
+        self.assertEqual(first.blocker(torch.tensor(1.0)), "dtype mismatch")
+        self.assertEqual(second(first(torch.tensor(7))).item(), -42)
+
+    def test_only_refusal_allows_fallback(self):
+        """An OSError from packing is fatal even if the same error at import is safe."""
+        self.register(name="pack", path=f"{__name__}:_pack")
+        weight = torch.ones(1)
+        with self.assertLogs(self.ops.logger, level="WARNING"):
+            refusal = self.ops.prepare("pack", weight, supported=False)
+        self.assertEqual(refusal, "unsupported layout")
+        self.assertEqual(weight.item(), 1)
+        with self.assertRaisesRegex(OSError, "packing failed"):
+            self.ops.prepare("pack", weight, supported=True)
+        self.assertEqual(weight.item(), 0)
+
+        self.register(name="non_callable", path=f"{__name__}:_NOT_A_FACTORY")
+        with self.assertRaises(TypeError):
+            self.ops.unavailable("non_callable")
+        with self.assertRaises(TypeError):
+            self.ops.prepare("non_callable")
+
+        self.register(name="blank", path=f"{__name__}:_blank_refusal")
+        with self.assertRaisesRegex(ValueError, "without a reason"):
+            self.ops.prepare("blank")
+
+        self.register(name="incomplete", path=f"{__name__}:_incomplete_handle")
+        with self.assertRaisesRegex(TypeError, "Prepared"):
+            self.ops.prepare("incomplete")
+
+
 if __name__ == "__main__":
     unittest.main()
