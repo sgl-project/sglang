@@ -230,5 +230,95 @@ class TestCutlassMoeTuneMaxNumTokens(CustomTestCase):
                         )
 
 
+class TestCutlassFp4OutputAllocation(CustomTestCase):
+    def test_prequantized_fp4_output_width_is_independent_of_gating(self):
+        """Packed NVFP4 inputs have width hidden_size // 2 whether or not the
+        MoE MLP is gated, so the allocated FC2 output must always have width
+        hidden_size (2 * x.shape[1]) when x_sf is present."""
+        from flashinfer.fused_moe.core import ActivationType
+
+        num_tokens = 4
+        for is_gated, activation, prequantized, expected_act in (
+            (False, "relu2", True, ActivationType.Relu2),
+            (True, "silu", True, ActivationType.Swiglu),
+            (True, "gelu", True, ActivationType.Geglu),
+            (False, "relu2", False, ActivationType.Relu2),
+            (True, "silu", False, ActivationType.Swiglu),
+        ):
+            with self.subTest(
+                is_gated=is_gated, activation=activation, prequantized=prequantized
+            ):
+                dispatch_output = _dispatch_output(num_tokens)
+                if prequantized:
+                    dispatch_output = dispatch_output._replace(
+                        hidden_states=torch.zeros(
+                            num_tokens, HIDDEN // 2, dtype=torch.uint8
+                        ),
+                        hidden_states_scale=torch.zeros(
+                            num_tokens, HIDDEN // 16, dtype=torch.uint8
+                        ),
+                    )
+
+                w13_rows = 2 * INTERMEDIATE if is_gated else INTERMEDIATE
+                quant_info = FlashInferCutlassMoeQuantInfo(
+                    quant_type="fp4",
+                    w13_weight=torch.zeros(
+                        NUM_LOCAL_EXPERTS, w13_rows, HIDDEN // 2, dtype=torch.uint8
+                    ),
+                    w2_weight=torch.zeros(
+                        NUM_LOCAL_EXPERTS, HIDDEN, INTERMEDIATE // 2, dtype=torch.uint8
+                    ),
+                    quant_scales=[
+                        torch.ones(NUM_LOCAL_EXPERTS, dtype=torch.float32),
+                        torch.zeros(
+                            NUM_LOCAL_EXPERTS,
+                            w13_rows,
+                            HIDDEN // 16,
+                            dtype=torch.uint8,
+                        ),
+                        torch.ones(NUM_LOCAL_EXPERTS, dtype=torch.float32),
+                        torch.ones(NUM_LOCAL_EXPERTS, dtype=torch.float32),
+                        torch.zeros(
+                            NUM_LOCAL_EXPERTS,
+                            HIDDEN,
+                            INTERMEDIATE // 16,
+                            dtype=torch.uint8,
+                        ),
+                        torch.ones(NUM_LOCAL_EXPERTS, dtype=torch.float32),
+                    ],
+                )
+                runner_config = MoeRunnerConfig(
+                    activation=activation,
+                    is_gated=is_gated,
+                    layer=_SingleRankMoeLayer(),
+                )
+
+                kwargs_seen = {}
+
+                def fused_moe_stub(**kwargs):
+                    kwargs_seen.update(kwargs)
+                    return [kwargs["output"]]
+
+                with (
+                    get_context().override_server_args(),
+                    get_parallel().override(tp_group=None),
+                    mock.patch(
+                        target=CUTLASS_FUSED_MOE_IMPORT,
+                        return_value=(fused_moe_stub, ActivationType),
+                    ),
+                ):
+                    result = _run_flashinfer_cutlass(
+                        dispatch_output=dispatch_output,
+                        quant_info=quant_info,
+                        runner_config=runner_config,
+                    )
+
+                self.assertEqual(kwargs_seen["output"].shape, (num_tokens, HIDDEN))
+                self.assertEqual(kwargs_seen["activation_type"], expected_act)
+                self.assertEqual(result.shape, (num_tokens, HIDDEN))
+                self.assertEqual(result.dtype, torch.bfloat16)
+                self.assertEqual(kwargs_seen["input_sf"] is not None, prequantized)
+
+
 if __name__ == "__main__":
     unittest.main()
