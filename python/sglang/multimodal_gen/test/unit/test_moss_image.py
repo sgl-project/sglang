@@ -910,6 +910,7 @@ def test_layerwise_offload_preserves_requests_and_streams(
         SimpleNamespace(
             performance_mode="manual",
             pin_cpu_memory=True,
+            layerwise_background_copy=False,
             layerwise_tuning_for=lambda *args, **kwargs: (
                 1,
                 resident_layers,

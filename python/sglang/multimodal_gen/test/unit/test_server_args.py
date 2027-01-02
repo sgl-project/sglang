@@ -1678,6 +1678,43 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                 },
             )
 
+    def test_layerwise_background_copy_platform_validation(self):
+        cases = (
+            ("discrete_cuda", True, False, False, True),
+            ("discrete_rocm", False, True, False, True),
+            ("unified_cuda", True, False, True, False),
+            ("unified_rocm", False, True, True, False),
+            ("non_gpu", False, False, False, False),
+        )
+        for name, is_cuda, is_rocm, shared_memory, accepted in cases:
+            with (
+                self.subTest(case=name),
+                patch.object(
+                    PipelineConfig, "from_kwargs", return_value=PipelineConfig()
+                ),
+                mock_cuda_platform(),
+                patch.object(current_platform, "is_cuda", return_value=is_cuda),
+                patch.object(current_platform, "is_rocm", return_value=is_rocm),
+                patch.object(
+                    current_platform,
+                    "device_shares_host_memory",
+                    return_value=shared_memory,
+                ),
+            ):
+                if accepted:
+                    args = ServerArgs.from_dict(
+                        {"model_path": "/fake", "layerwise_background_copy": True}
+                    )
+                    self.assertTrue(args.layerwise_background_copy)
+                else:
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        "discrete NVIDIA or AMD GPU with separate host and device memory",
+                    ):
+                        ServerArgs.from_dict(
+                            {"model_path": "/fake", "layerwise_background_copy": True}
+                        )
+
     def test_component_residency_resolves_exact_group_and_all_precedence(self):
         assignments = normalize_component_residency(
             [

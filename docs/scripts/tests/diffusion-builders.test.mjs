@@ -1703,3 +1703,128 @@ test("default-flag policy enforces contextual exemptions for ROCm Ring AITER, As
   const animaXeon = resolve(anima, { hw: "xeon", execution: "eager" });
   assert.equal(animaXeon.builder.resolvedSettings.attention, "Auto (AMX / Torch SDPA)");
 });
+
+test("layerwise background copy is wired only onto discrete NVIDIA/AMD pageable-offload recipes", () => {
+  const magi = get("SandAI/MAGI-2.mdx");
+  const magiPreview = get("SandAI/MAGI-2-preview.mdx");
+  const h3 = get("/MiniMax/MiniMax-H3.mdx");
+  const wan22 = get("/Wan/Wan2.2.mdx");
+
+  // MAGI-2 Base: --pin-cpu-memory false RTX prefetch, 1x H200 BF16, and RTX 5090 offload emit it;
+  // resident configs, verified H200 configs, and Ascend 950 never do.
+  for (const overrides of [
+    { hw: "rtx5090", gpus_per_node: 1, checkpoint: "gptq_int4", profile: "rtx_prefetch" },
+    { hw: "rtxpro6000", gpus_per_node: 1, checkpoint: "gptq_int4", profile: "rtx_prefetch" },
+    { hw: "rtx5090", gpus_per_node: 1, checkpoint: "nvfp4_prequant", profile: "nvfp4_w4a4" },
+    { hw: "h200", gpus_per_node: 1, checkpoint: "official", profile: "dense" },
+  ]) {
+    const res = resolve(magi, overrides);
+    assert.deepEqual(res.builder.errors, []);
+    assert.ok(res.flags.includes("--layerwise-background-copy"), JSON.stringify(overrides));
+  }
+  for (const overrides of [
+    { hw: "mi355x", gpus_per_node: 8, checkpoint: "official", profile: "dense" },
+    { hw: "b300", gpus_per_node: 4, checkpoint: "official", profile: "fp8_dense" },
+    { hw: "h200", gpus_per_node: 4, checkpoint: "official", profile: "dense" },
+    { hw: "ascend950", gpus_per_node: 8, checkpoint: "official", profile: "mxfp8" },
+  ]) {
+    const res = resolve(magi, overrides);
+    assert.deepEqual(res.builder.errors, []);
+    assert.ok(!res.flags.includes("--layerwise-background-copy"), JSON.stringify(overrides));
+  }
+
+  // MAGI-2 Preview: 2x H200 offload emits it; 4x/8x H200 resident do not.
+  assert.ok(resolve(magiPreview, { hw: "h200", gpus_per_node: 2 }).flags.includes("--layerwise-background-copy"));
+  assert.ok(!resolve(magiPreview, { hw: "h200", gpus_per_node: 4 }).flags.includes("--layerwise-background-copy"));
+  assert.ok(!resolve(magiPreview, { hw: "h200", gpus_per_node: 8 }).flags.includes("--layerwise-background-copy"));
+
+  // MiniMax-H3: unverified multi-GPU discrete NVIDIA/AMD offload emits it on nightly/shell
+  // recipes; resident, FSDP, verified 1x/2x consumer recipes, pinned v1.0.1 datacenter Docker
+  // recipes, DGX Spark, Arc B70, and Xeon (both auto and explicit offload) never do.
+  const h3Engine = createCommandEngine(h3);
+  const h3Env = { HOST_IP: "0.0.0.0", PORT: "30010", MEDIA_DIR: "/data" };
+  const h3Placement = h3.overlayDims.find((d) => d.id === "placement");
+  const h3Flags = (overrides) => {
+    const s = selection(h3, overrides);
+    const opt = h3Placement.options.find((o) => o.id === s.placement);
+    const extra = typeof opt.flags === "function" ? opt.flags(s) : (opt.flags || []);
+    return [...resolve(h3, overrides).flags, ...extra];
+  };
+  for (const overrides of [
+    { hw: "rtx4090", gpus_per_node: 4, placement: "auto" },
+    { hw: "rtx5090", gpus_per_node: 4, placement: "auto" },
+    { hw: "mi355x", gpus_per_node: 4, placement: "offload" },
+    { hw: "gb300", gpus_per_node: 4, placement: "offload" },
+  ]) {
+    assert.ok(h3Flags(overrides).includes("--layerwise-background-copy"), JSON.stringify(overrides));
+  }
+  // Multi-GPU consumer Docker commands fall back to sglang-nightly:dev, which supports the flag.
+  for (const hw of ["rtx4090", "rtx5090"]) {
+    const s = selection(h3, { hw, gpus_per_node: 4, placement: "auto" });
+    const dockerCmd = h3Engine.renderCommand(h3.commandBuilder.resolveDeployment(s), s, h3Env, "docker");
+    assert.match(dockerCmd, /lmsysorg\/sglang-nightly:dev/, hw);
+    assert.match(dockerCmd, /--layerwise-background-copy/, hw);
+  }
+  for (const overrides of [
+    { hw: "b200", gpus_per_node: 8, placement: "resident" },
+    { hw: "b200", gpus_per_node: 4, placement: "offload" },
+    { hw: "b300", gpus_per_node: 4, placement: "offload" },
+    { hw: "h200", gpus_per_node: 4, placement: "offload" },
+    { hw: "h100", gpus_per_node: 4, placement: "offload" },
+    { hw: "a100", gpus_per_node: 4, placement: "offload" },
+    { hw: "mi355x", gpus_per_node: 8, placement: "resident" },
+    { hw: "dgx-spark", gpus_per_node: 1, placement: "offload" },
+    { hw: "b70", gpus_per_node: 4, placement: "offload" },
+    { hw: "rtx5090", gpus_per_node: 1, placement: "offload" },
+    { hw: "rtx5090", gpus_per_node: 2, placement: "offload" },
+    { hw: "xeon", nodes: 1, gpus_per_node: 0, placement: "auto" },
+    { hw: "xeon", nodes: 1, gpus_per_node: 0, placement: "offload" },
+  ]) {
+    assert.ok(!h3Flags(overrides).includes("--layerwise-background-copy"), JSON.stringify(overrides));
+  }
+  // Pinned v1.0.1 datacenter Docker commands must not emit --layerwise-background-copy.
+  for (const hw of ["b200", "b300", "h200", "h100", "a100"]) {
+    const s = selection(h3, { hw, gpus_per_node: 4, placement: "offload" });
+    const dockerCmd = h3Engine.renderCommand(h3.commandBuilder.resolveDeployment(s), s, h3Env, "docker");
+    assert.match(dockerCmd, /lmsysorg\/sglang:v1\.0\.1/, hw);
+    assert.doesNotMatch(dockerCmd, /--layerwise-background-copy/, hw);
+  }
+
+  // Wan2.2: discrete Local AI NVIDIA and AMD offload recipes emit it;
+  // pinned v1.0.1 datacenter Docker recipes, resident recipes, DGX Spark (even under offload),
+  // Ascend, and Xeon never do.
+  const wan22Engine = createCommandEngine(wan22);
+  const wan22Env = { HOST_IP: "0.0.0.0", PORT: "30000" };
+  for (const overrides of [
+    { hw: "rtx5090", gpus_per_node: 1, variant: "t2v-14b", placement: "auto" },
+    { hw: "rtx4090", gpus_per_node: 4, variant: "t2v-14b", placement: "auto" },
+    { hw: "rtxpro6000", gpus_per_node: 1, variant: "t2v-14b", placement: "offload" },
+    { hw: "mi355x", gpus_per_node: 4, variant: "t2v-14b", placement: "auto" },
+  ]) {
+    const res = resolve(wan22, overrides);
+    assert.deepEqual(res.builder.errors, []);
+    assert.ok(res.flags.includes("--layerwise-background-copy"), JSON.stringify(overrides));
+  }
+  for (const overrides of [
+    { hw: "b200", gpus_per_node: 4, variant: "t2v-14b", placement: "auto" },
+    { hw: "b200", gpus_per_node: 4, variant: "t2v-14b", placement: "offload" },
+    { hw: "b300", gpus_per_node: 4, variant: "t2v-14b", placement: "offload" },
+    { hw: "h200", gpus_per_node: 4, variant: "t2v-14b", placement: "offload" },
+    { hw: "h100", gpus_per_node: 4, variant: "t2v-14b", placement: "offload" },
+    { hw: "mi355x", gpus_per_node: 4, variant: "t2v-14b", placement: "resident" },
+    { hw: "dgx-spark", gpus_per_node: 1, variant: "t2v-14b", placement: "auto" },
+    { hw: "dgx-spark", gpus_per_node: 1, variant: "t2v-14b", placement: "offload" },
+    { hw: "a3", gpus_per_node: 8, variant: "t2v-14b", placement: "auto" },
+    { hw: "xeon", gpus_per_node: 1, variant: "t2v-14b", placement: "auto" },
+  ]) {
+    const res = resolve(wan22, overrides);
+    assert.deepEqual(res.builder.errors, []);
+    assert.ok(!res.flags.includes("--layerwise-background-copy"), JSON.stringify(overrides));
+  }
+  for (const hw of ["b200", "b300", "h200", "h100"]) {
+    const s = selection(wan22, { hw, gpus_per_node: 4, variant: "t2v-14b", placement: "offload" });
+    const dockerCmd = wan22Engine.renderCommand(wan22.commandBuilder.resolveDeployment(s), s, wan22Env, "docker");
+    assert.match(dockerCmd, /lmsysorg\/sglang:v1\.0\.1/, hw);
+    assert.doesNotMatch(dockerCmd, /--layerwise-background-copy/, hw);
+  }
+});

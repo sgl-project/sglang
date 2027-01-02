@@ -1,3 +1,4 @@
+import copy
 import gc
 import os
 import pathlib
@@ -37,6 +38,9 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise import (
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise import (
     mixin,
 )
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise import (
+    staged as staged_weights,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
     RESIDENCY_LIFETIME_PERMANENT,
     RESIDENCY_LIFETIME_STAGE,
@@ -46,6 +50,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
     LayerwiseOffloadManager,
     compute_streamed_layers,
+    is_offload_placeholder,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
@@ -180,6 +185,7 @@ class _LayerwiseComponent(torch.nn.Module, LayerwiseOffloadableModuleMixin):
 
 
 class _TestServerArgs(SimpleNamespace):
+    layerwise_background_copy = ServerArgs.layerwise_background_copy
     canonical_residency_mode = ServerArgs.canonical_residency_mode
     configured_residency_mode = ServerArgs.configured_residency_mode
     explicit_residency_mode = ServerArgs.explicit_residency_mode
@@ -2062,6 +2068,44 @@ def test_blocking_prepare_waits_for_residents_only(monkeypatch):
     assert all(entry[2] is True for entry in after)
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires CUDA",
+)
+def test_released_layer_stays_mapped_until_compute_finishes():
+    # expandable segments are unmapped without a device-wide wait
+    settings = torch._C._accelerator_getAllocatorSettings()
+    parts = [part.strip() for part in settings.split(",") if part.strip()]
+    others = [part for part in parts if not part.startswith("expandable_segments:")]
+    torch._C._accelerator_setAllocatorSettings(
+        ",".join([*others, "expandable_segments:True"])
+    )
+    try:
+        model = torch.nn.Module()
+        model.blocks = torch.nn.ModuleList(
+            [torch.nn.Linear(4096, 4096) for _ in range(2)]
+        )
+        manager = _resident_manager(model, num_layers=2)
+        busy = torch.zeros(1 << 28, device="cuda")
+        # a cached block of the compute stream would hide a missing wait
+        torch.cuda.empty_cache()
+        reserved = torch.cuda.memory_reserved()
+        for _ in range(500):
+            busy.add_(1)
+        manager.release_layer(0)
+        torch.cuda.empty_cache()
+        assert torch.cuda.memory_reserved() < reserved
+        assert torch.cuda.current_stream().query()
+    finally:
+        has_expandable = len(others) != len(parts)
+        restore = (
+            settings
+            if has_expandable
+            else ",".join([*others, "expandable_segments:False"])
+        )
+        torch._C._accelerator_setAllocatorSettings(restore)
+
+
 def test_warmup_prepare_prefetches_the_layer_that_runs_first(monkeypatch):
     # At load time residency is not armed yet, so there is no resident set and
     # the forward will start at layer 0 whatever the policy says. Deriving the
@@ -2635,6 +2679,47 @@ class _RunnableBlockModel(torch.nn.Module):
     def __init__(self, n: int) -> None:
         super().__init__()
         self.blocks = torch.nn.ModuleList([_OrderedLinearLayer(1.0) for _ in range(n)])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
+def test_background_copies_deliver_current_host_weights(monkeypatch):
+    """A layer runs on its complete host weights, even updated before its copy is joined."""
+    monkeypatch.setattr(staged_weights, "_SLOT_BYTES", 1 << 16)
+    reference = torch.nn.Sequential(*[torch.nn.Linear(1024, 1024) for _ in range(4)])
+    # a transposed weight keeps its own strided host buffer
+    reference[1].weight.data = reference[1].weight.data.t().contiguous().t()
+    model = torch.nn.Module()
+    model.blocks = copy.deepcopy(reference)
+    reference.cuda()
+    with torch.inference_mode():
+        manager = LayerwiseOffloadManager(
+            model=model,
+            layers_attr_str="blocks",
+            num_layers=4,
+            enabled=True,
+            pin_cpu_memory=False,
+            background_copy=True,
+        )
+        hidden = torch.randn(8, 1024, device="cuda")
+        for _ in range(3):
+            assert torch.equal(model.blocks(hidden), reference(hidden))
+            # the forward leaves the first layer's copy for the next one in flight
+            assert 0 in manager._staged_copies
+            assert is_offload_placeholder(model.blocks[0].weight)
+            update = torch.randn(1024, 1024)
+            manager.update_cpu_weights({"blocks.0.weight": update})
+            reference[0].weight.copy_(update)
+        manager.set_use_dtype(torch.bfloat16)
+        reference.bfloat16()
+        hidden = hidden.bfloat16()
+        for _ in range(2):
+            assert torch.equal(model.blocks(hidden), reference(hidden))
+            # models read the dtype while the first layer is still in flight
+            assert 0 in manager._staged_copies
+            assert model.blocks[0].weight.dtype == torch.bfloat16
+        manager.load_all_layers()
+        manager.remove_forward_hooks()
+        assert torch.equal(model.blocks(hidden), reference(hidden))
 
 
 def test_strided_forward_leaves_exactly_the_resident_set(monkeypatch):

@@ -187,6 +187,7 @@ def _run_requests(
             SimpleNamespace(
                 performance_mode="speed",
                 pin_cpu_memory=True,
+                layerwise_background_copy=False,
                 layerwise_tuning_for=lambda *args, **kwargs: (
                     1,
                     0,

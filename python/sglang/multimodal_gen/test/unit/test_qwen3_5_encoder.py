@@ -307,6 +307,7 @@ def test_native_layerwise_and_weight_updates(
         SimpleNamespace(
             performance_mode="manual",
             pin_cpu_memory=True,
+            layerwise_background_copy=False,
             layerwise_tuning_for=lambda *args, **kwargs: (
                 1,
                 resident_layers,

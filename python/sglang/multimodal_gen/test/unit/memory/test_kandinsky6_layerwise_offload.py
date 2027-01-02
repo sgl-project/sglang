@@ -236,6 +236,7 @@ def test_layerwise_groups_preserve_repeated_forwards(component, resident_layers)
             SimpleNamespace(
                 performance_mode="speed",
                 pin_cpu_memory=True,
+                layerwise_background_copy=False,
                 layerwise_tuning_for=lambda *args, **kwargs: (
                     1,
                     resident_layers,

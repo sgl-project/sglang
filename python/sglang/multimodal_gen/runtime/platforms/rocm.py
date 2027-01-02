@@ -34,6 +34,13 @@ from sglang.srt.utils import (
 logger = init_logger(__name__)
 
 
+@lru_cache(maxsize=None)
+def _device_is_integrated(device_index: int) -> bool:
+    # A static device property, asked on every planner cost evaluation.
+    props = torch.cuda.get_device_properties(device_index)
+    return bool(props.is_integrated) or str(props.gcnArchName).startswith("gfx1151")
+
+
 # ROCm uses the same torch.cuda interface
 class RocmPlatform(Platform):
     _enum = PlatformEnum.ROCM
@@ -101,6 +108,15 @@ class RocmPlatform(Platform):
             free_gpu_memory = float(tensor.item())
 
         return free_gpu_memory / (1 << 30)
+
+    @classmethod
+    def device_shares_host_memory(cls) -> bool:
+        if not torch.cuda.is_available():
+            return False
+        try:
+            return _device_is_integrated(torch.cuda.current_device())
+        except (RuntimeError, AssertionError):
+            return False
 
     @classmethod
     def get_attn_backend_cls_str(

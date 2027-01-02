@@ -19,7 +19,13 @@ export const config = (() => {
   const extraFlagsOf = (gpus) => {
     if (gpus === 8)
       return ["--pipeline-config-path {{PIPELINE_CONFIG}}", "--performance-mode speed"];
-    if (gpus === 2) return ["--performance-mode memory", "--dit-layerwise-offload", "--dit-offload-prefetch-size 1"];
+    if (gpus === 2)
+      return [
+        "--performance-mode memory",
+        "--dit-layerwise-offload",
+        "--dit-offload-prefetch-size 1",
+        "--layerwise-background-copy",
+      ];
     return ["--performance-mode speed"];
   };
 

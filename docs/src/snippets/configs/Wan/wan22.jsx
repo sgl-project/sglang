@@ -129,6 +129,8 @@ export const config = (() => {
         else if (s.hw === "h100" && gpus === 4) flags.push("--cfg-parallel-size 1");
         if (sp > 1) flags.push("--ulysses-degree " + sp);
         if (placement === "offload") {
+          // NVIDIA datacenter Docker commands stay pinned to lmsysorg/sglang:v1.0.1,
+          // which pre-dates --layerwise-background-copy.
           flags.push("--dit-layerwise-offload true");
         } else {
           flags.push("--performance-mode speed");
@@ -186,17 +188,27 @@ export const config = (() => {
         ) {
           // One active TP-sharded expert (7-14 GiB) fits on GPU via component offload
           // while streaming UMT5 and keeping the tiny (~0.5 GiB) Wan VAE resident.
-          flags.push("--performance-mode memory", "--layerwise-offload-components text_encoder");
+          flags.push(
+            "--performance-mode memory",
+            "--layerwise-offload-components text_encoder",
+            "--layerwise-background-copy",
+          );
         } else if (s.hw === "rtxpro6000" || s.hw === "dgx-spark") {
           flags.push("--dit-layerwise-offload true");
-          if (s.hw === "dgx-spark") {
+          if (s.hw === "rtxpro6000") {
+            flags.push("--layerwise-background-copy");
+          } else {
             warnings.push(
               "DGX Spark shares 128 GB unified memory between CPU and GPU; Resident (--performance-mode speed) is preferred over offload for Wan2.2 (~67.5 GiB A14B).",
             );
           }
         } else {
           // Keep the tiny (~0.5 GiB) Wan VAE resident while streaming DiT and UMT5.
-          flags.push("--performance-mode memory", "--layerwise-offload-components dit,text_encoder");
+          flags.push(
+            "--performance-mode memory",
+            "--layerwise-offload-components dit,text_encoder",
+            "--layerwise-background-copy",
+          );
         }
         if (s.precision === "fp8") {
           flags.push("--quantization fp8");
@@ -207,7 +219,7 @@ export const config = (() => {
       }
     } else {
       if (placement === "resident") flags.push("--performance-mode speed");
-      else flags.push("--dit-layerwise-offload true");
+      else flags.push("--dit-layerwise-offload true", "--layerwise-background-copy");
       if (fast) {
         gpus = 4;
         cfg = 2;

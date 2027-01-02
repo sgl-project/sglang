@@ -214,6 +214,34 @@ class TestRocmPlatformDetection(unittest.TestCase):
         ):
             self.assertIsNone(platforms.rocm_platform_plugin())
 
+    def test_device_shares_host_memory_detects_integrated_and_strix_halo(self):
+        rocm = importlib.import_module("sglang.multimodal_gen.runtime.platforms.rocm")
+        cases = (
+            ("discrete_mi350x", 0, "gfx950:sramecc+:xnack-", False),
+            ("integrated_apu", 1, "gfx942:sramecc+:xnack-", True),
+            ("strix_halo_fallback", 0, "gfx1151", True),
+        )
+        for name, is_integrated, gcn_arch, expected in cases:
+            rocm._device_is_integrated.cache_clear()
+            try:
+                with (
+                    self.subTest(case=name),
+                    patch.object(torch.cuda, "is_available", return_value=True),
+                    patch.object(torch.cuda, "current_device", return_value=0),
+                    patch.object(
+                        torch.cuda,
+                        "get_device_properties",
+                        return_value=SimpleNamespace(
+                            is_integrated=is_integrated, gcnArchName=gcn_arch
+                        ),
+                    ),
+                ):
+                    self.assertIs(
+                        rocm.RocmPlatform.device_shares_host_memory(), expected
+                    )
+            finally:
+                rocm._device_is_integrated.cache_clear()
+
 
 class TestDiffusionPlatformPlugins(unittest.TestCase):
     def setUp(self):
