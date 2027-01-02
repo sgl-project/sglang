@@ -12,6 +12,7 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
 )
 from sglang.srt.arg_groups.overrides import declare_resolution
+from sglang.srt.disaggregation.registry import get_transfer_backend_loader
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import attn_dp_enabled_of, num_dp_ranks_of
 
@@ -44,6 +45,8 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             "disaggregation transfer backend 'mooncake_tcp' -> mooncake "
             "with MC_FORCE_TCP=1 (TCP transport, no RDMA)"
         )
+
+    get_transfer_backend_loader(cfg.disaggregation_transfer_backend)
 
     if cfg.disaggregation_mode != "null" and cfg.allow_auto_truncate:
         raise ValueError(

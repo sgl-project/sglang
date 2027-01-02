@@ -712,7 +712,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         bootstrap_port: int,
         max_total_num_tokens: int,
         num_reserved_decode_tokens: int,
-        transfer_backend: TransferBackend,
+        transfer_backend: str,
         draft_kv_ring: Optional[DFlashDraftKVRing],
         corrector_context: Optional[CorrectorContext] = None,
         corrector_on_wire: bool = False,

@@ -648,7 +648,7 @@ class PrefillBootstrapQueue:
         scheduler: Scheduler,
         request_retirer: RequestRetirer,
         scheduler_stage_metrics: SchedulerStageMetricsRecorder,
-        transfer_backend: TransferBackend,
+        transfer_backend: str,
         draft_kv_ring: Optional[DFlashDraftKVRing],
         corrector_context: Optional[CorrectorContext] = None,
         corrector_on_wire: bool = False,

@@ -32,6 +32,11 @@ class TransportId(enum.IntEnum):
     NIXL = 2
     MORI = 3
     ASCEND = 4
+    EXTERNAL = 255
+
+    @classmethod
+    def for_backend(cls, name: str) -> TransportId:
+        return next((item for item in cls if item.name.lower() == name), cls.EXTERNAL)
 
 
 class MsgType(enum.IntEnum):

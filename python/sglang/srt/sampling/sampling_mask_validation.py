@@ -24,7 +24,7 @@ def validate_sampling_mask_request(
     max_tokens: int,
     spec_algorithm: SpeculativeAlgorithm,
     disaggregation_mode: DisaggregationMode,
-    transfer_backend: TransferBackend,
+    transfer_backend: str,
 ) -> Optional[str]:
     """Return an error when this server cannot return the request's masks.
 

@@ -1948,9 +1948,7 @@ class Scheduler(
         self.disagg_decode_transfer_queue = None
         self.disagg_decode_admit_cap = None
 
-        self.transfer_backend = TransferBackend(
-            get_disagg().disaggregation_transfer_backend
-        )
+        self.transfer_backend = get_disagg().disaggregation_transfer_backend
 
         # In rust-server mode the KV bootstrap server is already up before the
         # PrefillBootstrapQueue's KVManager below registers to it (synchronously;

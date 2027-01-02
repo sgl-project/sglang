@@ -469,7 +469,7 @@ class CommonKVManager(BaseKVManager):
             envs.SGLANG_DISAGGREGATION_MAX_HEADER_VER.get(),
         )
         self.wire_codec = WireCodec(
-            transport=TransportId[self.transfer_backend.upper()],
+            transport=TransportId.for_backend(self.transfer_backend),
             versions=self.supported_versions,
             bodies=self.wire_bodies,
         )
@@ -2306,9 +2306,11 @@ class CommonKVManager(BaseKVManager):
             return False
         # A mismatched prefill fails only the requests routed to it: in a
         # router pool, raising here would take down this whole decode.
-        if (
+        # Older bootstrap servers may omit the name. Only built-ins have
+        # distinct wire IDs that can identify them without it.
+        if info.transfer_backend != self.transfer_backend and (
             info.transfer_backend is not None
-            and info.transfer_backend != self.transfer_backend
+            or self.wire_codec.transport == TransportId.EXTERNAL
         ):
             logger.error(
                 f"Transfer backend mismatch: prefill server {bootstrap_addr} uses "
