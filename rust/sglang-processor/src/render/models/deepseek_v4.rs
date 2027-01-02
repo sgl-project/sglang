@@ -20,7 +20,7 @@ use super::pydantic_dump::{
     continues_final_message, validate_tool_declaration, validated_tool_dump_compact,
 };
 use crate::py::python_json_compact;
-use crate::reasoning::{normalized_request_effort, requested_thinking};
+use crate::reasoning::{normalized_request_effort, requested_effort, requested_thinking};
 use crate::render::template::ChatInput;
 
 /// The checkpoint tokenizer's image token; recipe's bundled tokenizer spells it `<｜image｜>`.
@@ -378,17 +378,41 @@ fn convert(body: Map<String, Value>) -> Result<ConversationRequest, String> {
         .map_err(|error| error.to_string())
 }
 
-/// `serving_chat.py`: kwargs `thinking` wins, then what `reasoning` and the
-/// effort imply, then the server's default kwargs and `SGLANG_DEFAULT_THINKING`.
+fn folded_kwargs_thinking<'a>(get: impl Fn(&str) -> Option<&'a Value>) -> Option<bool> {
+    if get("reasoning_effort").and_then(Value::as_str) == Some("none") {
+        return Some(false);
+    }
+    if let Some(mode) = get("thinking_mode").and_then(Value::as_str)
+        && (mode == "thinking" || mode == "chat")
+    {
+        return Some(mode == "thinking");
+    }
+    if let Some(thinking) = get("thinking").filter(|v| !v.is_null()) {
+        return Some(minijinja::Value::from_serialize(thinking).is_true());
+    }
+    if let Some(enable) = get("enable_thinking").filter(|v| !v.is_null()) {
+        return Some(minijinja::Value::from_serialize(enable).is_true());
+    }
+    None
+}
+
+/// `serving_chat.py` + `thinking_kwargs_as_thinking`: `reasoning_effort="none"` wins,
+/// then `thinking_mode`, `thinking`, `enable_thinking`, `reasoning`, folded defaults, and env.
 pub(crate) fn thinking(request: &Value, defaults: &HashMap<String, Value>) -> bool {
-    if let Some(thinking) = request["chat_template_kwargs"].get("thinking") {
-        return minijinja::Value::from_serialize(thinking).is_true();
+    if requested_effort(request)
+        .and_then(Value::as_str)
+        .is_some_and(|e| e == "none" || e == "off")
+    {
+        return false;
+    }
+    if let Some(thinking) = folded_kwargs_thinking(|k| request["chat_template_kwargs"].get(k)) {
+        return thinking;
     }
     if let Some(thinking) = requested_thinking(request) {
         return thinking;
     }
-    if let Some(thinking) = defaults.get("thinking") {
-        return minijinja::Value::from_serialize(thinking).is_true();
+    if let Some(thinking) = folded_kwargs_thinking(|k| defaults.get(k)) {
+        return thinking;
     }
     std::env::var("SGLANG_DEFAULT_THINKING")
         .is_ok_and(|v| ["true", "1", "yes", "y"].contains(&v.to_lowercase().as_str()))
@@ -672,6 +696,50 @@ fn attach_task(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn thinking_resolves_aliases_effort_none_and_folded_defaults() {
+        let map = |v: Value| -> HashMap<String, Value> {
+            v.as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, val)| (k.clone(), val.clone()))
+                .collect()
+        };
+        let on_defaults = map(json!({"thinking": true}));
+        let off_defaults = map(json!({"thinking": false}));
+
+        assert!(!thinking(
+            &json!({"chat_template_kwargs": {"enable_thinking": false}}),
+            &on_defaults,
+        ));
+        assert!(thinking(
+            &json!({"chat_template_kwargs": {"thinking_mode": "thinking"}}),
+            &off_defaults,
+        ));
+        assert!(!thinking(
+            &json!({"chat_template_kwargs": {"thinking": true, "thinking_mode": "chat"}}),
+            &on_defaults,
+        ));
+        assert!(thinking(
+            &json!({"chat_template_kwargs": {"thinking": true, "enable_thinking": false}}),
+            &off_defaults,
+        ));
+        for req in [
+            json!({"reasoning_effort": "none", "chat_template_kwargs": {"thinking": true}}),
+            json!({"reasoning_effort": "none", "chat_template_kwargs": {"thinking_mode": "thinking"}}),
+            json!({"chat_template_kwargs": {"reasoning_effort": "none", "thinking": true}}),
+            json!({"chat_template_kwargs": {"reasoning_effort": "none", "thinking_mode": "thinking"}}),
+        ] {
+            assert!(!thinking(&req, &on_defaults), "{req}");
+        }
+        assert!(thinking(&json!({}), &map(json!({"enable_thinking": true}))));
+        assert!(!thinking(&json!({}), &map(json!({"thinking_mode": "chat"}))));
+        assert!(thinking(
+            &json!({"chat_template_kwargs": {"thinking": true}}),
+            &map(json!({"reasoning_effort": "none"})),
+        ));
+    }
 
     #[test]
     fn message_tools_validation_stripping_and_tool_choice_parity() {
