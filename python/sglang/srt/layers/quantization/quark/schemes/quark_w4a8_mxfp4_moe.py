@@ -124,10 +124,17 @@ class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
                 intermediate_size_per_partition_after_pad
                 - layer.intermediate_size_per_partition
             )
+        elif _use_gfx1250_w4a8:
+            # The loader gives each rank whole MXFP4 blocks. A TP size that splits a
+            # block needs the round-up here too; the last rank's tail stays zero.
+            intermediate_size_per_partition_after_pad = round_up(
+                intermediate_size_per_partition, OCP_MX_BLOCK_SIZE
+            )
+            self.hidden_pad = 0
+            self.intermediate_pad = 0
         else:
-            # Non-shuffled layout (gfx1250 triton moe_gemm_a8w4 path and the
-            # generic non-aiter path): keep buffers unpadded so they match the
-            # HF checkpoint shape exactly.
+            # Non-shuffled layout (generic non-aiter path): keep buffers unpadded
+            # so they match the HF checkpoint shape exactly.
             intermediate_size_per_partition_after_pad = intermediate_size_per_partition
             self.hidden_pad = 0
             self.intermediate_pad = 0
