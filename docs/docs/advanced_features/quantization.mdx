@@ -530,7 +530,7 @@ pip install gptqmodel --no-build-isolation -v
 
 ```py Example
 from datasets import load_dataset
-from gptqmodel import GPTQModel, QuantizeConfig
+from gptqmodel import CalibrationConfig, GPTQModel, QuantizeConfig
 
 model_id = "meta-llama/Llama-3.2-1B-Instruct"
 quant_path = "Llama-3.2-1B-Instruct-gptqmodel-4bit"
@@ -543,7 +543,7 @@ calibration_dataset = load_dataset(
 quant_config = QuantizeConfig(bits=4, group_size=128) # quantization config
 model = GPTQModel.load(model_id, quant_config) # load model
 
-model.quantize(calibration_dataset, batch_size=2) # quantize
+model.quantize(CalibrationConfig(dataset=calibration_dataset, batch_size=2)) # quantize
 model.save(quant_path) # save model
 ```
 
@@ -557,17 +557,17 @@ pip install llmcompressor
 Here, we take quantize `meta-llama/Meta-Llama-3-8B-Instruct` to `FP8` as an example to elaborate on how to do offline quantization.
 
 ```python Example
-from transformers import AutoTokenizer
-from llmcompressor.transformers import SparseAutoModelForCausalLM
-from llmcompressor.transformers import oneshot
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from llmcompressor import oneshot
 from llmcompressor.modifiers.quantization import QuantizationModifier
+from llmcompressor.utils import load_context
 
 # Step 1: Load the original model.
 MODEL_ID = "meta-llama/Meta-Llama-3-8B-Instruct"
 
-model = SparseAutoModelForCausalLM.from_pretrained(
-  MODEL_ID, device_map="auto", torch_dtype="auto")
-tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
+with load_context():
+    model = AutoModelForCausalLM.from_pretrained(MODEL_ID)
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
 
 # Step 2: Perform offline quantization.
 # Step 2.1: Configure the simple PTQ quantization.
