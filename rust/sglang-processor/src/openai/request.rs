@@ -145,29 +145,53 @@ pub(super) struct JsonSchemaFormat {
     strict: Option<bool>,
 }
 
-/// The `json_schema` sampling param a `response_format` sets.
-/// `renderer_handles_response_format`: the renderer shows the model a
-/// `json_schema` format, so `strict: false` goes unconstrained.
-pub(super) fn format_json_schema(
-    format: Option<&ResponseFormat>,
+/// Validates `response_format` without cloning or serializing its schema.
+pub(super) fn validate_response_format(format: Option<&ResponseFormat>) -> Result<(), Unsupported> {
+    if let Some(format) = format
+        && matches!(format.kind, FormatKind::JsonSchema)
+        && format
+            .json_schema
+            .as_ref()
+            .and_then(|json_schema| json_schema.schema.as_ref())
+            .is_none()
+    {
+        return Err(Unsupported("invalid_request"));
+    }
+    Ok(())
+}
+
+/// Consumes `response_format` and returns the JSON Schema `Value` it imposes,
+/// or `None` when unconstrained (`text`, or `strict: false` when the renderer
+/// states `response_format` in the prompt).
+pub(super) fn take_format_json_schema(
+    format: Option<ResponseFormat>,
     renderer_handles_response_format: bool,
-) -> Result<Option<String>, Unsupported> {
+) -> Result<Option<Value>, Unsupported> {
     let Some(format) = format else {
         return Ok(None);
     };
     Ok(match format.kind {
         FormatKind::JsonSchema => {
-            let json_schema = format.json_schema.as_ref();
-            let schema = json_schema
-                .and_then(|json_schema| json_schema.schema.clone())
-                .ok_or(Unsupported("invalid_request"))?;
-            let unconstrained = renderer_handles_response_format
-                && json_schema.is_some_and(|json_schema| json_schema.strict == Some(false));
-            (!unconstrained).then(|| python_json(&Value::Object(schema), true))
+            let json_schema = format.json_schema.ok_or(Unsupported("invalid_request"))?;
+            let schema = json_schema.schema.ok_or(Unsupported("invalid_request"))?;
+            let unconstrained =
+                renderer_handles_response_format && json_schema.strict == Some(false);
+            (!unconstrained).then_some(Value::Object(schema))
         }
-        FormatKind::JsonObject => Some(r#"{"type": "object"}"#.into()),
+        FormatKind::JsonObject => Some(serde_json::json!({"type": "object"})),
         FormatKind::Text => None,
     })
+}
+
+/// The `json_schema` sampling param a `response_format` sets.
+pub(super) fn format_json_schema(
+    format: Option<ResponseFormat>,
+    renderer_handles_response_format: bool,
+) -> Result<Option<String>, Unsupported> {
+    Ok(
+        take_format_json_schema(format, renderer_handles_response_format)?
+            .map(|schema| python_json(&schema, true)),
+    )
 }
 
 /// `_resolve_lora_path`: a `model:adapter` adapter wins over `lora_path`; the

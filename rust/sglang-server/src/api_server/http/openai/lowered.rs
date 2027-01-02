@@ -93,6 +93,17 @@ impl OpenAiChat {
         Self {
             settings: OpenAiSettings {
                 allow_auto_truncate: server_args.allow_auto_truncate,
+                constrained_json_disable_any_whitespace: server_args
+                    .launch_server_info
+                    .0
+                    .get("constrained_json_disable_any_whitespace")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                constrained_json_max_whitespace_cnt: server_args
+                    .launch_server_info
+                    .0
+                    .get("constrained_json_max_whitespace_cnt")
+                    .and_then(Value::as_i64),
                 default_chat_template_kwargs: Some(
                     server_args
                         .default_chat_template_kwargs
@@ -101,6 +112,12 @@ impl OpenAiChat {
                         .collect(),
                 ),
                 enable_cache_report: server_args.enable_cache_report,
+                grammar_backend: server_args
+                    .launch_server_info
+                    .0
+                    .get("grammar_backend")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
                 incremental_streaming_output: server_args.incremental_streaming_output,
                 reasoning_parser: server_args.reasoning_parser.clone(),
                 served_model_name: Some(server_args.served_model_name.clone()),
@@ -1440,5 +1457,41 @@ mod tests {
         override_body["chat_template_kwargs"] = json!({"thinking":true});
         let value = body_json(post_json(app, "/v1/chat/completions", override_body).await).await;
         assert_eq!(value["choices"][0]["message"]["reasoning_content"], "!");
+    }
+
+    #[test]
+    fn launch_server_info_plumbs_grammar_settings() {
+        let tok = tokenizer();
+        let dyn_tok = Arc::new(DynamoTokenizer::new(tok.clone(), tok));
+        let formatter = checkpoint_formatter(
+            &json!({"model_type": "llama"}),
+            "{% for m in messages %}{{ m.content }}{% endfor %}",
+        );
+        let default_chat = OpenAiChat::new(&ServerArgs::default(), &formatter, dyn_tok.clone());
+        assert_eq!(default_chat.settings.grammar_backend, None);
+        assert!(
+            !default_chat
+                .settings
+                .constrained_json_disable_any_whitespace
+        );
+        assert_eq!(
+            default_chat.settings.constrained_json_max_whitespace_cnt,
+            None
+        );
+        let args = ServerArgs {
+            launch_server_info: crate::message::config::JsonObject(Arc::new(
+                serde_json::from_value(json!({
+                    "grammar_backend": "outlines",
+                    "constrained_json_disable_any_whitespace": true,
+                    "constrained_json_max_whitespace_cnt": 2,
+                }))
+                .unwrap(),
+            )),
+            ..Default::default()
+        };
+        let chat = OpenAiChat::new(&args, &formatter, dyn_tok);
+        assert_eq!(chat.settings.grammar_backend.as_deref(), Some("outlines"));
+        assert!(chat.settings.constrained_json_disable_any_whitespace);
+        assert_eq!(chat.settings.constrained_json_max_whitespace_cnt, Some(2));
     }
 }

@@ -101,10 +101,13 @@ pub struct OpenAiSettings {
     pub hf_chat_template_name: Option<String>,
     /// HTTP frontend as advertised by `/server_info` (`python` or `rust`).
     pub frontend: Option<String>,
+    pub constrained_json_disable_any_whitespace: bool,
+    pub constrained_json_max_whitespace_cnt: Option<i64>,
     /// `--context-length`; the model's own when unset.
     pub context_length: Option<u64>,
     pub default_chat_template_kwargs: Option<serde_json::Map<String, serde_json::Value>>,
     pub enable_cache_report: bool,
+    pub grammar_backend: Option<String>,
     pub incremental_streaming_output: bool,
     pub supports_mistral_common_thinking: bool,
     pub reasoning_parser: Option<String>,
@@ -117,6 +120,14 @@ pub struct OpenAiSettings {
     pub tokenizer_metrics_custom_labels_header: Option<String>,
     pub tokenizer_metrics_allowed_custom_labels: Option<Vec<String>>,
     pub tool_call_parser: Option<String>,
+}
+
+impl OpenAiSettings {
+    /// Whether the engine runs xgrammar (Python's `handle_grammar_backend`
+    /// resolves an unset `grammar_backend` to `"xgrammar"`).
+    pub(super) fn is_xgrammar(&self) -> bool {
+        self.grammar_backend.as_deref().unwrap_or("xgrammar") == "xgrammar"
+    }
 }
 
 /// The routing-key request header; must equal `ROUTING_KEY_HEADER` in
