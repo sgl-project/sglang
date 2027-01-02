@@ -613,8 +613,11 @@ def test_profile_metrics_use_visible_l2_load_latency(
                 result.copy_done.synchronize()
             batch.reqs[0].output_ids.append(1)
 
+        def process_disagg_prefill_transfer_queue(self):
+            return list(getattr(self, "_done_disagg_reqs", ()))
+
         def _prefetch_kvcache(self, *args, **kwargs):
-            return None
+            return getattr(self, "_prefetch_ret", True)
 
         def init_request_dispatcher(self):
             self._request_dispatcher = SimpleNamespace(
@@ -689,6 +692,159 @@ def test_profile_metrics_use_visible_l2_load_latency(
         [{"forward_latency": 0.020, "l2_load_latency": 0.007, "cpu_overhead": 0.0}]
     )
     assert legacy["avg_iter_latency_ms"] == pytest.approx(27.0)
+
+    if (layers, fwd_s) == (28, 0.020):
+        # SGLangBenchmarkRunner calls start_profile() at both pass start and pass end:
+        # the closing call must drain the 3-tick D2H -> L3 backup + ACK pipeline
+        # (unless multi-stage PP relays ProfileReq across stages), exclude
+        # undispatched RequestStats placeholders (created_time < 0), and clear profile_active.
+        backup_stage = [0]
+        l3_committed = []
+
+        def _step_hicache_pipeline(should_retry_storage_prefetch=True):
+            assert should_retry_storage_prefetch is False
+            backup_stage[0] += 1
+            if backup_stage[0] == 3:
+                l3_committed.append("final_batch_page")
+
+        sched._process_hicache_events = _step_hicache_pipeline
+        start_req = SimpleNamespace(req_type=SimpleNamespace(name="START_PROFILE"))
+        handler = sched._request_dispatcher._mapping[ProfileReq]
+        assert handler(start_req).success
+        assert C_SchedulerHook.REQ_DISPATCHER.profile_active is True
+        # A duplicate START_PROFILE before any request runs stays in starting state.
+        assert handler(start_req).success
+        assert C_SchedulerHook.REQ_DISPATCHER.profile_active is True
+        assert l3_committed == []
+
+        request_stats_manager.get_req_stats("__storage_hit_query__")
+        real = request_stats_manager.get_req_stats("r1")
+        real.rid = "r1"
+        real.input_length = 64
+        real.output_length = 1
+        real.created_time = 2.0
+        real.queue_start = 2.0
+        real.queue_end = 2.0
+        real.last_event_time = 2.01
+        real.gen_token_latencies = [0.01]
+
+        assert handler(start_req).success
+        assert C_SchedulerHook.REQ_DISPATCHER.profile_active is False
+        assert l3_committed == ["final_batch_page"]
+        exported = [
+            json.loads(line)
+            for line in (tmp_path / "request.jsonl").read_text().splitlines()
+        ]
+        assert [row["rid"] for row in exported] == ["r1"]
+        assert exported[0]["created_time"] == pytest.approx(0.0)
+
+        backup_stage[0] = 0
+        pp_local_flushes = []
+        sched.pp_group = SimpleNamespace(world_size=2)
+        sched.tree_cache = SimpleNamespace(
+            host_memory_mode="cache",
+            buffer_pipeline=SimpleNamespace(
+                flush_pending_writes=lambda: pp_local_flushes.append("buf_flush")
+            ),
+            writing_check=lambda write_back=False: pp_local_flushes.append(
+                f"writing_check:{write_back}"
+            ),
+            cache_controller=SimpleNamespace(
+                handle_backup_operation=lambda: pp_local_flushes.append("drain_backup")
+            ),
+        )
+        # Non-zero PP stages have no dispatched_stats; running a batch still marks
+        # the active profile pass so a closing START_PROFILE flushes local backups.
+        assert handler(start_req).success
+        assert C_SchedulerHook.REQ_DISPATCHER.profile_active is True
+        sched.process_batch_result(batch, result)
+        assert "buf_flush" in pp_local_flushes
+        pp_local_flushes.clear()
+        assert handler(start_req).success
+        assert C_SchedulerHook.REQ_DISPATCHER.profile_active is False
+        assert backup_stage[0] == 0
+        assert pp_local_flushes == ["writing_check:True", "drain_backup"]
+        assert (
+            sched._prefetch_kvcache(
+                SimpleNamespace(rid="r_pp_ticket", prefix_len=256, host_hit_length=64)
+            )
+            is True
+        )
+        ticket_stats = request_stats_manager.get_req_stats("r_pp_ticket")
+        assert (ticket_stats.recv_device_hit_len, ticket_stats.recv_host_hit_len) == (
+            256,
+            64,
+        )
+
+        l3_clock_calls = []
+        sched.enable_hicache_storage = True
+        sched.running_batch = SimpleNamespace(reqs=[])
+        sched.running_mbs = [SimpleNamespace(is_empty=lambda: True)]
+        sched.waiting_queue = []
+        sched.disagg_decode_prealloc_queue = None
+        sched.disagg_decode_transfer_queue = None
+        sched.tree_cache.cache_controller.enable_storage = True
+        sched.tree_cache.cache_controller.storage_backend = SimpleNamespace(
+            on_offline_clock=lambda clock, **kw: l3_clock_calls.append((clock, kw))
+        )
+        sched.mbs = [None, None]
+        sched.get_new_batch_prefill()
+        assert l3_clock_calls[-1][1]["sync_from_pp_zero"] is False
+
+        # Disaggregated prefill retires requests in process_disagg_prefill_transfer_queue;
+        # flush buffer_only staged writes only when transferred requests retire.
+        pp_local_flushes.clear()
+        sched._done_disagg_reqs = []
+        assert sched.process_disagg_prefill_transfer_queue() == []
+        assert pp_local_flushes == []
+        sched._done_disagg_reqs = ["pd_done_0"]
+        assert sched.process_disagg_prefill_transfer_queue() == ["pd_done_0"]
+        assert pp_local_flushes == ["buf_flush"]
+
+        # In-flight overlap steps (inflight_steps) or pending disagg prefill transfers
+        # must prevent both premature OFFLINE idle jumps and 5ms waits_without_batch steps.
+        StateManager.set_global_clock(0.1)
+        C_SchedulerHook.REQ_DISPATCHER.future_queue = [(5.0, 0, object())]
+        try:
+            sched.inflight_steps = [object()]
+            sched.waiting_queue = [object()]
+            sched.get_new_batch_prefill()
+            assert StateManager.get_global_clock() == pytest.approx(0.1)
+            sched.waiting_queue = []
+            sched.get_new_batch_prefill()
+            assert StateManager.get_global_clock() == pytest.approx(0.1)
+            sched.inflight_steps = []
+            sched.disagg_prefill_transfer_queue = [object()]
+            sched.get_new_batch_prefill()
+            assert StateManager.get_global_clock() == pytest.approx(0.1)
+            sched.disagg_prefill_transfer_queue = []
+            sched.get_new_batch_prefill()
+            assert StateManager.get_global_clock() == pytest.approx(5.0 + 1e-6)
+        finally:
+            C_SchedulerHook.REQ_DISPATCHER.future_queue.clear()
+            StateManager.set_global_clock(0.0)
+
+        # Non-zero PP stages sync from PP0 only after all microbatches and
+        # pending buffer/cache writes have drained on that stage.
+        with monkeypatch.context() as pp_mp:
+            pp_mp.setattr(
+                "sglang_simulator.simulation.sglang.scheduler.is_pp_rank_zero",
+                lambda: False,
+            )
+            l3_clock_calls.clear()
+            sched.tree_cache.buffer_pipeline.pending_write_queue = ["pending_intent"]
+            sched.get_new_batch_prefill()
+            assert l3_clock_calls == []
+            sched.tree_cache.buffer_pipeline.pending_write_queue = []
+            sched.mbs = [object(), None]
+            sched.get_new_batch_prefill()
+            assert l3_clock_calls == []
+            sched.mbs = [None, None]
+            sched.get_new_batch_prefill()
+            assert l3_clock_calls[-1][1]["sync_from_pp_zero"] is True
+            l3_clock_calls.clear()
+            sched.get_new_prebuilt_batch()
+            assert l3_clock_calls[-1][1]["sync_from_pp_zero"] is True
 
 
 @pytest.mark.parametrize(

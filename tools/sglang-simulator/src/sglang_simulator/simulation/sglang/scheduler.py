@@ -4,7 +4,7 @@ import json
 import time
 from copy import copy
 from dataclasses import asdict
-from functools import partial
+from functools import partial, wraps
 from typing import Any
 
 from sglang_simulator.compat import validate_simulator_server_args
@@ -42,6 +42,30 @@ logger = get_logger("sgl_simulator")
 
 def simulation_mode_log_message(mode: SimulationMode) -> str:
     return f"SGLang Simulator simulation mode: {mode.value}"
+
+
+def _notify_offline_l3_clock(
+    scheduler,
+    *,
+    starting: bool = False,
+    finished: bool = False,
+    sync_from_pp_zero: bool = False,
+) -> None:
+    if not getattr(scheduler, "enable_hicache_storage", False):
+        return
+    controller = getattr(
+        getattr(scheduler, "tree_cache", None), "cache_controller", None
+    )
+    backend = getattr(controller, "storage_backend", None)
+    backend = getattr(backend, "_backend", backend)
+    hook = getattr(backend, "on_offline_clock", None)
+    if hook is not None:
+        hook(
+            StateManager.get_global_clock(),
+            starting=starting,
+            finished=finished,
+            sync_from_pp_zero=sync_from_pp_zero,
+        )
 
 
 def _extract_simulation_timing(result):
@@ -363,6 +387,9 @@ class C_SchedulerHook(BaseHook):
         original_init = target.__init__
         original_recv_requests = getattr(target, "recv_requests", None)
         original_process_batch_result = target.process_batch_result
+        original_process_disagg_prefill_transfer_queue = getattr(
+            target, "process_disagg_prefill_transfer_queue", None
+        )
         original_pp_launch_batch = getattr(target, "_pp_launch_batch", None)
         original_pp_prepare_tensor_dict = getattr(
             target, "_pp_prepare_tensor_dict", None
@@ -423,7 +450,57 @@ class C_SchedulerHook(BaseHook):
                     "chunked_prefill_size": self.chunked_prefill_size,
                 }
 
+        def _flush_buffer_mode_writes(scheduler) -> None:
+            buf_pipe = getattr(
+                getattr(scheduler, "tree_cache", None), "buffer_pipeline", None
+            )
+            if buf_pipe is not None:
+                buf_pipe.flush_pending_writes()
+
+        def _can_drain_hicache_locally(scheduler) -> bool:
+            if not hasattr(scheduler, "_process_hicache_events"):
+                return False
+            if getattr(getattr(scheduler, "pp_group", None), "world_size", 1) == 1:
+                return True
+            tree_cache = getattr(scheduler, "tree_cache", None)
+            if getattr(tree_cache, "host_memory_mode", None) != "buffer_only":
+                return False
+            deadline_fn = getattr(tree_cache, "_storage_deadline_candidates", None)
+            if (
+                getattr(tree_cache, "prefetch_stop_policy", None) == "timeout"
+                and callable(deadline_fn)
+                and deadline_fn()
+            ):
+                return False
+            return not getattr(tree_cache, "ongoing_prefetch", None)
+
+        def _has_pending_hicache_writes(scheduler) -> bool:
+            if not getattr(scheduler, "enable_hicache_storage", False):
+                return False
+            tree_cache = getattr(scheduler, "tree_cache", None)
+            controller = getattr(tree_cache, "cache_controller", None)
+            if controller is None or not getattr(controller, "enable_storage", False):
+                return False
+            buf_pipe = getattr(tree_cache, "buffer_pipeline", None)
+            backup_q = getattr(controller, "backup_queue", None)
+            ack_backup_q = getattr(controller, "ack_backup_queue", None)
+            return bool(
+                getattr(tree_cache, "queued_backups", None)
+                or getattr(tree_cache, "ongoing_write_through", None)
+                or getattr(tree_cache, "ongoing_backup", None)
+                or getattr(buf_pipe, "pending_write_queue", None)
+                or getattr(buf_pipe, "ongoing_write_through", None)
+                or getattr(buf_pipe, "ongoing_backup", None)
+                or getattr(controller, "write_queue", None)
+                or getattr(controller, "ack_write_queue", None)
+                or (backup_q is not None and not backup_q.empty())
+                or (ack_backup_q is not None and not ack_backup_q.empty())
+            )
+
         def process_timed_result(self, batch, result, *args, **kwargs):
+            has_reqs = batch is not None and bool(getattr(batch, "reqs", None))
+            if has_reqs:
+                self._sim_profile_ran_batch = True
             if (
                 self.sim_draft_distribution.enabled
                 and batch is not None
@@ -444,9 +521,12 @@ class C_SchedulerHook(BaseHook):
                         )
             timing = _extract_simulation_timing(result)
             if timing is None:
-                return original_process_batch_result(
+                ret = original_process_batch_result(
                     self, batch, result, *args, **kwargs
                 )
+                if has_reqs:
+                    _flush_buffer_mode_writes(self)
+                return ret
             if is_pp_rank_zero():
                 StateManager.set_current_inference_dur(timing.duration)
             if (
@@ -466,9 +546,12 @@ class C_SchedulerHook(BaseHook):
             timing.native_event = result.copy_done
             result.copy_done = timing
             try:
-                return original_process_batch_result(
+                ret = original_process_batch_result(
                     self, batch, result, *args, **kwargs
                 )
+                if has_reqs:
+                    _flush_buffer_mode_writes(self)
+                return ret
             finally:
                 result.copy_done = timing.native_event
 
@@ -681,6 +764,20 @@ class C_SchedulerHook(BaseHook):
 
         target.__init__ = wrapped_init
         target.process_batch_result = process_timed_result
+        if original_process_disagg_prefill_transfer_queue is not None:
+
+            @wraps(original_process_disagg_prefill_transfer_queue)
+            def wrapped_process_disagg_prefill_transfer_queue(self, *args, **kwargs):
+                done_reqs = original_process_disagg_prefill_transfer_queue(
+                    self, *args, **kwargs
+                )
+                if done_reqs:
+                    _flush_buffer_mode_writes(self)
+                return done_reqs
+
+            target.process_disagg_prefill_transfer_queue = (
+                wrapped_process_disagg_prefill_transfer_queue
+            )
         if original_pp_launch_batch is not None:
             target._pp_launch_batch = wrapped_pp_launch_batch
         if original_pp_prepare_tensor_dict is not None:
@@ -711,8 +808,31 @@ class C_SchedulerHook(BaseHook):
             C_SchedulerHook.REQ_DISPATCHER.add(recv_reqs)
             return C_SchedulerHook.REQ_DISPATCHER.dispatch()
 
+        def _has_inflight_results(scheduler) -> bool:
+            return bool(
+                getattr(scheduler, "result_queue", ())
+                or getattr(scheduler, "inflight_steps", ())
+            )
+
+        def _has_active_pipeline_or_prefill_state(scheduler) -> bool:
+            bootstrap_q = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
+            return (
+                any(mb is not None for mb in getattr(scheduler, "mbs", ()))
+                or any(
+                    not rmb.is_empty() for rmb in getattr(scheduler, "running_mbs", ())
+                )
+                or _has_inflight_results(scheduler)
+                or getattr(scheduler, "chunked_req", None) is not None
+                or bool(getattr(scheduler, "chunked_reqs", None))
+                or bool(bootstrap_q is not None and getattr(bootstrap_q, "queue", None))
+                or bool(getattr(scheduler, "disagg_prefill_transfer_queue", None))
+                or bool(getattr(scheduler, "disagg_prefill_inflight_queue", None))
+            )
+
         def waits_without_batch(scheduler, running_batch) -> bool:
             """No batch runs, but a request waits to be scheduled or for its KV."""
+            if _has_inflight_results(scheduler):
+                return False
             decode_queues = (
                 scheduler.disagg_decode_prealloc_queue,
                 scheduler.disagg_decode_transfer_queue,
@@ -740,6 +860,14 @@ class C_SchedulerHook(BaseHook):
 
             return max(0.0, target - now)
 
+        def _is_pp_stage_idle(scheduler, new_batch, running_batch) -> bool:
+            return (
+                new_batch is None
+                and len(running_batch.reqs) == 0
+                and not _has_active_pipeline_or_prefill_state(scheduler)
+                and not _has_pending_hicache_writes(scheduler)
+            )
+
         def account_new_batch(scheduler, new_batch, running_batch) -> None:
             """Record queueing for an admitted batch, or move an idle clock."""
             now = time.time()
@@ -760,18 +888,33 @@ class C_SchedulerHook(BaseHook):
                 StateManager.set_current_inference_dur(advance)
             else:
                 # Idle stage, there are some requests pendding in the future queue.
-                has_inflight_pp_mb = any(
-                    mb is not None for mb in getattr(scheduler, "mbs", ())
-                )
                 if (
                     C_SchedulerHook.REQ_DISPATCHER.has_next()
-                    and not getattr(scheduler, "result_queue", ())
-                    and not has_inflight_pp_mb
+                    and not _has_active_pipeline_or_prefill_state(scheduler)
                     and len(running_batch.reqs) == 0
                 ):
                     next_created_time = (
                         C_SchedulerHook.REQ_DISPATCHER.next_req_from_future_ts()
                     )
+                    if getattr(scheduler, "enable_hicache_storage", False):
+                        if getattr(
+                            getattr(scheduler, "pp_group", None), "world_size", 1
+                        ) == 1 and hasattr(scheduler, "_process_hicache_events"):
+                            for _ in range(3):
+                                scheduler._process_hicache_events(
+                                    should_retry_storage_prefetch=False
+                                )
+                        else:
+                            waits = getattr(scheduler, "_sim_idle_write_waits", 0)
+                            if _has_pending_hicache_writes(scheduler) and waits < 2000:
+                                scheduler._sim_idle_write_waits = waits + 1
+                                wait_t0 = time.time()
+                                time.sleep(0.0005)
+                                StateManager.record_prediction_time(
+                                    time.time() - wait_t0
+                                )
+                                return
+                            scheduler._sim_idle_write_waits = 0
                     # Host work can consume the idle gap; do not charge it again after the jump.
                     last_real_time = StateManager.get_last_real_time_ts()
                     if last_real_time and not ConfigManager.ignore_cpu_overhead():
@@ -782,6 +925,7 @@ class C_SchedulerHook(BaseHook):
                         max(StateManager.get_global_clock(), next_created_time + 1e-6)
                     )
                     StateManager.set_last_real_time_ts(now)
+            _notify_offline_l3_clock(scheduler)
 
         def wrapped_get_new_batch_prefill(self, *args, **kwargs):
             start = time.perf_counter()
@@ -789,14 +933,14 @@ class C_SchedulerHook(BaseHook):
             C_SchedulerHook.GET_NEW_BATCH_PREFILL_TIME_COST = (
                 time.perf_counter() - start
             )
-            if not is_pp_rank_zero():
-                return result
-
             # Accept both a plan wrapper and a direct batch return value.
             new_batch = getattr(result, "batch_to_run", result)
-
             # A plan reports the running batch before self.running_batch is updated.
             running_batch = getattr(result, "running_batch", self.running_batch)
+            if not is_pp_rank_zero():
+                if _is_pp_stage_idle(self, new_batch, running_batch):
+                    _notify_offline_l3_clock(self, sync_from_pp_zero=True)
+                return result
 
             account_new_batch(self, new_batch, running_batch)
             logger.debug(
@@ -813,6 +957,10 @@ class C_SchedulerHook(BaseHook):
             C_SchedulerHook.GET_NEW_BATCH_PREFILL_TIME_COST = (
                 time.perf_counter() - start
             )
+            if not is_pp_rank_zero():
+                if _is_pp_stage_idle(self, new_batch, self.running_batch):
+                    _notify_offline_l3_clock(self, sync_from_pp_zero=True)
+                return new_batch
 
             account_new_batch(self, new_batch, self.running_batch)
             if new_batch is not None:
@@ -836,11 +984,12 @@ class C_SchedulerHook(BaseHook):
             return new_batch
 
         def wrapped_prefetch_kvcache(self, req, *args, **kwargs):
-            original_prefetch_kvcache(self, req, *args, **kwargs)
+            ret = original_prefetch_kvcache(self, req, *args, **kwargs)
             if is_pp_rank_zero():
                 req_stats = request_stats_manager.get_req_stats(req.rid)
                 req_stats.recv_device_hit_len = req.prefix_len
                 req_stats.recv_host_hit_len = req.host_hit_length
+            return ret
 
         def wrapped_run_batch(self, batch, *args, **kwargs):
             record_early_sends = (
@@ -900,6 +1049,11 @@ class C_SchedulerHook(BaseHook):
             process_batch_result_end = time.perf_counter()
 
             if not is_pp_rank_zero():
+                if timing is not None and batch is not None and len(batch.reqs) > 0:
+                    StateManager.set_global_clock(
+                        max(StateManager.get_global_clock(), timing.ready_at)
+                    )
+                    _notify_offline_l3_clock(self)
                 return ret
 
             if batch is not None:
@@ -927,6 +1081,7 @@ class C_SchedulerHook(BaseHook):
                     StateManager.step_global_clock(current_inference_dur)
                 StateManager.set_last_real_time_ts(now)
                 request_response_time = StateManager.get_global_clock()
+                _notify_offline_l3_clock(self)
                 # Record Prefill EXTEND completions. The runner converts these
                 # events into page-aligned KV waves after the Prefill pass.
                 prefill_ends = getattr(result, "simulation_prefill_ends", None)
@@ -997,16 +1152,44 @@ class C_SchedulerHook(BaseHook):
         def override_profile(self, req, *args, **kwargs):
             runner = self.tp_worker.model_runner
             predictor = runner.simulation_predictor
-            is_start_profile = req.req_type.name == "START_PROFILE"
-            stats: list[RequestStats] = []
+            dispatched_stats = [
+                item
+                for item in request_stats_manager.get_all_req_stats()
+                if item.rid and item.input_length > 0 and item.created_time >= 0
+            ]
+            # SGLangBenchmarkRunner invokes start_profile() to both start and
+            # flush a pass, whereas HTTP serving pairs START_PROFILE/STOP_PROFILE.
+            # Keep START_PROFILE idempotent until at least one request is dispatched.
+            has_activity = bool(dispatched_stats) or getattr(
+                self, "_sim_profile_ran_batch", False
+            )
+            is_starting = req.req_type.name == "START_PROFILE" and not (
+                C_SchedulerHook.REQ_DISPATCHER.profile_active and has_activity
+            )
+            if not is_starting:
+                if _can_drain_hicache_locally(self):
+                    # ingest_requests() runs before get_next_batch_to_run(); drain
+                    # final-batch D2H -> L3 writes and ACKs (up to 3 ticks for
+                    # buffer_only mode) in lockstep across TP/CP ranks before reset.
+                    for _ in range(3):
+                        self._process_hicache_events(
+                            should_retry_storage_prefetch=False
+                        )
+                else:
+                    tree_cache = getattr(self, "tree_cache", None)
+                    writing_check = getattr(tree_cache, "writing_check", None)
+                    if writing_check is not None:
+                        writing_check(write_back=True)
+                    controller = getattr(tree_cache, "cache_controller", None)
+                    drain_backup = getattr(controller, "handle_backup_operation", None)
+                    if drain_backup is not None:
+                        drain_backup()
+                _notify_offline_l3_clock(self, finished=True)
+            stats: list[RequestStats] = dispatched_stats if is_pp_rank_zero() else []
             output_dir = Envs.output_dir()
             error = None
 
             if is_pp_rank_zero():
-                for item in request_stats_manager.get_all_req_stats():
-                    if item.rid is not None and item.input_length > 0:
-                        stats.append(item)
-
                 iterations = C_SchedulerHook.ITERATION_STATS
                 cost = C_SchedulerHook.TOTAL_PREDICTOR_TIME_COST
                 if C_SchedulerHook.PP_STAGE_PREDICTOR_METRICS is not None:
@@ -1057,6 +1240,7 @@ class C_SchedulerHook(BaseHook):
                         error = str(exc)
 
             result = {"total_request": len(stats), "output_directory": output_dir}
+            self._sim_profile_ran_batch = False
             runner.simulation_ready_at = 0.0
             StateManager.reset()
             StateManager.set_last_flush_time_ts(time.time())
@@ -1065,7 +1249,9 @@ class C_SchedulerHook(BaseHook):
             C_SchedulerHook.PP_STAGE_PREDICTOR_METRICS = None
             C_SchedulerHook.TOTAL_PREDICTOR_TIME_COST = 0
             C_SchedulerHook.REQ_DISPATCHER.reset()
-            C_SchedulerHook.REQ_DISPATCHER.profile_active = is_start_profile
+            C_SchedulerHook.REQ_DISPATCHER.profile_active = is_starting
+            if is_starting:
+                _notify_offline_l3_clock(self, starting=True)
             if predictor is not None:
                 predictor.reset_metrics()
 
