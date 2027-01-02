@@ -212,6 +212,7 @@ def test_capped_match_hands_the_binding_a_view_and_leaves_its_ids_resizable(
     matched = core.match_prefix(MatchPrefixParams(key=RadixKey(token_ids, limit=3)))
     assert keys == [(memoryview, True, [1, 2, 3])]
     assert _path_indices(core, matched.last_device_node).tolist() == [10, 11, 12]
+    assert core.match_full_device_prefix(RadixKey(token_ids, limit=3))[0] == 3
     # The scheduler extends a request's ids in place, which raises BufferError while a view is held.
     token_ids.extend(array("q", [6, 7]))
 

@@ -709,6 +709,20 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
     def root_node(self) -> UnifiedTreeNode:
         raise NotImplementedError("root_node: not yet ported to the Rust tree core")
 
+    def _lookup_params(self, key: RadixKey):
+        """Match params that read the key in place instead of copying it.
+
+        The binding holds a buffer export on the key's token array until the
+        params object is freed, so build it for one call and do not keep it.
+        """
+        return self._bindings.MatchParamsBinding(
+            key=_radix_key_buffer(key),
+            extra_key=key.extra_key,
+            cache_salt=key.cache_salt,
+            media_boundaries=key.media_identity.slice(0, key._raw_len()).boundaries,
+            borrow_key=True,
+        )
+
     def swa_tombstone_ranges(
         self,
         key: RadixKey,
@@ -719,12 +733,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         if component_type != self.slot_id(TREE_WINDOW):
             raise NotImplementedError("The Rust tree core supports one window slot")
         return self._binding.swa_tombstone_ranges(
-            self._bindings.MatchParamsBinding(
-                key=_radix_key_buffer(key),
-                extra_key=key.extra_key,
-                cache_salt=key.cache_salt,
-                media_boundaries=key.media_identity.slice(0, key._raw_len()).boundaries,
-            ),
+            self._lookup_params(key),
             start,
             end,
         )
@@ -741,14 +750,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             raise NotImplementedError("The Rust tree core supports one window slot")
         return self._cache_actions_from_tagged(
             self._binding.attach_swa_window(
-                self._bindings.MatchParamsBinding(
-                    key=_radix_key_buffer(key),
-                    extra_key=key.extra_key,
-                    cache_salt=key.cache_salt,
-                    media_boundaries=key.media_identity.slice(
-                        0, key._raw_len()
-                    ).boundaries,
-                ),
+                self._lookup_params(key),
                 window_start,
                 window_end,
                 swa_values,
@@ -977,25 +979,11 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
         key = params.key
-        result = self._binding.match_prefix(
-            self._bindings.MatchParamsBinding(
-                key=_radix_key_buffer(key),
-                extra_key=key.extra_key,
-                cache_salt=key.cache_salt,
-                media_boundaries=key.media_identity.slice(0, key._raw_len()).boundaries,
-            )
-        )
+        result = self._binding.match_prefix(self._lookup_params(key))
         return self._match_result_from_binding(result)
 
     def match_full_device_prefix(self, key: RadixKey) -> tuple[int, NodeId, int]:
-        return self._binding.match_full_device_prefix(
-            self._bindings.MatchParamsBinding(
-                key=_radix_key_buffer(key),
-                extra_key=key.extra_key,
-                cache_salt=key.cache_salt,
-                media_boundaries=key.media_identity.slice(0, key._raw_len()).boundaries,
-            )
-        )
+        return self._binding.match_full_device_prefix(self._lookup_params(key))
 
     def inc_full_pin(self, node_id: NodeId) -> None:
         self._binding.inc_full_pin(node_id)
