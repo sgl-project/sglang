@@ -1142,7 +1142,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             return self.out_proj(fp8)[0]
 
         if (
-            _is_cuda
+            (_is_cuda or _use_aiter)
             and len(z_shape_og) == 3
             and z_shape_og[1] == nv
             and core_attn_out.shape[-1] == 128
@@ -1745,7 +1745,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                         attn_output.shape[-1],
                         attn_output.dtype,
                     )
-                    if _is_cuda
+                    if (_is_cuda or _use_aiter)
                     and attn_output.ndim == 2
                     and attn_output.is_contiguous()
                     else None

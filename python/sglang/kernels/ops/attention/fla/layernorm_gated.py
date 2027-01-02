@@ -30,10 +30,12 @@ from sglang.srt.utils import (
     cdiv,
     cpu_has_amx_support,
     device_context,
+    is_hip,
     is_npu,
     next_power_of_2,
 )
 
+_is_hip = is_hip()
 _is_npu = is_npu()
 
 # Maximum rows per Triton block for layernorm gated kernel
@@ -372,7 +374,12 @@ def _layer_norm_fwd(
     rows_per_block = (
         4 if block_fp8_quant and scale_ue8m0 else calc_rows_per_block(M, x.device)
     )
-    num_warps = rows_per_block if block_fp8_quant else min(max(BLOCK_N // 256, 1), 8)
+    # One warp a row, except on ROCm, where one wave for the block is faster.
+    num_warps = (
+        rows_per_block
+        if block_fp8_quant and not _is_hip
+        else min(max(BLOCK_N // 256, 1), 8)
+    )
     quant = {}
     if block_fp8_quant:
         assert quant_heads > 0 and ngroups == 1 and N == 128 and M % quant_heads == 0
@@ -387,7 +394,8 @@ def _layer_norm_fwd(
             device=x.device,
             group_size=128,
             column_major_scales=scale_transposed,
-            scale_tma_aligned=scale_transposed,
+            # aiter_w8a8_block_fp8_linear would copy padded scale columns.
+            scale_tma_aligned=scale_transposed and not _is_hip,
             scale_ue8m0=scale_ue8m0,
         )
         if M == 0:

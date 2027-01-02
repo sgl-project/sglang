@@ -1993,7 +1993,11 @@ def get_block_fp8_tuple_input_layout(
         or method.use_mxfp8
         or (method.block_fp8_as_mxfp8 and linear.block_fp8_mxfp8_ready)
         or method.w8a8_block_fp8_linear
-        is not deepgemm_w8a8_block_fp8_linear_with_fallback
+        is not (
+            aiter_w8a8_block_fp8_linear
+            if _use_aiter_bpreshuffle_gfx95
+            else deepgemm_w8a8_block_fp8_linear_with_fallback
+        )
         or method.weight_block_size != [128, 128]
         or input_dtype != torch.bfloat16
         or k <= 0
@@ -2014,6 +2018,18 @@ def get_block_fp8_tuple_input_layout(
         or deterministic.rl_on_policy_target is not None
         or get_lora().enable_lora
     ):
+        return None
+
+    if _use_aiter_bpreshuffle_gfx95:
+        from sglang.srt.layers.quantization.fp8_activation import (
+            aiter_prefers_bf16_input,
+            aiter_takes_fp8_group_input,
+        )
+
+        if aiter_takes_fp8_group_input(linear) and not aiter_prefers_bf16_input(
+            linear, m
+        ):
+            return False, True
         return None
 
     deepgemm = _deepgemm_block_fp8_supported(
