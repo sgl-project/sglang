@@ -38,6 +38,7 @@ from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
+from sglang.srt.managers.scheduler_components.shm_tag_exchange import get_shm_exchange
 from sglang.srt.runtime_context import (
     get_disagg,
     get_spec,
@@ -745,6 +746,38 @@ def _all_reduce_polls(polls: List[int], group: dist.ProcessGroup) -> List[int]:
     return all_reduce_flags(flags=polls, group=group, op=dist.ReduceOp.MIN)
 
 
+# Small rows limit padding on short queues. Bound the number of rendezvous
+# since Gloo amortizes its fixed cost over large batches.
+_SHM_POLL_CHUNK = 32
+_SHM_POLL_LIMIT = 16 * _SHM_POLL_CHUNK
+
+
+def _reduce_decode_polls(polls: List[int], group: dist.ProcessGroup) -> List[int]:
+    if not polls:
+        return polls
+    exchange = get_shm_exchange(group, kind="pd", width=1 + _SHM_POLL_CHUNK)
+    if exchange is None:
+        return _all_reduce_polls(polls, group)
+
+    n = len(polls)
+    reduced = []
+    for start in range(0, n, _SHM_POLL_CHUNK):
+        chunk = polls[start : start + _SHM_POLL_CHUNK]
+        # Rewrite every slot so wrapped sequence tags cannot match stale polls.
+        row = [n, *chunk] + [0] * (_SHM_POLL_CHUNK - len(chunk))
+        rows = exchange.allgather(row)
+        # All ranks must agree before another exchange or the Gloo fallback.
+        if any(peer[0] != n for peer in rows):
+            raise RuntimeError(
+                f"Decode transfer queue lengths differ across ranks: {[r[0] for r in rows]}"
+            )
+        if n > _SHM_POLL_LIMIT:
+            return _all_reduce_polls(polls, group)
+        states = (peer[1 : len(chunk) + 1] for peer in rows)
+        reduced.extend(map(min, zip(*states)))
+    return reduced
+
+
 def poll_and_all_reduce(
     pollers,
     gloo_group: dist.ProcessGroup,
@@ -757,6 +790,7 @@ def poll_and_all_reduce(
     # Apply metadata gate on the decode requests to downgrade Success → Transferring for requests whose metadata hasn't landed.
     if decode_reqs is not None and metadata_buffers is not None:
         _apply_metadata_gate(polls, decode_reqs, metadata_buffers)
+        return _reduce_decode_polls(polls, gloo_group)
     return _all_reduce_polls(polls, gloo_group)
 
 
