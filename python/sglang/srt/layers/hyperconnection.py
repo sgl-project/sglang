@@ -21,7 +21,7 @@ from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_mix_weights_supported,
     weight_cache_key,
 )
-from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
+from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, is_sm120
 from sglang.srt.utils.aiter import use_aiter
 
 _use_aiter = use_aiter()
@@ -314,6 +314,7 @@ class GatedResidual(nn.Module):
 
         self._use_combine = use_combine
         self._gate_stream = None
+        self._sm120_combine_norm_ok = False
         if use_combine:
             self.block_inject_weight = nn.Linear(
                 self.hidden_size * self.hc_count,
@@ -325,6 +326,14 @@ class GatedResidual(nn.Module):
             self._jit_combine_ok = (
                 self.hidden_size % 8 == 0
                 and (self.hc_count * self.hidden_size) % 2048 == 0
+            )
+            self._sm120_combine_norm_ok = (
+                not _is_hip
+                and not _is_npu
+                and self._jit_combine_ok
+                and self.hc_count == 4
+                and self.hidden_size % 512 == 0
+                and is_sm120()
             )
             vecs = self.hc_count * self.hidden_size // 8
             self._split_combine_ok = (
@@ -869,6 +878,37 @@ class GatedResidual(nn.Module):
             )
         hyper_input_normed = residuals[1]
         if (
+            self._sm120_combine_norm_ok
+            and partials is None
+            and next_norm is not None
+            and next_norm.group_size == self.hidden_size
+            and not is_batch_invariant_mode_enabled()
+            and block_output.is_cuda
+            and block_output.shape[0] > 0
+            and block_output.dtype in (torch.bfloat16, torch.float16)
+            and hyper_input.dtype == block_output.dtype
+            and hyper_input_normed.dtype == block_output.dtype
+            and self.block_inject_weight.weight.dtype == block_output.dtype
+            and next_norm.weight.dtype == block_output.dtype
+            and block_output.is_contiguous()
+            and hyper_input.is_contiguous()
+            and hyper_input_normed.is_contiguous()
+        ):
+            from sglang.kernels.ops.elementwise.hc_combine import (
+                hc_combine_gemma_rmsnorm,
+            )
+
+            return hc_combine_gemma_rmsnorm(
+                block_output,
+                hyper_input,
+                hyper_input_normed,
+                self.block_inject_weight.weight,
+                next_norm.weight,
+                next_norm.variance_epsilon,
+                self.hc_count,
+                self.hidden_size,
+            )
+        if (
             _is_hip
             and partials is None
             and next_norm is not None
@@ -955,6 +995,9 @@ class GatedResidual(nn.Module):
             and hyper_input.dtype == block_output.dtype
             and hyper_input_normed.dtype == block_output.dtype
             and self.block_inject_weight.weight.dtype == block_output.dtype
+            and block_output.is_contiguous()
+            and hyper_input.is_contiguous()
+            and hyper_input_normed.is_contiguous()
         ):
             if self._split_combine_ok and block_output.shape[0] <= 32:
                 from sglang.kernels.ops.elementwise.hc_combine import hc_combine_split

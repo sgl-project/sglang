@@ -23,6 +23,12 @@ for _fn in ("hc_combine_gate", "hc_combine_apply", "hc_combine_apply_norm"):
         module="hc_combine_decode",
     )
 del _fn
+register_op(
+    "elementwise.hc_combine_gemma_rmsnorm",
+    KernelBackend.JIT,
+    spec.CUDA_ONLY,
+    module="hc_combine",
+)
 
 
 # Public entry points inventoried by logical operator group (RFC #29630).
