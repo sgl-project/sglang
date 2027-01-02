@@ -1,6 +1,6 @@
 ---
 title: "Production Metrics"
-description: "Monitor SGLang Diffusion requests, queues, stages and LoRA state with Prometheus."
+description: "Monitor SGLang Diffusion requests, queues, stages, LoRA state and action sessions with Prometheus."
 ---
 
 ## Enable metrics
@@ -35,6 +35,11 @@ not multiply request counts. The table lists additional labels.
 | `sglang:diffusion_lora_active_modules` | Gauge | none | Number of diffusion modules with active LoRA adapters. |
 | `sglang:diffusion_lora_active_adapters` | Gauge | none | Number of unique active diffusion LoRA adapters. |
 | `sglang:diffusion_lora_module_active` | Gauge | `module` | Whether a diffusion module currently has an active LoRA adapter. |
+| `sglang:diffusion_action_sessions_resident` | Gauge | none | Committed action sessions in the cache. |
+| `sglang:diffusion_action_session_accounted_bytes` | Gauge | none | Device storage retained by these sessions on the replica leader. |
+| `sglang:diffusion_action_session_budget_bytes` | Gauge | none | Configured byte limit, omitted when unset. |
+| `sglang:diffusion_action_session_evictions_total` | Counter | `reason` | Sessions evicted to satisfy cache limits. |
+| `sglang:diffusion_action_session_commit_rejections_total` | Counter | `reason` | Whole batches rejected because they exceed cache limits. |
 
 Request counts refer to original scheduler requests, not generated images,
 denoising steps or distributed shards. `status` is `success` or `error`;
@@ -43,6 +48,21 @@ Stage observations include warmup and count stage invocations, not requests;
 asynchronous GPU work can complete in a later stage. For synchronized diagnostic
 timings, use `SGLANG_DIFFUSION_SYNC_STAGE_PROFILING=1` separately, accepting its
 synchronization overhead. LoRA gauges update at startup and after LoRA control operations.
+
+## Action sessions
+
+Gauges appear on the first action session commit attempt that reaches the
+limit check. They reflect committed state after admission, eviction and release.
+A rejected batch leaves the cache unchanged. Each eviction counts one session.
+Explicit release does not count as eviction. The `reason` label is `capacity`,
+`budget`, or `capacity_and_budget`, evaluated before each removal or rejection.
+
+With `--enable-metrics`, the leader measures device storage at commit even
+when `--action-session-gpu-budget-mib` is unset. Tensor views sharing storage
+within a session count once. Separate sessions can charge the same storage.
+The gauge excludes CPU tensors, temporary inference allocations and other
+ranks. If optional measurement fails, it reads `NaN` until all unmeasured
+entries are replaced or removed. Scraping does not traverse tensors.
 
 ## Disaggregated serving
 

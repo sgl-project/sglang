@@ -166,6 +166,39 @@ class DiffusionMetrics:
             multiprocess_mode="mostrecent",
             registry=registry,
         )
+        self.action_sessions = Gauge(
+            "sglang:diffusion_action_sessions_resident",
+            "Committed action sessions retained by this replica.",
+            labels,
+            multiprocess_mode="mostrecent",
+            registry=registry,
+        )
+        self.action_bytes = Gauge(
+            "sglang:diffusion_action_session_accounted_bytes",
+            "Device storage charged to retained action sessions on the replica leader.",
+            labels,
+            multiprocess_mode="mostrecent",
+            registry=registry,
+        )
+        self.action_budget = Gauge(
+            "sglang:diffusion_action_session_budget_bytes",
+            "Configured action session storage budget in bytes.",
+            labels,
+            multiprocess_mode="mostrecent",
+            registry=registry,
+        )
+        self.action_evictions = Counter(
+            "sglang:diffusion_action_session_evictions_total",
+            "Action sessions removed by cache limits.",
+            labels + ("reason",),
+            registry=registry,
+        )
+        self.action_rejections = Counter(
+            "sglang:diffusion_action_session_commit_rejections_total",
+            "Action batches rejected by cache limits.",
+            labels + ("reason",),
+            registry=registry,
+        )
         self._publish_depths()
 
     def _publish_depths(self):
@@ -220,6 +253,24 @@ class DiffusionMetrics:
         if name.startswith("denoising_step_"):
             name = "DenoisingStep"
         self.stage_latency.labels(*self._labels, name).observe(seconds)
+
+    def record_action_eviction(self, reason: str):
+        self.action_evictions.labels(*self._labels, reason).inc()
+
+    def update_action_sessions(
+        self,
+        count: int,
+        accounted_bytes: float,
+        budget: int | None,
+        *,
+        rejection: str | None = None,
+    ):
+        if rejection:
+            self.action_rejections.labels(*self._labels, rejection).inc()
+        self.action_sessions.labels(*self._labels).set(count)
+        self.action_bytes.labels(*self._labels).set(accounted_bytes)
+        if budget is not None:
+            self.action_budget.labels(*self._labels).set(budget)
 
     def update_lora(self, status: dict):
         active = status["active"]
