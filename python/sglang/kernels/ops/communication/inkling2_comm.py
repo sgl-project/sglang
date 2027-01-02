@@ -1,3 +1,5 @@
+import os
+
 import torch
 import torch.distributed._symmetric_memory as symm_mem
 import triton
@@ -12,6 +14,8 @@ from sglang.kernels.jit.utils import (
 from sglang.kernels.ops.communication import inkling_all_reduce as ar
 
 _RANK_ORDER_MAX_BYTES = {2: 1200 * 1024, 4: 512 * 1024, 8: 288 * 1024, 16: 64 * 1024}
+_MULTICAST_SUPPORT: dict[str, bool] = {}
+_SYMM_MEM_SUPPORT: dict[str, bool] = {}
 
 
 @triton.jit
@@ -26,6 +30,135 @@ def _rank_sum(X, Y, N: tl.constexpr, WORLD: tl.constexpr, BLOCK: tl.constexpr):
 
 def _device():
     return torch.device("cuda", torch.cuda.current_device())
+
+
+def _group_device(group, device=None):
+    if device is not None:
+        return device
+    group_device = getattr(group, "device", None)
+    return group_device if group_device is not None else _device()
+
+
+def _device_has_multicast(device) -> bool:
+    if torch.version.hip is not None:
+        return False
+    if os.environ.get("TORCH_SYMM_MEM_DISABLE_MULTICAST", "0") not in ("", "0"):
+        return False
+    from torch._C._autograd import DeviceType
+    from torch._C._distributed_c10d import _SymmetricMemory
+
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    return bool(_SymmetricMemory.has_multicast_support(DeviceType.CUDA, index))
+
+
+def _group_cache_key(group) -> str | None:
+    cpu_group = getattr(group, "cpu_group", None)
+    if cpu_group is not None:
+        return cpu_group.group_name
+    device_group = getattr(group, "device_group", None)
+    if device_group is not None:
+        return device_group.group_name
+    return None
+
+
+def _probe_symm_mem(group, dev) -> bool:
+    cpu_group = getattr(group, "cpu_group", None)
+    if cpu_group is not None:
+        import torch.distributed as dist
+
+        from sglang.srt.distributed.device_communicators.configs.custom_all_reduce_v2 import (
+            get_supported_world_sizes,
+        )
+        from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import (
+            is_one_nvlink_clique,
+        )
+        from sglang.srt.distributed.device_communicators.symm_workspace import (
+            is_symm_workspace_supported,
+        )
+        from sglang.srt.distributed.parallel_state import in_the_same_node_as
+
+        if dist.get_world_size(group=cpu_group) in get_supported_world_sizes():
+            return is_symm_workspace_supported(cpu_group, dev)
+        if all(in_the_same_node_as(cpu_group, source_rank=0)):
+            return False
+        if not is_one_nvlink_clique(cpu_group, dev):
+            return False
+    device_group = getattr(group, "device_group", None)
+    if device_group is None:
+        return False
+    try:
+        probe = symm_mem.empty(16, device=dev, dtype=torch.uint8)
+        symm_mem.rendezvous(probe, device_group.group_name)
+        return True
+    except Exception:
+        return False
+
+
+def _probe_multicast(group, dev) -> bool:
+    cpu_group = getattr(group, "cpu_group", None)
+    if cpu_group is not None:
+        import torch.distributed as dist
+
+        from sglang.srt.distributed.device_communicators.configs.custom_all_reduce_v2 import (
+            get_supported_world_sizes,
+        )
+        from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import (
+            is_one_nvlink_clique,
+        )
+        from sglang.srt.distributed.device_communicators.symm_workspace import (
+            is_multicast_supported,
+        )
+        from sglang.srt.distributed.parallel_state import in_the_same_node_as
+
+        if dist.get_world_size(group=cpu_group) in get_supported_world_sizes():
+            return is_multicast_supported(cpu_group, dev)
+        if all(in_the_same_node_as(cpu_group, source_rank=0)):
+            return False
+        if not is_one_nvlink_clique(cpu_group, dev):
+            return False
+    else:
+        comm = getattr(group, "torch_symm_mem_comm", None)
+        if comm is not None and not comm.disabled:
+            return True
+    if not _device_has_multicast(dev):
+        return False
+    device_group = getattr(group, "device_group", None)
+    if device_group is None:
+        return False
+    try:
+        probe = symm_mem.empty(16, device=dev, dtype=torch.uint8)
+        handle = symm_mem.rendezvous(probe, device_group.group_name)
+        return bool(handle.multicast_ptr)
+    except Exception:
+        return False
+
+
+def supports_symm_mem(group, device=None) -> bool:
+    """Whether ``group`` supports P2P symmetric memory (cached per group)."""
+    if group is None or group.world_size <= 1 or torch.version.hip is not None:
+        return False
+    key = _group_cache_key(group)
+    if key is None:
+        return False
+    if key not in _SYMM_MEM_SUPPORT:
+        if torch.cuda.is_current_stream_capturing():
+            return False
+        _SYMM_MEM_SUPPORT[key] = _probe_symm_mem(group, _group_device(group, device))
+    return _SYMM_MEM_SUPPORT[key]
+
+
+def supports_multicast(group, device=None) -> bool:
+    """Whether ``group`` supports NVLink multicast symmetric memory (cached per group)."""
+    if group is None or group.world_size <= 1 or torch.version.hip is not None:
+        return False
+    key = _group_cache_key(group)
+    if key is None:
+        return False
+    if key not in _MULTICAST_SUPPORT:
+        if torch.cuda.is_current_stream_capturing():
+            return False
+        _MULTICAST_SUPPORT[key] = _probe_multicast(group, _group_device(group, device))
+    return _MULTICAST_SUPPORT[key]
 
 
 def _symm(group, numel, dtype, device, flags=False):
@@ -64,8 +197,6 @@ def all_reduce(x: torch.Tensor, group, *, multicast: bool = False) -> torch.Tens
     world = group.world_size
     if world == 1 or x.numel() == 0:
         return x
-    if world not in _RANK_ORDER_MAX_BYTES:
-        raise ValueError("Inkling2 tensor parallelism requires 2, 4, 8, or 16 ranks")
     if not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float32):
         raise ValueError("Inkling2 collectives require BF16 or FP32 CUDA tensors")
     if x.nbytes % 4:
@@ -73,6 +204,8 @@ def all_reduce(x: torch.Tensor, group, *, multicast: bool = False) -> torch.Tens
     x = x.contiguous()
     if (
         not multicast
+        and world in _RANK_ORDER_MAX_BYTES
+        and torch.version.hip is None
         and torch.cuda.get_device_capability(x.device)[0] == 10
         and x.nbytes < _RANK_ORDER_MAX_BYTES[world]
         and x.nbytes % 16 == 0
@@ -83,9 +216,11 @@ def all_reduce(x: torch.Tensor, group, *, multicast: bool = False) -> torch.Tens
             peers, output, x.numel(), world, 256, enable_fp_fusion=False
         )
         return output
-    comm = group.torch_symm_mem_comm
+    comm = getattr(group, "torch_symm_mem_comm", None)
     if comm is not None and comm.fits_buffer(x):
         buffer = comm.buffer[: x.numel()]
+    elif not supports_multicast(group, x.device):
+        return group.all_reduce(x)
     else:
         buffer = _multicast_view(group, x.device, x.dtype, x.numel())
     buffer.copy_(x.flatten())
@@ -214,6 +349,9 @@ def oneshot_all_reduce_input(group, rows, cols, dtype, tag=""):
     if key not in _ONESHOT:
         if torch.cuda.is_current_stream_capturing():
             return None
+        if not supports_multicast(group):
+            _ONESHOT[key] = None
+            return None
         from sglang.srt.runtime_context import cutedsl_moe_max_num_tokens
 
         inplace_tokens = (
@@ -306,6 +444,8 @@ _ROUTED_EXCHANGE: dict = {}
 
 def prepare_routed_exchange(group, max_rows, hidden):
     """Allocate the routed exchange (collective; call outside graph capture)."""
+    if not supports_symm_mem(group):
+        return
     key = (group.device_group.group_name, hidden)
     if key not in _ROUTED_EXCHANGE and group.world_size > 1:
         _ROUTED_EXCHANGE[key] = RoutedExchange(group, max_rows, hidden, _device())
@@ -447,6 +587,8 @@ _PREFILL_EXCHANGE: dict = {}
 
 def prepare_prefill_exchange(group, max_tokens, top_k, hidden):
     """Allocate the prefill exchange (collective; call outside graph capture)."""
+    if not supports_symm_mem(group):
+        return
     key = (group.device_group.group_name, hidden)
     if key not in _PREFILL_EXCHANGE and group.world_size > 1 and max_tokens > 0:
         _PREFILL_EXCHANGE[key] = PrefillExchange(
