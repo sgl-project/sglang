@@ -2392,6 +2392,50 @@ mod tests {
         assert_eq!(ids[0], ids[1]);
     }
 
+    /// A reply cut off by the token limit ends with `done_reason` "length", so an
+    /// Ollama client can tell that it is incomplete.
+    #[tokio::test]
+    async fn ollama_reports_length_for_a_cut_off_reply() {
+        let mut harness = Harness::new(2, true, Duration::from_secs(1));
+        harness.service.chat_formatter =
+            Some(crate::api_server::http::openai::test_utils::chatml_formatter());
+        let request = api::OllamaChatRequest {
+            model: "m".into(),
+            messages: vec![api::OllamaMessage {
+                role: "user".into(),
+                content: "hi".into(),
+                images: None,
+            }],
+            ..Default::default()
+        };
+        let chat = harness.service.ollama_chat(Request::new(request));
+        let (response, ()) = tokio::join!(chat, answer_cut_off(&harness));
+        let frames: Vec<_> = response.unwrap().into_inner().collect().await;
+        let done = frames.last().unwrap().as_ref().unwrap();
+        assert_eq!(done.done_reason.as_deref(), Some("length"));
+
+        let request = api::OllamaGenerateRequest {
+            model: "m".into(),
+            prompt: "hi".into(),
+            ..Default::default()
+        };
+        let generate = harness.service.ollama_generate(Request::new(request));
+        let (response, ()) = tokio::join!(generate, answer_cut_off(&harness));
+        let frames: Vec<_> = response.unwrap().into_inner().collect().await;
+        let done = frames.last().unwrap().as_ref().unwrap();
+        assert_eq!(done.done_reason.as_deref(), Some("length"));
+    }
+
+    async fn answer_cut_off(harness: &Harness) {
+        let intake = harness.next_generation().await;
+        assert!(intake.admission.try_accept());
+        let mut last = chunk(&intake.rid, "k", 8, true);
+        last.finish_reason = Some(
+            serde_json::from_value(serde_json::json!({"type": "length", "length": 1})).unwrap(),
+        );
+        intake.sink.try_send(ResponseItem::Done(last)).unwrap();
+    }
+
     /// `OllamaChat` renders the messages with the served template and streams
     /// the adapter's frames, counts on the done frame; `OllamaShow` needs no
     /// intake.

@@ -13,6 +13,7 @@ use super::core::{CoreError, CoreEvent, CoreOutput, ReceivedAs};
 use super::handlers::{CoreCall, CoreHandle};
 use super::http::openai::{ChatFormatter, render_chat_prompt};
 use crate::message::config::ServerArgs;
+use crate::message::finish_reason::FinishReason;
 use crate::message::ids::Rid;
 use crate::message::request::{GenerateRequest, RenderedChat};
 use crate::message::sampling::SamplingParams;
@@ -76,8 +77,10 @@ pub(crate) fn sampling_params(options: Option<&api::OllamaOptions>) -> SamplingP
     sampling
 }
 
-/// The token counts of a finished call, on the frame that carries `done`.
+/// The finish reason and token counts of a finished call, on the frame that
+/// carries `done`.
 struct Counts {
+    done_reason: &'static str,
     total_duration: i64,
     prompt_eval_count: i64,
     eval_count: i64,
@@ -136,7 +139,7 @@ impl Ollama<'_> {
                     images: None,
                 }),
                 done,
-                done_reason: done.then(|| "stop".into()),
+                done_reason: done.then(|| counts.as_ref().map_or("stop", |c| c.done_reason).into()),
                 total_duration: counts.as_ref().map(|c| c.total_duration),
                 load_duration: None,
                 prompt_eval_count: counts.as_ref().map(|c| c.prompt_eval_count),
@@ -165,7 +168,7 @@ impl Ollama<'_> {
                 created_at: timestamp(),
                 response: text,
                 done,
-                done_reason: done.then(|| "stop".into()),
+                done_reason: done.then(|| counts.as_ref().map_or("stop", |c| c.done_reason).into()),
                 context: None,
                 total_duration: counts.as_ref().map(|c| c.total_duration),
                 load_duration: None,
@@ -313,7 +316,12 @@ fn frames<T: Send + 'static>(
                     if stream && !delta.text.is_empty() {
                         yield Ok(frame(delta.text, false, None));
                     }
+                    let finish_reason = output.finish_reason.as_ref();
                     let counts = Counts {
+                        done_reason: match finish_reason.and_then(FinishReason::kind_name) {
+                            Some("length") => "length",
+                            _ => "stop",
+                        },
                         total_duration: nanos(started),
                         prompt_eval_count: i64::from(output.prompt_tokens),
                         eval_count: i64::try_from(output.completion_tokens).unwrap_or(i64::MAX),

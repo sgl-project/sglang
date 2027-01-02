@@ -29,6 +29,11 @@ from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.utils.json_response import dumps_json
 
 
+def _done_reason(meta_info: dict) -> str:
+    """Ollama reports "length" for a reply cut off by the token limit."""
+    return "length" if meta_info["finish_reason"]["type"] == "length" else "stop"
+
+
 class OllamaServing:
     """Handler for Ollama-compatible API endpoints."""
 
@@ -135,7 +140,7 @@ class OllamaServing:
             created_at=self._get_timestamp(),
             message=OllamaMessage(role="assistant", content=output_text),
             done=True,
-            done_reason="stop",
+            done_reason=_done_reason(response["meta_info"]),
             total_duration=total_duration,
             prompt_eval_count=response.get("meta_info", {}).get("prompt_tokens", None),
             eval_count=response.get("meta_info", {}).get("completion_tokens", None),
@@ -165,7 +170,7 @@ class OllamaServing:
                         created_at=self._get_timestamp(),
                         message=OllamaMessage(role="assistant", content=""),
                         done=True,
-                        done_reason="stop",
+                        done_reason=_done_reason(chunk["meta_info"]),
                     )
                 else:
                     response = OllamaChatStreamResponse(
@@ -252,7 +257,7 @@ class OllamaServing:
             created_at=self._get_timestamp(),
             response=output_text,
             done=True,
-            done_reason="stop",
+            done_reason=_done_reason(response["meta_info"]),
             total_duration=total_duration,
             prompt_eval_count=response.get("meta_info", {}).get("prompt_tokens", None),
             eval_count=response.get("meta_info", {}).get("completion_tokens", None),
@@ -281,7 +286,7 @@ class OllamaServing:
                         created_at=self._get_timestamp(),
                         response="",
                         done=True,
-                        done_reason="stop",
+                        done_reason=_done_reason(chunk["meta_info"]),
                     )
                 else:
                     response = OllamaGenerateStreamResponse(
