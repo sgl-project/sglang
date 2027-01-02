@@ -5,7 +5,10 @@ from types import MethodType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+import xgrammar as xgr
 
+from sglang.srt.constrained import xgrammar_backend as backend
+from sglang.srt.constrained.base_grammar_backend import MatcherWorkLimit
 from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
     SamplingMaskOutput,
@@ -24,6 +27,8 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import get_context
+from sglang.srt.sampling.grammar_mask import apply_grammar_mask
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
@@ -233,6 +238,7 @@ class _DecodeReq(FakeReq):
 def _decode_batch(req):
     return SimpleNamespace(
         reqs=[req],
+        has_grammar=req.grammar is not None,
         forward_mode=ForwardMode.DECODE,
         return_logprob=False,
         spec_algorithm=SimpleNamespace(is_none=lambda: True),
@@ -246,6 +252,7 @@ def _prefill_batch_and_result(
 ):
     batch = SimpleNamespace(
         reqs=reqs,
+        has_grammar=any(r.grammar is not None for r in reqs),
         chunked_req=chunked_req,
         decoding_reqs=[],
         return_logprob=False,
@@ -375,6 +382,7 @@ class TestRowsStillInBatch(CustomTestCase):
             req.return_logprob = True
         batch = SimpleNamespace(
             reqs=[left, kept],
+            has_grammar=False,
             forward_mode=ForwardMode.DECODE,
             return_logprob=True,
             spec_algorithm=SimpleNamespace(is_none=lambda: True),
@@ -415,6 +423,112 @@ class TestRowsStillInBatch(CustomTestCase):
             [kept], batch.forward_iter
         )
         processor.output_streamer.stream_output.assert_called_once_with([kept], True)
+
+
+class TestMatcherFailure(CustomTestCase):
+    def test_overlap_fill_failure_aborts_previous_commit(self):
+        """Exhausting the next fill on any rank must not turn a partial answer into a stop."""
+        vocab = xgr.TokenizerInfo(["x", "o", "k", "<end>"], stop_token_ids=[3])
+        ctx = xgr.GrammarCompiler(vocab, max_threads=1).compile_grammar(
+            'root ::= "okok"'
+        )
+
+        class Exhausted(RuntimeError):
+            pass
+
+        def fail_on_peer(flags, op, group):
+            flags[0] = 1
+
+        for local in (True, False):
+            with self.subTest(local=local):
+                params = SamplingParams(max_new_tokens=8, temperature=0)
+                params.normalize(None)
+                req = Req("r", "", [0], params)
+                grammar = backend.XGrammarGrammar(xgr.GrammarMatcher(ctx), 4, ctx, None)
+                req.grammar = grammar
+                grammar.accept_token(1)
+                grammar.work_limit = MatcherWorkLimit(1, () if local else ("tp",))
+                info = SamplingBatchInfo(
+                    vocab_size=4,
+                    device="cpu",
+                    grammars=[grammar],
+                    facts=SamplingFacts(grammar=True, all_greedy=True),
+                )
+                with (
+                    get_context().override_server_args(disable_overlap_schedule=False),
+                    patch.object(xgr, "MatcherWorkExhausted", Exhausted, create=True),
+                    patch.object(
+                        xgr.GrammarMatcher,
+                        "fill_next_token_bitmask_limited",
+                        side_effect=Exhausted if local else None,
+                        create=True,
+                    ),
+                    patch.object(torch.distributed, "all_reduce", fail_on_peer),
+                ):
+                    apply_grammar_mask(torch.zeros(1, 4), info)
+                req.output_ids.append(1)
+                req.update_finish_state(1)
+                self.assertIsInstance(req.finished_reason, FINISH_ABORT)
+                self.assertEqual(req.finished_reason.status_code, 400)
+
+    def test_peer_failure_discards_valid_or_rejected_placeholder(self):
+        for prefill in (True, False):
+            for token in (0, 3):
+                with self.subTest(prefill=prefill, token=token):
+                    self._resolve(prefill, token)
+
+    def _resolve(self, prefill, token):
+        processor = _make_processor(self)
+        vocab = xgr.TokenizerInfo(["x", "o", "k", "ok", "<end>"], stop_token_ids=[4])
+        ctx = xgr.GrammarCompiler(vocab, max_threads=1).compile_grammar('root ::= "ok"')
+        reqs = []
+        for i in range(2):
+            params = SamplingParams(max_new_tokens=4, temperature=0)
+            params.normalize(None)
+            req = Req(
+                rid=str(i),
+                origin_input_text="",
+                origin_input_ids=[1],
+                sampling_params=params,
+            )
+            req.grammar = backend.XGrammarGrammar(xgr.GrammarMatcher(ctx), 5, ctx, None)
+            req.grammar.work_limit = MatcherWorkLimit(1000, ("tp", "cp"))
+            reqs.append(req)
+        batch = SimpleNamespace(
+            reqs=reqs,
+            has_grammar=True,
+            chunked_req=None,
+            forward_mode=SimpleNamespace(is_decode=lambda: not prefill),
+            spec_algorithm=SimpleNamespace(is_none=lambda: True),
+        )
+        result = GenerationBatchResult(next_token_ids=torch.tensor([token, 1]))
+        reports = []
+
+        def reduce(flags, op, group):
+            reports.append((group, flags.tolist()))
+            if group == "tp":
+                flags[0] = 1
+
+        # On older wheels simulate only the peer decision with ordinary matchers.
+        with (
+            patch.object(torch.distributed, "all_reduce", reduce),
+            patch.object(
+                xgr.GrammarMatcher,
+                "accept_token_limited",
+                lambda matcher, token, *, work_limit: matcher.accept_token(token),
+                create=True,
+            ),
+        ):
+            self.assertEqual(processor.resolve_output_ids(result, batch), [[], [1]])
+            self.assertEqual(processor.resolve_output_ids(result, batch), [[], [1]])
+        self.assertEqual(reports, [("tp", [0, 0]), ("cp", [1, 0])])
+        self.assertIsInstance(reqs[0].to_finish, FINISH_ABORT)
+        self.assertEqual(reqs[0].to_finish.status_code, 400)
+        self.assertEqual(result.grammar_rejected_rows, [True, False])
+        if prefill:
+            self.assertIs(reqs[0].discard_output_reason, reqs[0].to_finish)
+        self.assertEqual(reqs[1].grammar.accepted_tokens, [1])
+        self.assertIsNone(reqs[1].to_finish)
 
 
 class TestSamplingMaskStatusErrors(CustomTestCase):

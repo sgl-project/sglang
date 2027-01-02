@@ -519,6 +519,9 @@ class Envs:
     # ===================================================================
     SGLANG_GRAMMAR_POLL_INTERVAL = EnvFloat(0.005)
     SGLANG_GRAMMAR_MAX_POLL_ITERATIONS = EnvInt(10000)
+    # Checkpoints per direct XGrammar fill or accept. Zero keeps batched fill.
+    # Unified serving only, PP=1, no speculation or wrapped thinking grammars.
+    SGLANG_GRAMMAR_MATCHER_WORK_LIMIT = EnvInt(0)
 
     # ===================================================================
     # Fault injection and regression tests

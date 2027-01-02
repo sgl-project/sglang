@@ -27,7 +27,9 @@ from sglang.srt.constrained.base_grammar_backend import (
     BaseGrammarObject,
     GrammarMask,
     GrammarRow,
+    sync_matcher_failures,
 )
+from sglang.srt.runtime_context import get_schedule
 
 if TYPE_CHECKING:
     from sglang.srt.sampling.host_verify_tree import HostVerifyTree
@@ -43,6 +45,7 @@ def build_grammar_mask(
     *,
     vocab_size: int,
     device: str,
+    provisional: bool = False,
 ) -> Optional[GrammarMask]:
     """The vocab mask for the grammars' current state, one row per request."""
     if not grammars:
@@ -79,6 +82,10 @@ def build_grammar_mask(
         first_grammar,
     )
     dispatcher.fill_vocab_mask_batched(entries, vocab_mask)
+    # With overlap the previous commit observes this fill before the next
+    # acceptance vote. All ranks must see the same failure at that commit.
+    if not provisional or not get_schedule().disable_overlap_schedule:
+        sync_matcher_failures(grammars, vocab_mask)
 
     vocab_mask = first_grammar.move_vocab_mask(vocab_mask, device)
     return GrammarMask(first_grammar, vocab_mask)
@@ -90,6 +97,12 @@ def apply_grammar_mask(logits: torch.Tensor, sampling_info: SamplingBatchInfo) -
         sampling_info.grammars,
         vocab_size=sampling_info.vocab_size,
         device=sampling_info.device,
+        # Only plain greedy sampling can defer the fill vote until acceptance.
+        provisional=(
+            sampling_info.facts.all_greedy
+            and not sampling_info.facts.custom_logit_processor
+            and sampling_info.sampling_mask_batch_indices is None
+        ),
     )
     if grammar_mask is not None:
         grammar_mask.apply(logits)

@@ -8,10 +8,15 @@ from typing import TYPE_CHECKING, List
 import torch
 
 from sglang.srt.constrained.base_grammar_backend import (
+    BaseGrammarObject,
     InvalidGrammarObject,
+    MatcherWorkLimit,
     create_grammar_backend,
 )
-from sglang.srt.constrained.reasoner_grammar_backend import ReasonerGrammarObject
+from sglang.srt.constrained.reasoner_grammar_backend import (
+    ReasonerGrammarBackend,
+    ReasonerGrammarObject,
+)
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
@@ -20,7 +25,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
-from sglang.srt.runtime_context import get_parallel, get_serving
+from sglang.srt.runtime_context import get_disagg, get_parallel, get_serving, get_spec
 from sglang.srt.sampling.sampling_params import (
     get_request_answer_frame,
     get_request_reasoning_end_token_ids,
@@ -78,6 +83,7 @@ class GrammarManager:
             self.pp_size + get_parallel().pp_async_batch_depth
         )
 
+        self._matcher_work_limit = self._init_matcher_work_limit()
         self.SGLANG_GRAMMAR_POLL_INTERVAL = envs.SGLANG_GRAMMAR_POLL_INTERVAL.get()
         self.SGLANG_GRAMMAR_MAX_POLL_ITERATIONS = (
             envs.SGLANG_GRAMMAR_MAX_POLL_ITERATIONS.get()
@@ -209,6 +215,59 @@ class GrammarManager:
         thinking_budget = custom_params.get("thinking_budget")
         return thinking_budget if isinstance(thinking_budget, int) else None
 
+    def _init_matcher_work_limit(self) -> MatcherWorkLimit | None:
+        limit = envs.SGLANG_GRAMMAR_MATCHER_WORK_LIMIT.get()
+        if not 0 <= limit < 2**63:
+            raise ValueError(
+                "SGLANG_GRAMMAR_MATCHER_WORK_LIMIT must be a nonnegative int64"
+            )
+        if not limit:
+            return None
+
+        spec = get_spec().speculative_algorithm
+        mode = get_disagg().disaggregation_mode
+        if self.pp_size != 1 or spec is not None or mode != "null":
+            logger.warning(
+                "Ignoring SGLANG_GRAMMAR_MATCHER_WORK_LIMIT=%d (pp_size=%d, "
+                "speculative_algorithm=%s, disaggregation_mode=%s). Matcher limits "
+                "require one pipeline stage, no speculation and unified serving.",
+                limit,
+                self.pp_size,
+                spec,
+                mode,
+            )
+            return None
+        if isinstance(self.grammar_backend, ReasonerGrammarBackend):
+            logger.warning(
+                "SGLANG_GRAMMAR_MATCHER_WORK_LIMIT applies only to direct XGrammar "
+                "requests. Grammars wrapped by --reasoning-parser are not limited."
+            )
+
+        # Fail at startup until the pin includes mlc-ai/xgrammar#1237.
+        import xgrammar as xgr
+
+        try:
+            _ = (
+                xgr.MatcherWorkExhausted,
+                xgr.GrammarMatcher.accept_token_limited,
+                xgr.GrammarMatcher.fill_next_token_bitmask_limited,
+            )
+        except AttributeError as exc:
+            raise RuntimeError(
+                "SGLANG_GRAMMAR_MATCHER_WORK_LIMIT requires XGrammar with "
+                "limited scalar matching (mlc-ai/xgrammar#1237)"
+            ) from exc
+        groups = tuple(group for group, _ in self._active_sync_groups())
+        return MatcherWorkLimit(checkpoints=limit, groups=groups)
+
+    def _apply_matcher_work_limit(self, req: Req) -> None:
+        if (
+            self._matcher_work_limit is not None
+            and isinstance(req.grammar, BaseGrammarObject)
+            and req.grammar.supports_work_limit
+        ):
+            req.grammar.work_limit = self._matcher_work_limit
+
     def _apply_request_reasoning_config(self, req: Req) -> None:
         if not isinstance(req.grammar, ReasonerGrammarObject):
             return
@@ -282,6 +341,7 @@ class GrammarManager:
                         )
                         req.set_finish_with_abort(error_msg)
                     else:
+                        self._apply_matcher_work_limit(req)
                         self._apply_request_reasoning_config(req)
         elif self._enable_strict_thinking:
             grammar_obj = self.grammar_backend.init_strict_reasoning_grammar(
@@ -498,6 +558,7 @@ class GrammarManager:
                     should_cache = self.pp_rank > 0
             if should_cache:
                 self.grammar_backend.set_cache(req.grammar_key, req.grammar.copy())
+            self._apply_matcher_work_limit(req)
             self._apply_request_reasoning_config(req)
             if isinstance(req.grammar, InvalidGrammarObject):
                 error_msg = f"Failed to compile {req.grammar_key[0]} grammar: {req.grammar.error_message}"
