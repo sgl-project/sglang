@@ -58,6 +58,8 @@ class _Model:
     get_image_feature = dsv4.DeepseekV4ForCausalLM.get_image_feature
     _get_image_feature_dp = dsv4.DeepseekV4ForCausalLM._get_image_feature_dp
     _encode_spans = dsv4.DeepseekV4ForCausalLM._encode_spans
+    _encode_image = dsv4.DeepseekV4ForCausalLM._encode_image
+    vit_graph_runner = None
 
     def __init__(self):
         torch.manual_seed(0)
@@ -70,7 +72,7 @@ class _Model:
         self.image_start, self.image_end, self.image_newline = torch.randn(3, HIDDEN)
         self.encoded = []
 
-    def vision(self, patches, n_h, n_w):
+    def vision(self, patches, n_h, n_w, inputs=None):
         self.encoded.append((n_h, n_w))
         return self.proj(patches.reshape(n_h * n_w, -1)[:, :PATCH_DIM])
 

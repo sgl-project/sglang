@@ -12,6 +12,7 @@ from sglang.srt.layers.attention.vision import (
     prepare_vision_attention_metadata,
 )
 from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.multimodal.vision_geometry_cache import BoundedVisionGeometryCache
 
 
 def _rms_norm(dim: int) -> RMSNorm:
@@ -119,17 +120,33 @@ class ViT(nn.Module):
         self.patch_embed = PatchEmbed(args)
         self.blocks = nn.ModuleList([Block(args) for _ in range(args.vision_n_layers)])
         self.norm = _rms_norm(args.vision_dim)
+        self._geometry_cache = BoundedVisionGeometryCache()
 
-    def forward(self, patches: torch.Tensor, n_h: int, n_w: int) -> torch.Tensor:
+    def clear_geometry_cache(self) -> None:
+        self._geometry_cache.clear()
+
+    def inputs(self, n_h: int, n_w: int, device):
+        """Device rotary tables and attention metadata for one image grid."""
+        key = (n_h, n_w, device)
+        cached = self._geometry_cache.get(key)
+        if cached is None:
+            cos, sin = get_vision_cos_sin(n_h, n_w, self.rope_dim, self.rope_theta)
+            n = n_h * n_w
+            # The known length avoids device-to-host length discovery per layer.
+            metadata = prepare_vision_attention_metadata(
+                torch.tensor([0, n], dtype=torch.int32), device, max_seqlen=n
+            )
+            cached = (cos.to(device), sin.to(device), metadata)
+            self._geometry_cache.put(key, cached)
+        return cached
+
+    def forward(
+        self, patches: torch.Tensor, n_h: int, n_w: int, inputs=None
+    ) -> torch.Tensor:
         x = self.patch_embed(patches)
-        cos, sin = get_vision_cos_sin(n_h, n_w, self.rope_dim, self.rope_theta)
-        cos, sin = cos.to(x.device), sin.to(x.device)
-        # Passing the known length avoids device-to-host length discovery per layer.
-        metadata = prepare_vision_attention_metadata(
-            torch.tensor([0, x.shape[0]], dtype=torch.int32),
-            x.device,
-            max_seqlen=x.shape[0],
-        )
+        if inputs is None:
+            inputs = self.inputs(n_h, n_w, x.device)
+        cos, sin, metadata = inputs
         for block in self.blocks:
             x = block(x, cos, sin, metadata)
         return self.norm(x)

@@ -166,6 +166,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
     check_cuda_graph_backend,
+    cuda_graph_fully_disabled,
 )
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_context import (
@@ -242,6 +243,9 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     materialize_image_gpu,
     num_image_tokens,
     unpack_patches,
+)
+from sglang.srt.multimodal.deepseek_v41_vit_cuda_graph_runner import (
+    DeepseekV41ViTCudaGraphRunner,
 )
 from sglang.srt.multimodal.mm_utils import (
     finalize_dp_encoder_item_pins,
@@ -5306,7 +5310,9 @@ def _encode_dsv41_image_features(
         patches = unpack_patches(pixels, dtype)
     else:
         patches = pixels.to(dtype)
-    return model.aligner(model.vision(patches, h, w), h, w).to(dtype)
+    if model.vit_graph_runner is not None:
+        return model.vit_graph_runner.run(patches, h, w)
+    return model._encode_image(patches, h, w)
 
 
 def _build_dsv41_image_span(
@@ -5429,6 +5435,20 @@ class DeepseekV4ForCausalLM(
             self.image_start = nn.Parameter(torch.empty(config.hidden_size))
             self.image_end = nn.Parameter(torch.empty(config.hidden_size))
             self.image_newline = nn.Parameter(torch.empty(config.hidden_size))
+            # Opt-in like the other ViT graph runners. The runner keeps at most 16
+            # grids and skips one-off sizes; one grid took <= 0.6 GiB of graph pool
+            # on MI350X.
+            self.vit_graph_runner = None
+            if (
+                envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
+                and (_is_cuda or _is_hip)
+                and not cuda_graph_fully_disabled()
+            ):
+                self.vit_graph_runner = DeepseekV41ViTCudaGraphRunner(
+                    self._encode_image,
+                    self.vision.inputs,
+                    enable_memory_saver=get_exec().features.enable_memory_saver,
+                )
         self.use_data_parallel = (
             self.vision is not None and get_mm().mm_enable_dp_encoder
         )
@@ -5544,6 +5564,12 @@ class DeepseekV4ForCausalLM(
 
     def pad_input_ids(self, input_ids: array, mm_inputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)
+
+    def _encode_image(self, patches, n_vit_h, n_vit_w, inputs=None):
+        features = self.aligner(
+            self.vision(patches, n_vit_h, n_vit_w, inputs=inputs), n_vit_h, n_vit_w
+        )
+        return features.to(self.image_start.dtype)
 
     def get_image_feature(self, items):
         """Return complete spans for the shared MM cache and chunk scheduler."""
