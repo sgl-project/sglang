@@ -15,6 +15,7 @@ from sglang.srt.state_capturer.routed_experts import (
     extract_routed_experts_from_meta_info,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.routed_experts_tp import assert_tp_routes, capture_env
 from sglang.test.test_utils import (
     DEFAULT_ENABLE_ROUTED_EXPERTS_MODEL_NAME_FOR_TEST,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
@@ -29,6 +30,7 @@ register_cuda_ci(est_time=420, stage="extra-a", runner_config="2-gpu-large")
 MODEL = DEFAULT_ENABLE_ROUTED_EXPERTS_MODEL_NAME_FOR_TEST
 _QWEN3_30B_A3B_NUM_LAYERS = 48
 _QWEN3_30B_A3B_TOPK = 8
+_QWEN3_30B_A3B_NUM_EXPERTS = 128
 PROMPT = (
     "Write a short, careful explanation of why the sum of the first n odd numbers "
     "equals n squared, and then check the claim for n = 1, 2, 3 and 4."
@@ -75,12 +77,16 @@ class TestRoutedExpertsForcingRetract(CustomTestCase):
     forced position whose experts the gate picks again keeps the gate's order.
     The triton attention backend with page size 1 runs on Hopper and Blackwell
     alike, and lets a radix hit cover every held token.
+
+    Within each forward, both TP ranks must capture the same logical IDs in
+    the same order, before any sorting for the response.
     """
 
     @classmethod
     def setUpClass(cls):
         workdir = tempfile.TemporaryDirectory()
         cls.addClassCleanup(workdir.cleanup)
+        cls.captures = Path(workdir.name)
         cls.perturbed = [
             _perturbed_routers(Path(workdir.name) / f"routers-{seed}", seed=seed)
             for seed in (1, 2)
@@ -89,6 +95,7 @@ class TestRoutedExpertsForcingRetract(CustomTestCase):
             MODEL,
             DEFAULT_URL_FOR_TEST,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
+            env=capture_env(cls.captures),
             other_args=[
                 "--tp",
                 2,
@@ -126,6 +133,11 @@ class TestRoutedExpertsForcingRetract(CustomTestCase):
         held = len(tokens) - 1
         held_routes = self._routes(turn1)
         self.assertEqual(held_routes.shape[0], held)
+        self._check_tp_routes(
+            turn1,
+            ("initial prefill", len(prompt), 0),
+            ("retract re-prefill", None, stats["forced_tokens"]),
+        )
 
         # Turn 2 re-prefills every held position under newer routers (the update
         # flushes the radix cache, as an RL weight sync does).
@@ -142,6 +154,8 @@ class TestRoutedExpertsForcingRetract(CustomTestCase):
                 "retract_snapshots": 0,
             },
         )
+
+        self._check_tp_routes(turn2, ("forced re-prefill", len(turn2_ids), held))
 
         # Turn 2 returns only rows past the held ones. A probe of the same session
         # that holds nothing (force length 0) hits the radix KV turn 2 computed,
@@ -254,6 +268,16 @@ class TestRoutedExpertsForcingRetract(CustomTestCase):
         )
         response.raise_for_status()
         return response.json()
+
+    def _check_tp_routes(self, output, *expected):
+        assert_tp_routes(
+            self.captures,
+            output["meta_info"]["id"],
+            expected,
+            layers=_QWEN3_30B_A3B_NUM_LAYERS,
+            topk=_QWEN3_30B_A3B_TOPK,
+            experts=_QWEN3_30B_A3B_NUM_EXPERTS,
+        )
 
     def _routes(self, output: dict) -> np.ndarray:
         return extract_routed_experts_from_meta_info(output).reshape(
