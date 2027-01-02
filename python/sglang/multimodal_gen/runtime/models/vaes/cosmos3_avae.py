@@ -10,6 +10,7 @@ import torch
 from torch import nn
 from torch.nn.utils import remove_weight_norm, weight_norm
 
+from sglang.kernels.ops.diffusion import fused_snake_bitexact
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
@@ -25,12 +26,7 @@ class Snake1d(nn.Module):
         self.logscale = logscale
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        shape = x.shape
-        alpha = torch.exp(self.alpha) if self.logscale else self.alpha
-        beta = torch.exp(self.beta) if self.logscale else self.beta
-        x = x.reshape(shape[0], shape[1], -1)
-        x = x + (beta + 1e-9).reciprocal() * torch.sin(alpha * x).pow(2)
-        return x.reshape(shape)
+        return fused_snake_bitexact(x, self.alpha, self.beta, logscale=self.logscale)
 
 
 class OobleckResidualUnit(nn.Module):

@@ -75,6 +75,7 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
             kv_rotation_base=None,
             last_node=object(),
             swa_branching_seqlen=None,
+            swa_checkpoint_hint=None,
         )
         return cache, component, req
 
@@ -163,7 +164,7 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
         ]
         self.assertEqual(prepare_params.prev_prefix_len, 2)
         component.free_out_of_window_slots.assert_called_once_with(
-            req, 3, prepare_params, retain_from=None
+            req, 3, prepare_params, retain_ranges=[]
         )
         component.cleanup_after_caching_req.assert_called_once_with(
             req, is_finished=False, insert_params=prepare_params

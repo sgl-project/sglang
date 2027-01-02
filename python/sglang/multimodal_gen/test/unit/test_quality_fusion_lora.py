@@ -25,6 +25,7 @@ from sglang.kernels.ops.diffusion import (
     MINIMAX_H3_NORM_MODULATE,
     NVFP4_BIAS_GELU,
     QWEN_IMAGE_ADDED_QKV,
+    QWEN_IMAGE_SM90_TAIL_ATTN,
     SANA_VIDEO2_SOFTMAX_ATTENTION,
     SANA_VIDEO_LINEAR_ATTENTION,
     VIDU_S3_FUSED_OPS,
@@ -83,6 +84,7 @@ _ADAPTER_SAFE_FUSIONS = {
     SANA_VIDEO2_SOFTMAX_ATTENTION: "runs on the projections' outputs",
     VIDU_S3_FUSED_OPS: "norm, modulation, SwiGLU+quantize, and QK-RoPE on projections' outputs; no linear weights",
     VIDU_S3_REFINER_SAGE_ATTENTION: "runs on the projections' outputs",
+    QWEN_IMAGE_SM90_TAIL_ATTN: "runs on the projections' outputs (QKV epilogue + FA3 varlen); no linear weights",
 }
 
 

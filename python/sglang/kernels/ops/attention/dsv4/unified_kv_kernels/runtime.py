@@ -333,7 +333,7 @@ def _flydsl_v4_decode():
         try:
             from aiter.ops import flydsl as fly
 
-            fly.flydsl_mla_v4_decode_supported  # resolves the lazy import
+            _ = fly.flydsl_mla_v4_decode_supported  # resolves the lazy import
             origin = "aiter.ops.flydsl"
         except (ImportError, AttributeError):
             fly = None

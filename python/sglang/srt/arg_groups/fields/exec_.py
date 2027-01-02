@@ -280,6 +280,11 @@ class ExecKernel(msgspec.Struct):
         "select the kernel by workload. Pass --no-enable-lean-attention to "
         "always use standard Triton decode.",
     ] = None
+    model_forward_backend: A[
+        Optional[Literal["mono"]],
+        "Use mono for the ROCm model forward and its supported draft. "
+        "Omit to use SGLang's built-in forward. Experimental feature.",
+    ] = None
     enable_megakernel: A[
         bool,
         "Enable the megakernel provider for the model and platform. NVIDIA uses sgl-nvidia-mega or the MSA plugin for MiniMax-M3.1. Out-of-tree platforms require a provider registered for the model architecture and device target. Unsupported configurations fail at startup. Experimental feature.",

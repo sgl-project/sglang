@@ -393,6 +393,9 @@ class QuarkW4A4MXFP4(QuarkLinearScheme):
         # AITER's gemm_a4w4 (with the a4w4_blockscale_tuned_gemm CSVs) is opt-in
         # via --fp4-gemm-backend aiter; auto keeps the Triton GEMM on ROCm.
         self.use_aiter_fp4_gemm = _is_hip and get_fp4_gemm_runner_backend().is_aiter()
+        # QuarkConfig forces bf16 for some layers; gfx1250 is checked per device
+        # when the weights load.
+        self.dequantize_to_bf16 = False
 
         if not self.is_checkpoint_mxfp4_serialized:
             if not is_gfx95_supported():
@@ -413,7 +416,7 @@ class QuarkW4A4MXFP4(QuarkLinearScheme):
             assert layer.weight.dtype == torch.uint8
             assert layer.weight_scale.dtype == torch.uint8
 
-        if _dequant_linear_to_bf16(layer.weight.device):
+        if self.dequantize_to_bf16 or _dequant_linear_to_bf16(layer.weight.device):
             w_bf16 = _dequant_mxfp4_to_bf16(layer.weight.data, layer.weight_scale.data)
             layer.weight = torch.nn.Parameter(w_bf16, requires_grad=False)
             # FP4 block scales are folded into the bf16 weight; drop them.
@@ -863,11 +866,6 @@ class QuarkW4A4MXFP4(QuarkLinearScheme):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        # bf16 fallback: FP4 weights were dequantized to bf16 at load time
-        # because this HW cannot run the fp4 GEMM. Run a plain bf16 linear.
-        # (The fused tuple-input paths below are only used by MLA attention
-        # projections, which are excluded from quantization for this checkpoint,
-        # so a plain-tensor activation is what reaches here.)
         if getattr(layer, "dequantized_bf16", False):
             if isinstance(x, tuple):
                 x = x[0]

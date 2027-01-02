@@ -501,41 +501,6 @@ at::Tensor fp8_scaled_mm_dispatch(
 
 }  // anonymous namespace
 
-template <FP8ScaleMode scale_mode>
-void unpack_fp8_to_bf16(
-    at::BFloat16* __restrict__ Btmp,
-    const at::Float8_e4m3fn* __restrict__ packed_B,
-    const float* __restrict__ scale,
-    int64_t N,
-    int64_t K,
-    int64_t ldb,
-    int64_t ldb_tmp) {
-  if constexpr (scale_mode == FP8ScaleMode::BlockWise) {
-    for (int64_t k = 0; k < K; k += BLOCK_K) {
-      int64_t kb_size = std::min<int64_t>(BLOCK_K, K - k);
-      int64_t idx = k >> 7;  // k / BLOCK_K where BLOCK_K = 128
-      unpack_B(Btmp + k * ldb_tmp, packed_B + k * ldb, N, kb_size, ldb, ldb_tmp, scale[idx]);
-    }
-  } else {
-    unpack_B(
-        Btmp, packed_B, static_cast<int>(N), static_cast<int>(K), static_cast<int>(ldb), static_cast<int>(ldb_tmp));
-  }
-}
-
-#define INSTANTIATE_UNPACK_FP8_TO_BF16_TEMPLATE(SCALE_MODE) \
-  template void unpack_fp8_to_bf16<SCALE_MODE>(             \
-      at::BFloat16* __restrict__ Btmp,                      \
-      const at::Float8_e4m3fn* __restrict__ packed_B,       \
-      const float* __restrict__ scale,                      \
-      int64_t N,                                            \
-      int64_t K,                                            \
-      int64_t ldb,                                          \
-      int64_t ldb_tmp)
-
-INSTANTIATE_UNPACK_FP8_TO_BF16_TEMPLATE(FP8ScaleMode::BlockWise);
-INSTANTIATE_UNPACK_FP8_TO_BF16_TEMPLATE(FP8ScaleMode::PerChannel);
-INSTANTIATE_UNPACK_FP8_TO_BF16_TEMPLATE(FP8ScaleMode::PerTensor);
-
 // tinygemm interface
 template <typename scalar_t, typename out_t, FP8ScaleMode scale_mode>
 void tinygemm_kernel(

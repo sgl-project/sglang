@@ -904,7 +904,8 @@ class LoRAManager:
     ):
         """Infer LoRA target modules and max_lora_rank from loaded adapters if not provided."""
 
-        if target_modules and target_modules == {"all"}:
+        using_all = target_modules == {"all"}
+        if using_all:
             self.target_modules = auto_detect_lora_target_modules(self.base_model)
             self.target_modules.update(EMBEDDING_NAMES)
             logger.info(
@@ -964,6 +965,10 @@ class LoRAManager:
             )
 
             if target_modules is not None:
+                if using_all:
+                    self.target_modules.update(
+                        adapter_target_modules & DSA_INDEXER_LORA_NAMES
+                    )
                 # When `--lora-target-modules` is provided, validate adapter target modules is a subset of the specified target modules.
                 if not adapter_target_modules.issubset(self.target_modules):
                     unsupported_modules = adapter_target_modules - self.target_modules
@@ -972,7 +977,7 @@ class LoRAManager:
                         f"LoRA adapter '{lora_name}' contains target modules {sorted(unsupported_modules)} "
                         f"that are not included in the specified --lora-target-modules {sorted(self.target_modules)}. "
                         f"Please update --lora-target-modules to include all required modules: "
-                        f"{sorted(self.target_modules | adapter_target_modules)}, or use 'all' to enable all supported modules."
+                        f"{sorted(self.target_modules | adapter_target_modules)}."
                     )
             else:
                 # Otherwise, infer target_modules from adapter configs.

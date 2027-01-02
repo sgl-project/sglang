@@ -365,6 +365,7 @@ class TestQuarkMxfp4AsmFusedEpilogueInputs(CustomTestCase):
                 return_value=self.gemm_out,
                 create=True,
             ),
+            mock.patch.object(quark_w4a4_mxfp4, "_dequant_linear_to_bf16", False),
         ):
             out = scheme.apply_weights(layer, x)
         return out, quant, prequant
