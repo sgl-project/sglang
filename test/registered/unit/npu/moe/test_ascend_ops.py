@@ -2,6 +2,7 @@
 
 import unittest
 from contextlib import nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -23,6 +24,7 @@ from sglang.srt.layers.moe.token_dispatcher.ascend_ops import (
 )
 from sglang.srt.layers.moe.utils import AscendOpsConfig
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.prefill_graph import prefill_graph_scope
 from sglang.srt.runtime_context import get_forward, get_parallel
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -411,6 +413,66 @@ class TestDispatcherInit(CustomTestCase):
         super().setUp()
         self.enterContext(_NpuAllocationsOnCpu())
 
+    def test_arch22_bf16_draft_buffer_compatibility(self):
+        """Only BF16 drafts with incompatible EP buffers need the MC2 fallback."""
+        from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+            NPUUnquantMoEMethod,
+            NPUW8A8Int8MoEMethod,
+        )
+
+        config = AscendOpsConfig(prefill="fused_op", decode="fused_op")
+        parallel = _parallel()
+        parallel.moe_ep_group.device_group = torch.distributed.ProcessGroup(0, 2)
+        layer = SimpleNamespace(
+            is_draft=True,
+            w2_kernel=NPUUnquantMoEMethod(),
+            w13_weight=torch.ones(2, 8, _HIDDEN, dtype=torch.bfloat16),
+        )
+        runner = disp.MoeRunnerConfig(
+            layer=layer,
+            num_experts=4,
+            num_local_experts=2,
+            top_k=1,
+            hidden_size=_HIDDEN,
+            intermediate_size_per_partition=4,
+        )
+        hidden, ids, weights = _topk(2)
+        with (
+            patch.object(disp, "get_parallel", return_value=parallel),
+            patch.object(disp, "get_exec") as get_exec,
+            patch(
+                "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+                return_value=False,
+            ),
+            patch.object(disp, "max_prefill_buffer_tokens", return_value=8),
+            envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(4),
+        ):
+            get_exec.return_value.moe.enable_eplb = False
+            target = SimpleNamespace(is_draft=False, w2_kernel=NPUUnquantMoEMethod())
+            AscendOpsDispatcher(replace(runner, layer=target), config)
+            compatible = AscendOpsDispatcher(runner, config)
+            with get_forward().scoped(is_extend_in_batch=False):
+                out = compatible.dispatch(hidden, (weights, ids, None))
+            self.assertIsInstance(out.forward_state, _MegaMoEState)
+            other = AscendOpsDispatcher(replace(runner, top_k=2), config)
+            self.assertFalse(other.moe_ascend_ops_config.uses_fused_op)
+
+            quantized = SimpleNamespace(is_draft=False, w2_kernel=NPUW8A8Int8MoEMethod())
+            AscendOpsDispatcher(replace(runner, layer=quantized), config)
+            d = AscendOpsDispatcher(runner, config)
+        draft = d.moe_ascend_ops_config
+        self.assertEqual((draft.prefill, draft.decode), ("alltoallv", "low_latency"))
+        self.assertEqual((config.prefill, config.decode), ("fused_op", "fused_op"))
+        *_, mask = d._pad_batch(hidden, ids, weights, num_tokens=2, padded_bs=4)
+        self.assertEqual(mask.tolist(), [True, True, False, False])
+
+        with (
+            prefill_graph_scope(full_graph=False),
+            get_forward().scoped(is_extend_in_batch=False),
+            self.assertRaisesRegex(ValueError, "prefill=alltoallv"),
+        ):
+            d.dispatch(hidden, (weights, ids, None))
+
     def test_default_prefill(self):
         with patch(
             "sglang.srt.layers.moe.token_dispatcher.ascend_ops.get_parallel",
@@ -495,6 +557,50 @@ class TestMegaMoEStateContract(CustomTestCase):
         d = _dispatcher(ep_size=4, _fused_decode_capacity=8, _fused_buffer_capacity=8)
         d.moe_ascend_ops_config = AscendOpsConfig(decode="fused_op")
         return d
+
+    def test_arch22_bf16_experts_keep_nd_layout(self):
+        """Mixed modes need both contiguous ND experts and the BF16 GMM stack."""
+        from sglang.srt.hardware_backend.npu.moe import mega_moe
+        from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+            NPUUnquantMoEMethod,
+        )
+
+        weight = torch.arange(48, dtype=torch.bfloat16).reshape(2, 4, 6)
+        with (
+            patch(
+                "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+                return_value=False,
+            ),
+            patch.object(
+                mega_moe,
+                "format_cast",
+                create=True,
+                side_effect=AssertionError("BF16 MegaMoE weights must stay in ND"),
+            ),
+        ):
+            for prefill, decode, keep_stack in (
+                ("alltoallv", "fused_op", True),
+                ("fused_op", "low_latency", True),
+                ("fused_op", "fused_op", False),
+            ):
+                with self.subTest(prefill=prefill, decode=decode):
+                    config = AscendOpsConfig(prefill=prefill, decode=decode)
+                    layer = SimpleNamespace(
+                        dispatcher=_dispatcher(moe_ascend_ops_config=config),
+                        w13_weight=torch.nn.Parameter(
+                            weight.clone(), requires_grad=False
+                        ),
+                    )
+                    NPUUnquantMoEMethod().process_weights_after_loading(layer, "w13")
+                    experts = layer._mega_moe_w13_weights
+                    self.assertTrue(all(expert.is_contiguous() for expert in experts))
+                    torch.testing.assert_close(
+                        torch.stack(experts), weight.transpose(1, 2)
+                    )
+                    if keep_stack:
+                        torch.testing.assert_close(layer.w13_weight, weight)
+                    else:
+                        self.assertEqual(layer.w13_weight.numel(), 0)
 
     def test_valid_topk_ids_flag_is_consumed_once(self):
         d = self._fused_dispatcher()

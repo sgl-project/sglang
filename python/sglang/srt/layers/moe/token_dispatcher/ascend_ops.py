@@ -6,8 +6,10 @@ AllGather, AllToAllV and MC2 communication paths and selects the fused MegaMoE p
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import logging
+from dataclasses import dataclass, replace
 from typing import Any, NamedTuple, Optional
+from weakref import WeakKeyDictionary
 
 import torch
 import torch.distributed as dist
@@ -43,6 +45,8 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
 )
 from sglang.srt.runtime_context import (
+    get_buffer,
+    get_exec,
     get_forward,
     get_parallel,
     get_schedule,
@@ -184,6 +188,8 @@ class AscendOpsDispatcher(BaseDispatcher):
         self.quant_config: Optional[dict] = None
         self._ep_comm_name: Optional[str] = None
         self._pad_buffers: dict[tuple, tuple] = {}
+        if self.moe_ascend_ops_config.uses_fused_op:
+            self._init_fused_op(moe_runner_config)
         self._mc2_capacity = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
         self._mc2_mask = None
         if (
@@ -194,8 +200,6 @@ class AscendOpsDispatcher(BaseDispatcher):
             self._mc2_mask = (
                 torch.arange(2 * self._mc2_capacity, device="npu") < self._mc2_capacity
             )
-        if self.moe_ascend_ops_config.uses_fused_op:
-            self._init_fused_op(moe_runner_config)
         if self.moe_ascend_ops_config.prefill == "allgather":
             if not (
                 parallel.tp_size == parallel.moe_ep_size
@@ -206,8 +210,52 @@ class AscendOpsDispatcher(BaseDispatcher):
                     "placement (per-rank fused shared slots included)"
                 )
 
+    def _needs_arch22_draft_fallback(self, config: MoeRunnerConfig) -> bool:
+        from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+            NPUUnquantMoEMethod,
+        )
+
+        # Draft construction can precede the target's first buffer allocation.
+        geometries = get_buffer("ascend_ops_arch22_geometry", WeakKeyDictionary)
+        geometry = (
+            self.num_experts,
+            self._fused_buffer_capacity,
+            self.top_k,
+            self.hidden_size,
+            config.intermediate_size_per_partition,
+            isinstance(config.layer.w2_kernel, NPUUnquantMoEMethod),
+        )
+        if not config.layer.is_draft:
+            geometries[self.ep_group] = geometry
+            return False
+        return (
+            config.layer.w13_weight.dtype == torch.bfloat16
+            and geometries.get(self.ep_group, geometry) != geometry
+        )
+
     def _init_fused_op(self, config: MoeRunnerConfig) -> None:
         from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        is_arch35 = is_npu_arch35()
+        if not is_arch35 and not config.layer.is_draft and get_exec().moe.enable_eplb:
+            raise ValueError(
+                "ascend_ops fused_op on arch22 does not support --enable-eplb "
+                "because rebalancing does not migrate cached per-expert weights."
+            )
+        self._init_fused_capacities(is_arch35)
+        if not is_arch35 and self._needs_arch22_draft_fallback(config):
+            ops = self.moe_ascend_ops_config
+            self.moe_ascend_ops_config = replace(
+                ops,
+                prefill="alltoallv" if ops.prefill == "fused_op" else ops.prefill,
+                decode="low_latency",
+            )
+            logging.getLogger(__name__).warning_once(
+                "BF16 draft cannot share the arch22 MegaMoE EP buffer. "
+                "Falling back to prefill=%s, decode=low_latency.",
+                self.moe_ascend_ops_config.prefill,
+            )
+            return
 
         if (
             self.ep_size < 2
@@ -226,7 +274,7 @@ class AscendOpsDispatcher(BaseDispatcher):
         if not config.is_gated:
             raise ValueError("ascend_ops fused_op requires a gated expert FFN")
 
-        is_arch35 = is_npu_arch35()
+    def _init_fused_capacities(self, is_arch35: bool) -> None:
         if self.moe_ascend_ops_config.prefill == "fused_op":
             prefill_capacity = (
                 max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
@@ -279,7 +327,8 @@ class AscendOpsDispatcher(BaseDispatcher):
         topk_weights, topk_ids, _ = topk_output
         # Capture forces is_extend_in_batch False; the scope term keeps a
         # prefill graph on the prefill path instead of the decode MC2 path.
-        is_prefill = get_is_extend_in_batch() or is_in_prefill_graph_scope()
+        in_prefill_graph = is_in_prefill_graph_scope()
+        is_prefill = get_is_extend_in_batch() or in_prefill_graph
         mode = (
             self.moe_ascend_ops_config.prefill
             if is_prefill
@@ -290,9 +339,17 @@ class AscendOpsDispatcher(BaseDispatcher):
                 hidden_states, topk_weights, topk_ids, is_prefill
             )
         if is_prefill:
-            if self.moe_ascend_ops_config.prefill == "allgather":
+            if mode == "allgather":
                 return self._dispatch_allgather(
                     hidden_states, topk_weights, topk_ids, self.tp_group
+                )
+            # The graph backend sees global fused_op even when a BF16 draft
+            # falls back to alltoallv.
+            if in_prefill_graph:
+                raise ValueError(
+                    "breakable NPU prefill graph cannot capture ascend_ops "
+                    "prefill=alltoallv because it reads expert counts on the host. "
+                    "Use --cuda-graph-backend-prefill disabled."
                 )
             return self._dispatch_alltoallv(
                 hidden_states, topk_weights, topk_ids, self.tp_group
