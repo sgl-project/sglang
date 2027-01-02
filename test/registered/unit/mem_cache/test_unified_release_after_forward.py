@@ -39,6 +39,7 @@ from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.scheduler_test_utils import release_only_retirer
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.token_demand import token_demand
 from sglang.test.tree_slots import storage_tree_slots
@@ -926,6 +927,33 @@ class TestCacheOperationsOverPendingFrees(CustomTestCase):
     def setUp(self):
         super().setUp()
         setup_allocator_context()
+
+    def test_abort_keeps_full_and_window_pages_pending_until_the_last_forward(self):
+        """An abort must not checkpoint a row the newest forward can still write."""
+        allocator, cache, steps = _own_table_cache(window=8)
+        retirer = release_only_retirer(cache)
+        retirer.send_abort_output = lambda abort_req, req: None
+        capacity = allocator.available_size()
+        length = 16
+        req = _request(cache, range(length), committed=length, allocated=length)
+        ids = cache.req_to_token_pool.req_to_token[req.kv.req_pool_idx, :length]
+        full, window = allocator.full_attn_allocator, allocator.swa_attn_allocator
+        full_pages = set(_physical(full, ids).tolist())
+        window_pages = set(_physical(window, ids).tolist())
+
+        first = _launch(steps)
+        last = _launch(steps)
+        retirer.abort(req)
+        self.assertFalse(req.kv.holds_kv)
+
+        steps.forward_processed(first)
+        self.assertEqual(_pending(full), full_pages)
+        self.assertEqual(_pending(window), window_pages)
+
+        steps.forward_processed(last)
+        self.assertFalse(_pending(full))
+        self.assertFalse(_pending(window))
+        self.assertIsNotNone(allocator.alloc(capacity))
 
     def test_rehome_onto_ids_whose_window_free_is_pending(self):
         allocator, cache, steps = _own_table_cache(window=8)
