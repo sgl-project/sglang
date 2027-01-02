@@ -6,13 +6,14 @@
 //! Subscribes to a worker's ZMQ KV-event stream, decodes each batch, and
 //! forwards it to the indexer over gRPC.
 //!
-//! It keeps a reconnect supervisor but does not recover data: no sequence
-//! tracking, no replay of missed batches, no incarnation token, no liveness
-//! heartbeat. A sequence gap is logged and ignored, and events produced while
-//! the bridge is disconnected are lost.
+//! It keeps a reconnect supervisor but does not recover data: no replay of
+//! missed batches, no incarnation token, no liveness heartbeat. A sequence gap
+//! is logged and resets the copy counts, and events produced while the bridge
+//! is disconnected are lost.
 
 mod mooncake_events;
 
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::time::Duration;
 
@@ -259,6 +260,39 @@ impl EventActions {
     }
 }
 
+/// Block state of one worker event stream, kept across reconnects.
+#[derive(Debug, Default)]
+struct WorkerBlocks {
+    lora: LoraIndex,
+    /// Copies cached per `(tier, block hash)`, exact only while every batch arrives;
+    /// an engine publishes one store and one removal per copy.
+    copies: HashMap<(i32, i64), u32>,
+}
+
+impl WorkerBlocks {
+    fn add_copies(&mut self, tier: i32, hashes: &[i64]) {
+        for &hash in hashes {
+            *self.copies.entry((tier, hash)).or_default() += 1;
+        }
+    }
+
+    /// Removes one copy of each block;
+    /// returns the blocks with none left, including those never counted.
+    fn remove_copies(&mut self, tier: i32, mut hashes: Vec<i64>) -> Vec<i64> {
+        hashes.retain(|&hash| match self.copies.get_mut(&(tier, hash)) {
+            Some(copies) if *copies > 1 => {
+                *copies -= 1;
+                false
+            }
+            _ => {
+                self.copies.remove(&(tier, hash));
+                true
+            }
+        });
+        hashes
+    }
+}
+
 pub async fn run_bridge(config: BridgeConfig) -> Result<(), BridgeError> {
     run_bridge_until(config, std::future::pending()).await
 }
@@ -293,12 +327,12 @@ async fn supervise(config: BridgeConfig) -> Result<(), BridgeError> {
     // Reconnecting recovers the connection only: events published while
     // disconnected are lost.
     let mut delay = RECONNECT_MIN_DELAY;
-    let mut lora = LoraIndex::default();
+    let mut blocks = WorkerBlocks::default();
     loop {
         match connect(&config).await {
             Ok((client, subscriber)) => {
                 delay = RECONNECT_MIN_DELAY;
-                match run_session(&config, client, subscriber, &mut lora).await {
+                match run_session(&config, client, subscriber, &mut blocks).await {
                     Ok(()) => {
                         info!("bridge shut down cleanly");
                         return Ok(());
@@ -347,7 +381,7 @@ async fn run_session(
     config: &BridgeConfig,
     mut client: KvIndexerClient<Channel>,
     mut subscriber: SubSocket,
-    lora: &mut LoraIndex,
+    blocks: &mut WorkerBlocks,
 ) -> Result<(), BridgeError> {
     let mut last_seq: Option<u64> = None;
     let mut store = MooncakeEvents::from_config(config)?;
@@ -386,7 +420,7 @@ async fn run_session(
             &mut client,
             seq,
             &payload,
-            lora,
+            blocks,
             store.as_mut(),
             reset,
         )
@@ -417,13 +451,19 @@ async fn forward_raw_batch(
     client: &mut KvIndexerClient<Channel>,
     seq: u64,
     payload: &[u8],
-    lora: &mut LoraIndex,
+    blocks: &mut WorkerBlocks,
     store: Option<&mut MooncakeEvents>,
     reset: bool,
 ) -> Result<(), BridgeError> {
     let decoded = match store {
         Some(store) => store.decode(payload, reset),
-        None => decode_event_batch_with_lora(payload, true, lora),
+        None => {
+            // A count kept across a lost removal would never reach zero.
+            if reset {
+                blocks.copies.clear();
+            }
+            decode_worker_batch(payload, true, blocks)
+        }
     };
     let actions = match decoded {
         Ok(actions) => actions,
@@ -620,13 +660,13 @@ fn decode_event_batch_impl(
     payload: &[u8],
     log_event_errors: bool,
 ) -> Result<EventActions, BridgeError> {
-    decode_event_batch_with_lora(payload, log_event_errors, &mut LoraIndex::default())
+    decode_worker_batch(payload, log_event_errors, &mut WorkerBlocks::default())
 }
 
-fn decode_event_batch_with_lora(
+fn decode_worker_batch(
     payload: &[u8],
     log_event_errors: bool,
-    lora: &mut LoraIndex,
+    blocks: &mut WorkerBlocks,
 ) -> Result<EventActions, BridgeError> {
     let mut cursor = Cursor::new(payload);
     let value = read_value(&mut cursor).map_err(|error| BridgeError::Decode(error.to_string()))?;
@@ -640,7 +680,7 @@ fn decode_event_batch_with_lora(
     let events = expect_array(&batch[1], "KVEventBatch.events")?;
     let mut actions = EventActions::default();
     for (event_index, event) in events.iter().enumerate() {
-        if let Err(error) = decode_event(event, &mut actions, lora) {
+        if let Err(error) = decode_event(event, &mut actions, blocks) {
             if log_event_errors {
                 warn!(
                     event_index,
@@ -656,11 +696,11 @@ fn decode_event_batch_with_lora(
 fn decode_event(
     event: &Value,
     actions: &mut EventActions,
-    lora: &mut LoraIndex,
+    blocks: &mut WorkerBlocks,
 ) -> Result<(), BridgeError> {
     // `KVCacheEvent` is a tagged map (`tag=True` without `array_like`).
     match event {
-        Value::Map(entries) => decode_event_map(entries, actions, lora),
+        Value::Map(entries) => decode_event_map(entries, actions, blocks),
         _ => Err(BridgeError::Decode("KV event must be a map".to_string())),
     }
 }
@@ -687,7 +727,7 @@ fn required_map_field<'a>(
 fn decode_event_map(
     entries: &[(Value, Value)],
     actions: &mut EventActions,
-    lora: &mut LoraIndex,
+    blocks: &mut WorkerBlocks,
 ) -> Result<(), BridgeError> {
     let event_type = expect_str(required_map_field(entries, "type")?, "KV event type")?;
     // A storage backend's own residency (e.g. KVCR DRAM) names its owner. It
@@ -726,6 +766,10 @@ fn decode_event_map(
                 actions.record_report(tier, None, hashes, mask, block_size, true);
                 return Ok(());
             }
+            // Components replace the block's snapshot, so a repeat is not another copy.
+            if mask.is_none() {
+                blocks.add_copies(tier, &hashes);
+            }
             let name = map_field(entries, "lora_name")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty());
@@ -747,7 +791,7 @@ fn decode_event_map(
                     }
                 }
                 let size = decode_block_size(required_map_field(entries, "block_size")?)?;
-                let stores = lora.store(LoraStore {
+                let stores = blocks.lora.store(LoraStore {
                     hashes,
                     parent: parent_block_hash,
                     tokens: flattened,
@@ -780,14 +824,15 @@ fn decode_event_map(
         "BlockRemoved" => {
             let tier = medium_to_tier(medium("BlockRemoved.medium")?)?;
             let hashes = decode_hashes(required_map_field(entries, "block_hashes")?)?;
-            for (hash, bits) in lora.remove(&hashes, 1 << (tier - 1)) {
+            let hashes = blocks.remove_copies(tier, hashes);
+            for (hash, bits) in blocks.lora.remove(&hashes, 1 << (tier - 1)) {
                 if bits != 0 {
                     actions.revoke(tier, vec![hash]);
                 }
             }
         }
         "AllBlocksCleared" => {
-            lora.clear();
+            *blocks = WorkerBlocks::default();
             actions.clear_all();
         }
         other => {
@@ -1175,7 +1220,7 @@ mod tests {
 
     #[test]
     fn lora_bridge_tracks_external_ids_across_batches_and_tier_moves() {
-        let mut map = LoraIndex::default();
+        let mut blocks = WorkerBlocks::default();
         let lora = |id, medium| {
             stored_with_extra(
                 &[id],
@@ -1185,29 +1230,28 @@ mod tests {
             )
         };
         let first =
-            decode_event_batch_with_lora(&batch(vec![lora(100, "GPU")]), false, &mut map).unwrap();
+            decode_worker_batch(&batch(vec![lora(100, "GPU")]), false, &mut blocks).unwrap();
         let Action::Report { hashes, .. } = &first.actions[0] else {
             panic!("store expected")
         };
         let key = hashes[0];
         assert_ne!(key, 100);
-        decode_event_batch_with_lora(
+        decode_worker_batch(
             &batch(vec![lora(200, "GPU"), lora(100, "CPU_PINNED")]),
             false,
-            &mut map,
+            &mut blocks,
         )
         .unwrap();
         let actions =
-            decode_event_batch_with_lora(&batch(vec![removed(&[100], "GPU")]), false, &mut map)
-                .unwrap();
+            decode_worker_batch(&batch(vec![removed(&[100], "GPU")]), false, &mut blocks).unwrap();
         assert!(
             actions.actions.is_empty(),
             "another load still owns the GPU prefix"
         );
-        let actions = decode_event_batch_with_lora(
+        let actions = decode_worker_batch(
             &batch(vec![removed(&[200], "GPU"), removed(&[100], "CPU_PINNED")]),
             false,
-            &mut map,
+            &mut blocks,
         )
         .unwrap();
         assert_eq!(
@@ -1217,7 +1261,42 @@ mod tests {
                 rev(dram(), &[&key.to_string()])
             ]
         );
-        assert!(map.snapshot().is_empty());
+        assert!(blocks.lora.snapshot().is_empty());
+    }
+
+    #[test]
+    fn copies_are_counted_per_tier() {
+        let actions = actions_of(vec![
+            stored(&[1], "GPU"),
+            stored(&[1], "GPU"),
+            stored(&[1], "CPU_PINNED"),
+            removed(&[1], "GPU"),
+            removed(&[1], "CPU_PINNED"),
+            removed(&[1], "GPU"),
+        ]);
+        assert_eq!(actions[3..], [rev(dram(), &["1"]), rev(hbm(), &["1"])]);
+    }
+
+    #[test]
+    fn clear_all_forgets_copies() {
+        let actions = actions_of(vec![
+            stored(&[1], "GPU"),
+            stored(&[1], "GPU"),
+            cleared(),
+            stored(&[1], "GPU"),
+            removed(&[1], "GPU"),
+        ]);
+        assert_eq!(actions.last(), Some(&rev(hbm(), &["1"])));
+    }
+
+    #[test]
+    fn a_restated_component_snapshot_is_not_another_copy() {
+        let actions = actions_of(vec![
+            stored_c(&[1], "GPU", 64, strv(&["full", "swa"])),
+            stored_c(&[1], "GPU", 64, strv(&["full"])),
+            removed(&[1], "GPU"),
+        ]);
+        assert_eq!(actions.last(), Some(&rev(hbm(), &["1"])));
     }
 
     /// Wrap events in a 3-element batch [ts, events, attn_dp_rank].

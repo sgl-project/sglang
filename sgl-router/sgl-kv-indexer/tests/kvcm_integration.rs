@@ -9,12 +9,13 @@
 mod test_kv;
 #[path = "common/net.rs"]
 mod test_net;
+#[path = "common/zmq.rs"]
+mod test_zmq;
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bytes::Bytes;
 use rmpv::encode::write_value;
 use rmpv::Value;
 use sgl_kv_indexer::bridge::{run_bridge_until, BridgeConfig, MooncakeEventConfig};
@@ -37,10 +38,11 @@ use sgl_kv_indexer::{
 };
 use test_kv::{action, apply_request, dram, hbm};
 use test_net::free_addr;
+use test_zmq::{bind_zmq_pub, zmq_multipart};
 use tokio::sync::oneshot;
 use tonic::transport::Server;
 use tonic::{Code, Request, Response, Status};
-use zeromq::{Endpoint, PubSocket, Socket, SocketSend, ZmqMessage};
+use zeromq::SocketSend;
 
 #[derive(Default)]
 struct FakeKvcmState {
@@ -341,26 +343,6 @@ fn mooncake_clear_event(tenant: &str) -> Value {
         (Value::from("type"), Value::from("AllBlocksCleared")),
         (Value::from("tenant_id"), Value::from(tenant)),
     ])
-}
-
-fn zmq_multipart(seq: u64, payload: Vec<u8>) -> ZmqMessage {
-    let mut msg = ZmqMessage::from(Bytes::new());
-    msg.push_back(Bytes::copy_from_slice(&seq.to_be_bytes()));
-    msg.push_back(Bytes::from(payload));
-    msg
-}
-
-async fn bind_zmq_pub() -> (PubSocket, String) {
-    let mut pub_sock = PubSocket::new();
-    let ep = pub_sock
-        .bind("tcp://127.0.0.1:0")
-        .await
-        .expect("bind ZMQ pub");
-    let port = match ep {
-        Endpoint::Tcp(_, port) => port,
-        other => panic!("unexpected ZMQ endpoint: {other:?}"),
-    };
-    (pub_sock, format!("tcp://127.0.0.1:{port}"))
 }
 
 async fn wait_prefix_blocks(
