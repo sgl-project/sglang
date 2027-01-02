@@ -11,6 +11,8 @@ mod beam_format;
 mod chat_protocol;
 #[cfg(all(feature = "render", feature = "openai"))]
 mod deepseek_output;
+#[cfg(feature = "detokenize")]
+pub mod detokenize;
 mod error;
 #[cfg(any(feature = "parser", feature = "openai"))]
 mod kimi_k3_format;
@@ -87,5 +89,5 @@ pub use dynamo_parsers;
 pub use dynamo_protocols;
 #[cfg(feature = "render")]
 pub use dynamo_renderer;
-#[cfg(feature = "tokenizer")]
+#[cfg(any(feature = "detokenize", feature = "tokenizer"))]
 pub use dynamo_tokenizers;
