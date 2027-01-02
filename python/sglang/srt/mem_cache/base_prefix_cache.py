@@ -536,6 +536,11 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     # Set by caches that publish KV placement events; None means they don't.
     kv_events: Optional[KVCacheEventRecorder] = None
 
+    def storage_prefetch_window(self) -> Optional[int]:
+        """Tokens of queued prompts to prefetch ahead of admission; None means
+        every request is looked up on arrival."""
+        return None
+
     def init_metrics_collector(self):
         from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 
