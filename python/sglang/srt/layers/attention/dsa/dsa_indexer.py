@@ -370,6 +370,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     _hist_topk = None
     fp4_index_k = False
     rocm_nope_prologue = None
+    verify_path = False
     # gfx950 prefill top-k without the logits matrix (filter_topk_usable)
     _filter_topk = False
     # One measured budget per device for the process lifetime.
@@ -2082,6 +2083,16 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if _use_aiter_gfx95 and dsa_indexer_hip.verify_shares_index_k(
             forward_batch, q_fp8, block_tables, page_size, q_offset, B, next_n, dcp_size
         ):
+            # logits + top-k in one call where top-k v2 would take them (the
+            # same output: page_size=1 slots, -1 padded; q_offset == rows)
+            if dsa_indexer_hip.verify_topk_route(self, metadata, q_offset):
+                return dsa_indexer_hip.verify_paged_topk(
+                    forward_batch, layer_id, q_fp8, kv_cache_fp8, weights,
+                    seqlens_32_2d, block_tables, max_seq_len, q_offset, B,
+                    next_n, block_kv, topk=self.index_topk,
+                    topk_plan=metadata.attn_metadata.topk_v2_plan,
+                    row_lens=metadata.get_seqlens_expanded(),
+                )  # fmt: skip
             logits = dsa_indexer_hip.verify_paged_mqa_logits(
                 forward_batch, layer_id, q_fp8, kv_cache_fp8, weights, seqlens_32_2d,
                 block_tables, max_seq_len, q_offset, B, next_n, block_kv,
