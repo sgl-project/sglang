@@ -366,9 +366,160 @@ def fused_lfm_short_conv_decode(
     return out
 
 
+@triton.jit
+def _lfm_bidir_ragged_conv_kernel(
+    proj_ptr,
+    weight_ptr,
+    bias_ptr,
+    cu_seqlens_ptr,
+    out_ptr,
+    num_seqs,
+    D: tl.constexpr,
+    K: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    pid_t = tl.program_id(0)
+    pid_d = tl.program_id(1)
+    t_offs = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+    total_tokens = tl.load(cu_seqlens_ptr + num_seqs)
+    t_mask = t_offs < total_tokens
+    d_offs = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+    d_mask = d_offs < D
+
+    # Fixed 16-step binary search supports up to 65536 sequences with zero host sync.
+    lo = tl.zeros((BLOCK_T,), dtype=tl.int32)
+    hi = tl.full((BLOCK_T,), num_seqs, dtype=tl.int32)
+    for _ in range(16):
+        active = (hi - lo) > 1
+        mid = (lo + hi) >> 1
+        val = tl.load(cu_seqlens_ptr + mid, mask=active & t_mask, other=0)
+        go_right = val <= t_offs
+        lo = tl.where(active & go_right, mid, lo)
+        hi = tl.where(active & (~go_right), mid, hi)
+    seq_start = tl.load(cu_seqlens_ptr + lo, mask=t_mask, other=0)
+    seq_end = tl.load(cu_seqlens_ptr + lo + 1, mask=t_mask, other=0)
+
+    pad: tl.constexpr = K // 2
+    acc = tl.zeros((BLOCK_T, BLOCK_D), dtype=tl.float32)
+    if HAS_BIAS:
+        b = tl.load(bias_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+        acc = acc + b[None, :]
+
+    stride_p: tl.constexpr = 3 * D
+    t_offs64 = t_offs.to(tl.int64)
+    for k in tl.static_range(K):
+        src_t = t_offs + (k - pad)
+        in_bounds = t_mask & (src_t >= seq_start) & (src_t < seq_end)
+        m2d = in_bounds[:, None] & d_mask[None, :]
+        src_row_base = src_t.to(tl.int64)[:, None] * stride_p + d_offs[None, :]
+        b_val = tl.load(
+            proj_ptr + src_row_base,
+            mask=m2d,
+            other=0.0,
+        ).to(tl.float32)
+        x_val = tl.load(
+            proj_ptr + src_row_base + (2 * D),
+            mask=m2d,
+            other=0.0,
+        ).to(tl.float32)
+        w_val = tl.load(weight_ptr + d_offs * K + k, mask=d_mask, other=0.0).to(
+            tl.float32
+        )
+        # Preserve the reference dtype rounding at the pre-gate boundary.
+        bx = (b_val * x_val).to(proj_ptr.dtype.element_ty).to(tl.float32)
+        acc += bx * w_val[None, :]
+
+    c_gate = tl.load(
+        proj_ptr + t_offs64[:, None] * stride_p + D + d_offs[None, :],
+        mask=t_mask[:, None] & d_mask[None, :],
+        other=0.0,
+    ).to(tl.float32)
+    # Preserve the reference dtype rounding at the conv output boundary.
+    conv_out = acc.to(out_ptr.dtype.element_ty).to(tl.float32)
+    out = (c_gate * conv_out).to(out_ptr.dtype.element_ty)
+    tl.store(
+        out_ptr + t_offs64[:, None] * D + d_offs[None, :],
+        out,
+        mask=t_mask[:, None] & d_mask[None, :],
+    )
+
+
+def can_use_fused_lfm_bidir_ragged_conv(
+    proj: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    cu_seqlens: torch.Tensor,
+) -> bool:
+    if (
+        not proj.is_cuda
+        or current_arch().cuda is None
+        or proj.dim() != 2
+        or weight.dim() != 2
+        or cu_seqlens.dim() != 1
+        or proj.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        or weight.dtype != proj.dtype
+        or cu_seqlens.dtype != torch.int32
+        or not proj.is_contiguous()
+        or not weight.is_contiguous()
+        or not cu_seqlens.is_contiguous()
+    ):
+        return False
+    tokens, width = proj.shape
+    dim, kernel = weight.shape
+    num_seqs = cu_seqlens.shape[0] - 1
+    if (
+        tokens <= 0
+        or dim <= 0
+        or width != 3 * dim
+        or not (1 <= kernel <= 8)
+        or not (1 <= num_seqs <= 65536)
+    ):
+        return False
+    if bias is not None and (
+        bias.dtype != proj.dtype or bias.shape != (dim,) or not bias.is_contiguous()
+    ):
+        return False
+    return True
+
+
+def fused_lfm_bidir_ragged_conv(
+    proj: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    cu_seqlens: torch.Tensor,
+) -> torch.Tensor:
+    """Fused pre-gate, zero-padded ragged bidirectional short conv, and post-gate
+    over packed ``[T, 3*D]`` projections ``(B_gate | C_gate | x)``."""
+    tokens, _ = proj.shape
+    dim, kernel = weight.shape
+    num_seqs = cu_seqlens.shape[0] - 1
+    out = torch.empty((tokens, dim), dtype=proj.dtype, device=proj.device)
+    block_t, block_d = 32, 64
+    grid = (triton.cdiv(tokens, block_t), triton.cdiv(dim, block_d))
+    _lfm_bidir_ragged_conv_kernel[grid](
+        proj,
+        weight,
+        bias if bias is not None else weight,
+        cu_seqlens,
+        out,
+        num_seqs,
+        D=dim,
+        K=kernel,
+        HAS_BIAS=(bias is not None),
+        BLOCK_T=block_t,
+        BLOCK_D=block_d,
+        num_warps=4,
+    )
+    return out
+
+
 __all__ = [
     "can_dispatch_fused_lfm_short_conv",
+    "can_use_fused_lfm_bidir_ragged_conv",
     "can_use_fused_lfm_short_conv",
+    "fused_lfm_bidir_ragged_conv",
     "fused_lfm_short_conv_decode",
     "fused_lfm_short_conv_prefill",
 ]

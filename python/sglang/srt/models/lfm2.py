@@ -21,6 +21,10 @@ from torch import nn
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_update as causal_conv1d_update_triton,
 )
+from sglang.kernels.ops.mamba.lfm_short_conv import (
+    can_use_fused_lfm_bidir_ragged_conv,
+    fused_lfm_bidir_ragged_conv,
+)
 from sglang.srt.configs.lfm2 import Lfm2Config
 from sglang.srt.layers.attention.mamba.causal_conv1d import (
     causal_conv1d_fn,
@@ -382,11 +386,22 @@ class Lfm2BidirectionalShortConv(Lfm2ShortConv):
         self,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        cu_seqlens: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if forward_batch.forward_mode.is_idle():
             return hidden_states
 
         proj, _ = self.in_proj(hidden_states)
+        if cu_seqlens is not None:
+            if can_use_fused_lfm_bidir_ragged_conv(
+                proj, self.conv_weight, self.conv_bias, cu_seqlens
+            ):
+                gated = fused_lfm_bidir_ragged_conv(
+                    proj, self.conv_weight, self.conv_bias, cu_seqlens
+                )
+                output, _ = self.out_proj(gated)
+                return output
+
         B_gate, C_gate, x = proj.chunk(3, dim=-1)
         Bx = B_gate * x
 
@@ -483,6 +498,7 @@ class Lfm2DecoderLayer(nn.Module):
         residual: Optional[torch.Tensor],
         forward_batch: ForwardBatch,
         captured_last_layer_outputs: Optional[List[torch.Tensor]] = None,
+        cu_seqlens: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if not forward_batch.forward_mode.is_idle():
@@ -494,6 +510,8 @@ class Lfm2DecoderLayer(nn.Module):
 
             if self.is_attention_layer:
                 hidden_states = self.self_attn(positions, normed, forward_batch)
+            elif isinstance(self.conv, Lfm2BidirectionalShortConv):
+                hidden_states = self.conv(normed, forward_batch, cu_seqlens=cu_seqlens)
             else:
                 hidden_states = self.conv(normed, forward_batch)
 
@@ -557,6 +575,7 @@ class Lfm2Model(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         input_embeds: Optional[torch.Tensor] = None,
+        cu_seqlens: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         hidden_states = (
             input_embeds if input_embeds is not None else self.embed_tokens(input_ids)
@@ -575,6 +594,7 @@ class Lfm2Model(nn.Module):
                 captured_last_layer_outputs=(
                     aux_hidden_states if layer._is_layer_to_capture else None
                 ),
+                cu_seqlens=cu_seqlens,
             )
 
         if (
@@ -607,6 +627,11 @@ class Lfm2BidirectionalModel(Lfm2Model):
             prefix=prefix,
         )
         self.pooler = Pooler(pooling_type=PoolingType.CLS, normalize=True)
+        self._has_bidir_conv = any(
+            not layer.is_attention_layer
+            and isinstance(layer.conv, Lfm2BidirectionalShortConv)
+            for layer in self.layers
+        )
 
     def get_num_kv_cache_layers(self) -> int:
         return self.num_attention_layers
@@ -624,11 +649,22 @@ class Lfm2BidirectionalModel(Lfm2Model):
         get_embedding: bool = True,
     ) -> EmbeddingPoolerOutput:
         assert get_embedding, f"{self.__class__.__name__} is only used for embedding"
+        cu_seqlens = None
+        if (
+            self._has_bidir_conv
+            and input_ids.is_cuda
+            and forward_batch.extend_seq_lens is not None
+            and not forward_batch.forward_mode.is_idle()
+        ):
+            cu_seqlens = (
+                get_attn_backend().short_conv_backend.forward_metadata.query_start_loc
+            )
         hidden_states = super().forward(
             input_ids=input_ids,
             positions=positions,
             forward_batch=forward_batch,
             input_embeds=input_embeds,
+            cu_seqlens=cu_seqlens,
         )
         return self.pooler(hidden_states, forward_batch)
 
