@@ -28,6 +28,7 @@ from sglang.srt.layers.attention.dsv4.v41_indexer.selector import TopKSelector
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
+register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 HEADS, DIM = 32, 128
@@ -59,7 +60,7 @@ class Case(NamedTuple):
     page_table: torch.Tensor  # [rows, pages] int32 at PAGE slots
 
 
-def make_case(rows, ctx, seed) -> Case:
+def make_case(rows, ctx, seed, *, heads: int = HEADS) -> Case:
     """One request: `rows` query tokens whose causal lengths end at `ctx`, its
     index K in the pool page layout [pages, PAGE * 64 payload | PAGE * 4 scale]."""
     from deep_gemm import fp8_fp4_mqa_logits
@@ -84,10 +85,10 @@ def make_case(rows, ctx, seed) -> Case:
         1,
     ).view(n_pages, PAGE, 1, 68)
     q_fp4, q_sf = quantize_fp4_indexer_tensor(
-        torch.randn(rows * HEADS, DIM, device=dev, dtype=torch.bfloat16), rne=True
+        torch.randn(rows * heads, DIM, device=dev, dtype=torch.bfloat16), rne=True
     )
-    q_fp4, q_sf = q_fp4.view(rows, HEADS, 64), q_sf.view(rows, HEADS)
-    weights = torch.rand(rows, HEADS, device=dev)
+    q_fp4, q_sf = q_fp4.view(rows, heads, 64), q_sf.view(rows, heads)
+    weights = torch.rand(rows, heads, device=dev)
     lens = torch.linspace(ctx - rows + 1, ctx, rows, device=dev).to(torch.int32)
     lens[0] = 0  # a query that sees no compressed position yet
     width = (ctx + 7) // 8 * 8
@@ -418,8 +419,8 @@ def fp32_index_logits():
 
 
 @unittest.skipUnless(
-    torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10,
-    "DeepGEMM's paged sparse MQA logits need SM100",
+    torch.cuda.is_available() and torch.cuda.get_device_capability()[0] in (10, 12),
+    "Paged sparse FP4 MQA logits need SM100 or SM120",
 )
 class TestPrefillSparseIndexer(CustomTestCase):
     @torch.inference_mode()
@@ -686,6 +687,84 @@ class TestPrefillSparseIndexer(CustomTestCase):
                             torch.equal(got.sort(-1).values, expected.sort(-1).values),
                             f"rank {rank}",
                         )
+
+    @torch.inference_mode()
+    def test_h64_cuda_graph_select_prefill_matches_dense(self):
+        """64-head sparse candidate consumption inside a captured CUDA graph
+        matches dense selection across multiple replays."""
+        from sglang.srt.layers.attention.dsv4.v41_indexer.sparse_table import (
+            select_prefill_table,
+        )
+
+        rows, ctx, heads = 7, 8192, 64
+        selector = sgl_kernel_selector()
+        case0 = make_case(rows, ctx, seed=640, heads=heads)
+        table0, _ = publish_sparse(case0, selector=selector)
+        q_fp4_buf = case0.data.q_fp4.clone()
+        q_sf_buf = case0.data.q_sf.clone()
+        w_buf = case0.data.weights.clone()
+        sched_buf = table0.schedule.clone()
+        blocks_buf = table0.blocks.clone()
+        valid_buf = table0.valid_lens.clone()
+        comp_buf = table0.compress_lens.clone()
+        out_buf = case0.data.empty_selection(TOPK)
+        graph_data = msgspec.structs.replace(
+            case0.data, q_fp4=q_fp4_buf, q_sf=q_sf_buf, weights=w_buf
+        )
+        graph_table = msgspec.structs.replace(
+            table0,
+            schedule=sched_buf,
+            blocks=blocks_buf,
+            valid_lens=valid_buf,
+            compress_lens=comp_buf,
+        )
+        select_prefill_table(
+            table=graph_table,
+            data=graph_data,
+            k_cache=case0.k_cache,
+            out_positions=out_buf,
+            selector=selector,
+        )
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            select_prefill_table(
+                table=graph_table,
+                data=graph_data,
+                k_cache=case0.k_cache,
+                out_positions=out_buf,
+                selector=selector,
+            )
+
+        for rep in range(3):
+            case = make_case(rows, ctx, seed=700 + rep, heads=heads)
+            # Reuse case0's k_cache buffer address by copying new pool contents in-place
+            case0.k_cache.copy_(case.k_cache)
+            table, _ = publish_sparse(case, selector=selector)
+            q_fp4_buf.copy_(case.data.q_fp4)
+            q_sf_buf.copy_(case.data.q_sf)
+            w_buf.copy_(case.data.weights)
+            sched_buf.copy_(table.schedule)
+            blocks_buf.copy_(table.blocks)
+            valid_buf.copy_(table.valid_lens)
+            comp_buf.copy_(table.compress_lens)
+            out_buf.fill_(-1)
+            g.replay()
+            torch.cuda.synchronize()
+            want = select_dense(publish_dense(case, selector)[0], case, selector)
+            for r in range(1, rows):
+                got_set, want_set = picks(out_buf, r), picks(want, r)
+                self.assertEqual(len(got_set), len(want_set), (rep, r))
+                g_floor = case.dense[r, list(got_set)].min()
+                swaps = sum(
+                    bool(case.dense[r, p] <= g_floor + g_floor.abs() * FLOOR_TOLERANCE)
+                    for p in want_set - got_set
+                )
+                self.assertGreaterEqual(
+                    len(got_set & want_set) + swaps,
+                    MIN_OVERLAP * len(want_set),
+                    (rep, r),
+                )
 
 
 if __name__ == "__main__":

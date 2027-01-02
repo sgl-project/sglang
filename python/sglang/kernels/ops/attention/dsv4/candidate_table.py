@@ -67,6 +67,15 @@ def build_sparse_indexer_schedule(
     ``request_ids`` ``[rows]`` int32 lets DeepGEMM pair two rows of a request on
     one KV pass; each row keeps its own block list and output layout, and paired
     rows must share their page-table row."""
+    from .fp4_sparse_mqa_logits_sm120 import (
+        build_sparse_indexer_schedule_sm120,
+        is_sm120_fp4_sparse_mqa_supported,
+    )
+
+    if is_sm120_fp4_sparse_mqa_supported():
+        return build_sparse_indexer_schedule_sm120(
+            blocks, seq_lens, page_table, page_size
+        )
     import deep_gemm
 
     return deep_gemm.get_paged_sparse_mqa_logits_metadata(
