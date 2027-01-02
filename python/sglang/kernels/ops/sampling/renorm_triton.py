@@ -79,11 +79,12 @@ def _top_p_pass_kernel(
     FANOUT: tl.constexpr,
     ONE_KEY: tl.constexpr,
 ):
-    # The pivot is the smallest probability v with mass(probs <= v) >= 1 - top_p,
-    # i.e. the ascending sort / cumsum / searchsorted pivot, found without a sort:
-    # non-negative fp32 values order like their int32 bit patterns, so bisect on
-    # the keys with FANOUT candidates per pass. Each launch is one pass over
-    # (row, tile) programs. Passes 0..PASSES-1 store per-tile candidate masses in
+    # The pivot is the smallest probability v with mass(probs > v) < top_p,
+    # matching FlashInfer without forming 1.0 - top_p (which suffers fp32
+    # rounding at exact boundaries like 1.0 - 0.8f < 0.2f). Non-negative fp32
+    # values order like their int32 bit patterns, so bisect on the keys with
+    # FANOUT candidates per pass. Each launch is one pass over (row, tile)
+    # programs. Passes 0..PASSES-1 store per-tile candidate masses in
     # part[pass, row, tile, :]; from pass 1 on, every program of a row first folds
     # the previous pass's masses into the same next [lo, hi] (bounds). Pass
     # PASSES writes the renormalized row.
@@ -112,20 +113,18 @@ def _top_p_pass_kernel(
         step = (hi - lo + FANOUT) // FANOUT
         cand = tl.minimum(lo + (j + 1) * step - 1, hi)
         prev = part_ptr + (PASS - 1) * stride_pass + row * stride_row
-        mass = tl.load(
+        above = tl.load(
             prev + t[:, None] * FANOUT + j[None, :],
             mask=(t < num_tiles)[:, None],
             other=0.0,
         )
-        mass = tl.sum(mass, axis=0)
-        # Discard the prefix with cumulative mass <= 1 - top_p (matching CUDA /
-        # FlashInfer's right=True boundary). When target >= hi_mass (e.g. tiny
-        # top_p with FP32 row sum slightly below 1.0), fall back to the smallest
-        # bucket reaching hi_mass so we converge to max(probs) instead of
+        above = tl.sum(above, axis=0)
+        # Keep the smallest candidate whose strictly-higher mass is < top_p
+        # (matching FlashInfer without forming 1.0 - top_p). Also accept
+        # above == 0.0 so top_p <= 0 converges to max(probs) instead of
         # overshooting to ONE_KEY (which would yield 0 / 0 = NaN).
-        target = 1.0 - tl.load(top_ps_ptr + row)
-        hi_mass = tl.sum(tl.where(j == FANOUT - 1, mass, 0.0), axis=0)
-        hit = tl.where(hi_mass > target, mass > target, mass >= hi_mass)
+        top_p = tl.load(top_ps_ptr + row)
+        hit = (above < top_p) | (above == 0.0)
         # The last candidate is hi; if rounding leaves even it short, keep hi.
         first = tl.minimum(tl.min(tl.where(hit, j, FANOUT), axis=0), FANOUT - 1)
         prev_cand = tl.sum(tl.where(j == first - 1, cand, 0), axis=0)
@@ -141,18 +140,18 @@ def _top_p_pass_kernel(
         # Candidate j's interval starts at cand[j - 1] + 1 (lo for j = 0); the
         # next fold makes that start the new lo.
         cand_lo = tl.minimum(lo + j * step, hi + 1)
-        mass_acc = tl.zeros([BLOCK, FANOUT], dtype=tl.float32)
+        above_acc = tl.zeros([BLOCK, FANOUT], dtype=tl.float32)
         if PASS == PASSES - 1:
             tail_acc = tl.zeros([BLOCK, FANOUT], dtype=tl.float32)
         for start in range(0, CHUNK, BLOCK):
             idx = tile * CHUNK + start + offs
             p = tl.load(tile_ptr + start + offs, mask=idx < vocab_size, other=0.0)
             key = p.to(tl.int32, bitcast=True)
-            mass_acc += tl.where(key[:, None] <= cand[None, :], p[:, None], 0.0)
+            above_acc += tl.where(key[:, None] > cand[None, :], p[:, None], 0.0)
             if PASS == PASSES - 1:
                 tail_acc += tl.where(key[:, None] >= cand_lo[None, :], p[:, None], 0.0)
         out_part = part_ptr + PASS * stride_pass + row * stride_row + tile * FANOUT
-        tl.store(out_part + j, tl.sum(mass_acc, axis=0))
+        tl.store(out_part + j, tl.sum(above_acc, axis=0))
         if PASS == PASSES - 1:
             out_tail = tail_ptr + row * stride_row + tile * FANOUT
             tl.store(out_tail + j, tl.sum(tail_acc, axis=0))
