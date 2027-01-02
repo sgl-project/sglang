@@ -15,6 +15,18 @@ def causal_conv1d_fwd(
     silu_activation: bool,
     pad_slot_id: int,
 ):
+    # Reject before launch: an out-of-range pad_slot_id is consumed by the
+    # kernel unchecked and overwrites a live conv-state row instead of the
+    # intended padding slot. -1 is the documented PAD_SLOT_ID sentinel for
+    # "no padding slots" and must keep passing through.
+    if conv_states is not None and pad_slot_id is not None and pad_slot_id != -1:
+        num_slots = conv_states.shape[0]
+        if not (0 <= pad_slot_id < num_slots):
+            raise ValueError(
+                f"pad_slot_id must be within [0, {num_slots}) for conv_states "
+                f"with {num_slots} slots (or -1 for no padding), "
+                f"got {pad_slot_id}"
+            )
     torch.ops.sgl_kernel.causal_conv1d_fwd(
         x,
         weight,
