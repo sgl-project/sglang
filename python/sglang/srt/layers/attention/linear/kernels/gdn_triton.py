@@ -12,7 +12,7 @@ from sglang.srt.layers.attention.linear.kernels.state_pool_io import (
     gather_pool_states,
     scatter_pool_states,
 )
-from sglang.srt.utils import is_cpu, is_npu, is_xpu
+from sglang.srt.utils import is_cpu, is_hip, is_npu, is_xpu
 from sglang.srt.utils.custom_op import register_custom_op
 
 if not is_cpu():
@@ -25,6 +25,12 @@ if not is_cpu():
     )
     from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
         fused_sigmoid_gating_delta_rule_update,
+    )
+
+_is_hip = is_hip()
+if _is_hip:
+    from sglang.kernels.ops.attention.gdn_decode_gfx942 import (
+        try_packed_decode as try_packed_decode_gfx942,
     )
 
 if is_npu():
@@ -202,6 +208,19 @@ class TritonGDNKernel(LinearAttnKernelBase):
                 force_flush=replayssm_force_flush,
                 use_qk_l2norm_in_kernel=True,
             )
+            return out.transpose(0, 1)
+
+        if _is_hip and try_packed_decode_gfx942(
+            mixed_qkv,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            scale,
+            ssm_states,
+            out,
+            cache_indices,
+        ):
             return out.transpose(0, 1)
 
         packed_decode = (
