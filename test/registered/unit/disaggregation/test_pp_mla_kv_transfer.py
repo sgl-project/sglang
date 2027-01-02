@@ -4,6 +4,8 @@ peer that is not pipelined, on plain-MLA models (MLATokenToKVPool)."""
 import unittest
 from types import SimpleNamespace
 
+import msgspec
+
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.runtime_context import get_parallel
@@ -149,6 +151,70 @@ class TestExistingPairingIsUnchanged(CustomTestCase):
                     RuntimeError, "PP-heterogeneous transfer requires layer ids"
                 ):
                     _resolve_stage(start, num, n_dst, **kwargs)
+
+
+class _StubPeer(msgspec.Struct):
+    layout: object
+    layout_rejection: str = ""
+    dcp_dst_region_indices: list = None
+    dst_homogeneous_mem_kind: str = None
+    dcp_token_item_lens: list = None
+
+
+class TestDcpRelayoutKeepsPpSpan(CustomTestCase):
+    """Under DCP relayout each prefill PP stage still writes its own layers,
+    not decode layers [0, n_src)."""
+
+    def test_each_stage_writes_its_own_layers(self):
+        for start, num in _pp_layer_split(NUM_LAYERS, 4):
+            with self.subTest(start_layer=start):
+                manager = _StubKVManager(
+                    pp_size=4, prefill_start_layer=start, n_src=num
+                )
+                manager.requires_dcp_relayout = lambda size, rank: True
+                manager.prepare_dcp_token_item_lens = lambda lens, size, **_: lens
+                manager._build_transfer_dst_indices = (
+                    NixlKVManager._build_transfer_dst_indices.__get__(manager)
+                )
+                layout = _peer(n_dst=NUM_LAYERS)
+                layout = msgspec.structs.replace(
+                    layout, kv_mem_kinds=["VRAM"] * NUM_LAYERS
+                )
+                peer = NixlKVManager._prepare_payload_xfer(manager, _StubPeer(layout))
+                self.assertEqual(
+                    peer.dcp_dst_region_indices, list(range(start, start + num))
+                )
+
+
+class TestDcpRelayoutWithDraftEntry(CustomTestCase):
+    """With speculative decoding under DCP, decode's draft entry holds every
+    rank's rows, so it is dcp_size times longer than prefill's."""
+
+    def test_longer_draft_entry_is_accepted(self):
+        dcp_size, page_size = 2, 16
+        start, num = _pp_layer_split(NUM_LAYERS, 4)[1]
+        manager = _StubKVManager(pp_size=4, prefill_start_layer=start, n_src=num + 1)
+        manager.kv_args.num_draft_entries = 1
+        manager.kv_args.page_size = page_size
+        manager.requires_dcp_relayout = lambda size, rank: True
+        manager.prepare_dcp_token_item_lens = (
+            CommonKVManager.prepare_dcp_token_item_lens.__get__(manager)
+        )
+        manager._build_transfer_dst_indices = (
+            NixlKVManager._build_transfer_dst_indices.__get__(manager)
+        )
+        layout = msgspec.structs.replace(
+            _peer(n_dst=NUM_LAYERS + 1),
+            dcp_size=dcp_size,
+            kv_item_lens=[ITEM_LEN] * NUM_LAYERS + [ITEM_LEN * dcp_size],
+            kv_mem_kinds=["VRAM"] * (NUM_LAYERS + 1),
+        )
+        peer = NixlKVManager._prepare_payload_xfer(manager, _StubPeer(layout))
+        self.assertEqual(
+            peer.dcp_dst_region_indices,
+            list(range(start, start + num)) + [NUM_LAYERS],
+        )
+        self.assertEqual(peer.dcp_token_item_lens, [ITEM_LEN // page_size] * (num + 1))
 
 
 class TestMatchedPpWithDraftRegions(CustomTestCase):
