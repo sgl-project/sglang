@@ -28,10 +28,19 @@ from sglang.srt.utils import is_hip
 logger = logging.getLogger(__name__)
 _is_hip = is_hip()
 
-_GLM_DSA_MODEL_ARCHS = (
+_SM120_SPARSE_MLA_ARCHS = (
     "GlmMoeDsaForCausalLM",
     "GlmMoeDsaForCausalLMNextN",
+    "Glm5NextForConditionalGeneration",
+    "Glm5NextForConditionalGenerationNextN",
+    "DeepseekV32ForCausalLM",
+    "DeepseekV3ForCausalLMNextN",
+    "KimiK3ForConditionalGeneration",
+    "KimiK31ForConditionalGeneration",
+    "KimiLinearForCausalLM",
+    "KimiK3LinearForCausalLM",
 )
+_GLM_DSA_MODEL_ARCHS = _SM120_SPARSE_MLA_ARCHS
 
 # Page layout constants for DSv4-Flash (MODEL1):
 #   nope_dim = 448, rope_dim = 64, quantize_block_size = 64
@@ -660,40 +669,75 @@ def _validate_flashinfer_sparse_mla_backend(
     prefill_impl: str,
     decode_impl: str,
     index_kpool: int = 1,
+    kv_lora_rank: int = 512,
+    qk_rope_head_dim: int = 64,
 ) -> bool:
     selected = {prefill_impl, decode_impl}
     uses_flashinfer_sparse_mla = "flashinfer_sparse_mla" in selected
-    is_glm_sm12_fp8 = (
-        model_arch in _GLM_DSA_MODEL_ARCHS
+    is_sm120_fp8_ds_mla = (
+        model_arch in _SM120_SPARSE_MLA_ARCHS
         and device_sm_major == 12
         and kv_cache_dtype == torch.float8_e4m3fn
+        and kv_lora_rank == 512
+        and qk_rope_head_dim == 64
         and not _is_hip
     )
-    if uses_flashinfer_sparse_mla and not is_glm_sm12_fp8:
+    if uses_flashinfer_sparse_mla and not is_sm120_fp8_ds_mla:
         raise ValueError(
-            "flashinfer_sparse_mla supports only GLM DSA with FP8 KV cache "
-            "on NVIDIA SM120/SM121; "
+            "flashinfer_sparse_mla supports only 656-byte fp8_ds_mla DSA models "
+            "(GLM DSA, DeepSeek-V3.2, Kimi-K3.1) with FP8 KV cache on NVIDIA "
+            "SM120/SM121; "
             f"got model_arch={model_arch!r}, sm_major={device_sm_major}, "
-            f"kv_cache_dtype={kv_cache_dtype}, prefill_impl={prefill_impl!r}, "
+            f"kv_cache_dtype={kv_cache_dtype}, kv_lora_rank={kv_lora_rank}, "
+            f"qk_rope_head_dim={qk_rope_head_dim}, prefill_impl={prefill_impl!r}, "
             f"decode_impl={decode_impl!r}."
         )
-    if is_glm_sm12_fp8:
-        # HiSparse KPool tails require raw FP8 rows in both phases, including
-        # a separate prefill worker configured to match the decode layout.
-        if index_kpool > 1 and selected == {"tilelang"}:
+    if uses_flashinfer_sparse_mla and index_kpool > 1:
+        raise ValueError(
+            "flashinfer_sparse_mla does not support index_kpool > 1; use "
+            f"tilelang in both DSA phases instead (got index_kpool={index_kpool})."
+        )
+    if is_sm120_fp8_ds_mla:
+        # HiSparse KPool tails (or explicit TileLang runs) use raw FP8 rows in
+        # both phases, including a separate prefill worker configured to match.
+        if selected == {"tilelang"}:
             return False
         # flashinfer_sparse_mla stays the auto-selected default on this
         # platform; triton_sparse_mla is a validated alternative prefill
         # implementation that the user may select explicitly.
         unsupported = selected - {"flashinfer_sparse_mla", "triton_sparse_mla"}
-        if unsupported:
+        if unsupported or decode_impl == "triton_sparse_mla":
+            bad = sorted(unsupported or {"triton_sparse_mla"})
             raise ValueError(
-                "GLM DSA with FP8 KV cache on NVIDIA SM120/SM121 supports "
+                f"{model_arch} with FP8 KV cache on NVIDIA SM120/SM121 supports "
                 "only flashinfer_sparse_mla (default) or triton_sparse_mla "
                 "(prefill), or tilelang in both phases for KPool, "
-                f"but got {sorted(unsupported)}."
+                f"but got {bad} (prefill={prefill_impl!r}, decode={decode_impl!r})."
             )
     return uses_flashinfer_sparse_mla
+
+
+def _sm120_sparse_mla_prefill_heads(num_heads: int) -> int:
+    """Return a valid SM120 CUTLASS sparse-MLA prefill query head count.
+
+    FlashInfer's SM120 Split-K decode path (``num_tokens <= 64``) supports any
+    ``1 <= num_heads <= 128``, whereas its CUTLASS FP8 prefill path
+    (``num_tokens > 64``) requires a power-of-two head count in ``[8, 128]``
+    (e.g. Kimi-K3.1 ``H in {6, 12, 24, 48}`` or ``H=4`` at ``TP=16``).
+    """
+    if num_heads <= 0 or num_heads > 128:
+        raise ValueError(
+            f"flashinfer_sparse_mla requires 1 <= num_heads <= 128; got {num_heads}."
+        )
+    if num_heads >= 8 and (num_heads & (num_heads - 1)) == 0:
+        return num_heads
+    return 1 << max(3, (num_heads - 1).bit_length())
+
+
+def _get_trtllm_batch_decode_with_kv_cache_mla():
+    from flashinfer.mla import trtllm_batch_decode_with_kv_cache_mla
+
+    return trtllm_batch_decode_with_kv_cache_mla
 
 
 def flashinfer_sparse_mla_forward(
@@ -712,11 +756,24 @@ def flashinfer_sparse_mla_forward(
     skip_softmax_threshold_scale_factor: float | None,
 ) -> torch.Tensor:
     """Run FlashInfer's SM120 sparse MLA kernel on SGLang's packed DSA cache."""
-    from flashinfer.mla import trtllm_batch_decode_with_kv_cache_mla
+    num_tokens, num_heads, head_dim = q.shape
+    if num_tokens == 0:
+        return q.new_empty((0, num_heads, kv_lora_rank))
+
+    trtllm_batch_decode_with_kv_cache_mla = _get_trtllm_batch_decode_with_kv_cache_mla()
+    run_heads = (
+        num_heads
+        if num_tokens <= SM120_DECODE_MAX_TOKENS
+        else _sm120_sparse_mla_prefill_heads(num_heads)
+    )
+    q_run = q
+    if run_heads != num_heads:
+        q_run = q.new_zeros((num_tokens, run_heads, head_dim))
+        q_run[:, :num_heads, :].copy_(q)
 
     topk = indices.shape[1]
     result = trtllm_batch_decode_with_kv_cache_mla(
-        query=q.unsqueeze(1),
+        query=q_run.unsqueeze(1),
         kv_cache=kv_cache.view(torch.uint8)
         .view(-1, page_size, kv_cache_dim)
         .unsqueeze(1),
@@ -732,5 +789,7 @@ def flashinfer_sparse_mla_forward(
         bmm2_scale=1.0,
         kv_scale_format="arbitrary_fp32",
         skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor,
-    )
-    return result.squeeze(1)
+    ).squeeze(1)
+    if run_heads != num_heads:
+        return result[:, :num_heads, :].contiguous()
+    return result
