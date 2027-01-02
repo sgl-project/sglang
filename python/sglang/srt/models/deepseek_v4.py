@@ -5005,7 +5005,32 @@ class DeepseekV4Model(nn.Module):
                 hidden_states = input_embeds
             from sglang.kernels.ops.layernorm.mhc import hc_broadcast
 
-            hidden_states = hc_broadcast(hidden_states, self.hc_mult)
+            if (
+                hidden_states.device.type == "npu"
+                and self.hc_pre_from_prev_sublayer
+                and self.hc_mult == 4
+                and hidden_states.shape[0] >= 2048
+                and hidden_states.dtype == torch.bfloat16
+                and hidden_states.shape[-1] % 128 == 0
+                and hidden_states.is_contiguous()
+            ):
+                op = None
+                try:
+                    from sgl_kernel_npu.operators.hyper_conn import (
+                        mhc_expand,
+                        mhc_expand_available,
+                    )
+                except ImportError:
+                    pass
+                else:
+                    if mhc_expand_available():
+                        op = mhc_expand
+                if op is not None:
+                    hidden_states = op(hidden_states, self.hc_mult)
+                else:
+                    hidden_states = hc_broadcast(hidden_states, self.hc_mult)
+            else:
+                hidden_states = hc_broadcast(hidden_states, self.hc_mult)
         else:
             assert pp_proxy_tensors is not None
             hidden_states = pp_proxy_tensors["hidden_states"]
@@ -5178,10 +5203,38 @@ class DeepseekV4Model(nn.Module):
         if self.hc_pre_from_prev_sublayer:
             from sglang.kernels.ops.layernorm.mhc import mhc_combine
 
-            # The kernel widens each element to fp32 as it loads it.
-            hidden_states = mhc_combine(
-                pre_hc_head, last_pre, self.hc_mult, hidden_states.dtype
-            )
+            if (
+                pre_hc_head.device.type == "npu"
+                and self.hc_mult == 4
+                and pre_hc_head.shape[0] > 0
+                and pre_hc_head.dtype == torch.bfloat16
+                and pre_hc_head.is_contiguous()
+                and last_pre is not None
+            ):
+                try:
+                    from sgl_kernel_npu.operators.hyper_conn import (
+                        mhc_pre_apply_mix,
+                        mhc_pre_apply_mix_available,
+                    )
+                except ImportError:
+                    pass
+                else:
+                    if mhc_pre_apply_mix_available():
+                        streams = pre_hc_head.view(
+                            pre_hc_head.shape[0], self.hc_mult, -1
+                        )
+                        mix = (
+                            last_pre.reshape(pre_hc_head.shape[0], self.hc_mult)
+                            .float()
+                            .contiguous()
+                        )
+                        hidden_states = mhc_pre_apply_mix(streams, mix)
+                        last_pre = None
+            if last_pre is not None:
+                # The kernel widens each element to fp32 as it loads it.
+                hidden_states = mhc_combine(
+                    pre_hc_head, last_pre, self.hc_mult, hidden_states.dtype
+                )
         else:
             hidden_states = self.hc_head(
                 hidden_states, self.hc_head_fn, self.hc_head_scale, self.hc_head_base

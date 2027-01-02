@@ -1,15 +1,27 @@
-"""SGLang DSv4.1 prefill integration of Mega mHC.
+"""DeepGEMM Mega-mHC wrapper for CUDA prefill; Ascend delegates to sgl-kernel-npu.
 
 Credit: DeepSeek's DeepGEMM project provides the fused Mega mHC kernel.
 https://github.com/deepseek-ai/DeepGEMM
 """
 
+from functools import cache
+from importlib import import_module
+from typing import Callable, Optional
+
 import torch
 
-from sglang.srt.utils import is_cuda
 
-if is_cuda():
-    import deep_gemm
+@cache
+def get_mega_mhc_kernel(device: torch.device) -> Optional[Callable]:
+    # ROCm tensors also report "cuda" but use AITER instead of DeepGEMM.
+    if device.type != "cuda" or torch.version.cuda is None:
+        return None
+    try:
+        deep_gemm = import_module("deep_gemm")
+        kernel = deep_gemm.mega_mhc
+        return kernel if callable(kernel) else None
+    except (ImportError, AttributeError, OSError, RuntimeError):
+        return None
 
 
 def mhc_mega_boundary(
@@ -34,10 +46,43 @@ def mhc_mega_boundary(
 
     The collapse uses ``pre`` from the preceding sublayer, not the new pre
     produced from the updated residual. Preserve this DSv4.1 shifted ordering.
-    Used by the opt-in SM10x prefill path. Before CUDA graph capture, warm up
-    on the capture stream to initialize DeepGEMM's per-stream barriers.
+    Used by the opt-in SM10x prefill path; Ascend calls the registered
+    ``sgl_kernel_npu.operators.hyper_conn.mhc_mega_boundary`` operator.
+    Before CUDA graph capture, warm up on the capture stream to initialize
+    DeepGEMM's per-stream barriers.
+
     ``y_fp8`` / ``y_gemm_sf`` also receive the normed rows as a DeepGEMM MXFP8 pair.
     """
+    if x.device.type == "npu":
+        if y_fp8 is not None or y_gemm_sf is not None or moe_input is not None:
+            raise ValueError(
+                "DeepGEMM-Ascend Mega-mHC does not support optional outputs"
+            )
+        from sgl_kernel_npu.operators.hyper_conn import (
+            mhc_mega_boundary as npu_mhc_mega_boundary,
+        )
+
+        return npu_mhc_mega_boundary(
+            x,
+            residual,
+            pre,
+            post,
+            comb,
+            fn,
+            scale,
+            base,
+            weight,
+            rms_eps,
+            hc_eps,
+            norm_eps,
+            sinkhorn_iters,
+            impl="auto",
+        )
+
+    kernel = get_mega_mhc_kernel(x.device)
+    if kernel is None:
+        raise RuntimeError(f"DeepGEMM Mega-mHC is unavailable on {x.device}")
+
     rows, hidden = x.shape
     hc = residual.shape[1]
     updated = torch.empty_like(residual)
@@ -50,7 +95,7 @@ def mhc_mega_boundary(
     if moe_input is not None:
         assert y_fp8 is None
         y_fp8, y_routed_sf, y_shared_sf, shared_sf_block_m = moe_input
-    deep_gemm.mega_mhc(
+    kernel(
         x=x,
         residual=residual,
         shifted_prev_mix=pre.unsqueeze(-1),

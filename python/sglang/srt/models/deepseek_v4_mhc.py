@@ -29,7 +29,10 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
-from sglang.kernels.ops.layernorm.mhc_mega import mhc_mega_boundary
+from sglang.kernels.ops.layernorm.mhc_mega import (
+    get_mega_mhc_kernel,
+    mhc_mega_boundary,
+)
 from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
     MAX_ROWS as DECODE_POST_COMBINE_MAX_ROWS,
 )
@@ -63,6 +66,7 @@ from sglang.srt.utils import (
     is_gfx95_supported,
     is_gfx1250_supported,
     is_hip,
+    is_npu,
     is_xpu,
 )
 
@@ -70,6 +74,7 @@ _is_cpu = is_cpu() and cpu_has_amx_support()
 _is_gfx95_supported = is_gfx95_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
 _is_hip = is_hip()
+_is_npu = is_npu()
 _model_ops = current_platform.get_dsv4_model_ops()
 _is_xpu = is_xpu()
 
@@ -759,18 +764,35 @@ def _compute_triplet(
     return coefficients
 
 
-def _can_use_mega_mhc(cfg: HcConfig) -> bool:
-    """Opt-in single-pass Mega-mHC prefill.
+def _npu_mega_mhc_available(device: torch.device) -> bool:
+    try:
+        from sgl_kernel_npu.operators.hyper_conn import mhc_mega_boundary_available
+    except ImportError:
+        return False
+    return mhc_mega_boundary_available(device)
 
-    SM100 keeps DeepGEMM. gfx950 DeepSeek-V4.1 (hc_mult 4, hidden 5120) uses
-    aiter ``flydsl_mega_mhc`` and must not also take the fused HIP boundary.
-    Context-parallel prefill is unsupported on both.
+
+def can_use_mega_mhc(cfg: HcConfig, device: torch.device) -> bool:
+    """Single-pass Mega-mHC boundary.
+
+    SM100 keeps DeepGEMM behind its opt-in prefill flag. gfx950 DeepSeek-V4.1
+    (hc_mult 4, hidden 5120) uses aiter ``flydsl_mega_mhc``. Ascend runs the
+    operator from sgl-kernel-npu for both prefill and decode. Context-parallel
+    prefill is unsupported everywhere.
     """
-    if not envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get() or cfg.cp_prefill:
+    if cfg.cp_prefill:
+        return False
+    if _is_npu:
+        if cfg.mult != 4 or cfg.hidden != 5120:
+            return False
+        if is_batch_invariant_mode_enabled():
+            return False
+        return _npu_mega_mhc_available(device)
+    if not envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get():
         return False
     if _is_hip:
         return _is_gfx95_supported and cfg.mult == 4 and cfg.hidden == 5120
-    return get_platform().is_sm100
+    return get_platform().is_sm100 and get_mega_mhc_kernel(device) is not None
 
 
 def _run_flydsl_mega_mhc(
@@ -831,7 +853,7 @@ def can_use_mega_closed_seam(hc: HcSubLayer) -> bool:
     """Whether gfx950 Mega-mHC can run this hyper-connection at a closed seam."""
     return (
         _is_hip
-        and _can_use_mega_mhc(hc.cfg)
+        and can_use_mega_mhc(hc.cfg, hc.fn.device)
         and make_boundary(hc.norm, accepts_mxfp8=False).norm_fusable
     )
 
@@ -886,9 +908,9 @@ def _post_fusion(
         next is not None
         and next.norm_fusable
         and next.hc is not None
-        and next.extend
-        and _can_use_mega_mhc(cfg)
+        and (next.extend or _is_npu)
         and y.shape[0] > 0
+        and can_use_mega_mhc(cfg, y.device)
     ):
         if _is_hip:
             return _hip_flydsl_mega_mhc(y, residual, pre, post_mix, comb, next.hc)
