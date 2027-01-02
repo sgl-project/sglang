@@ -331,13 +331,13 @@ Set `"quality":"high"` and `"enable_cache_dit":true` on the request. Check for `
 
 #### Experimental Sol-Attn2 on Blackwell
 
-On SM103 or SM120, skip the v1 patch above and set `"quality":"high"` on the request.
+On B200 (SM100), Sol-Attn2 is built in via SGLang's JIT kernel (skip the v1 patch above and set `"quality":"high"` on the request). On B300 (SM103) or SM120, install the external `sol_attn2` package first:
 
-```bash
+```bash Optional (B300 / SM120)
 python -m pip install "git+https://github.com/NVlabs/Sana.git@03bd0029455e1295cd9055352c7ea67bc2adfb9d#subdirectory=techniques/sparse_backends"
 ```
 
-```bash Add to the B300 FP8 command
+```bash Add to the B200/B300 FP8 command
 --attention-backend sol_attn --attention-backend-config '{"version":2,"dense_steps":3}'
 ```
 
