@@ -230,5 +230,51 @@ def test_top_k_renorm_probs_is_deterministic(batch_size, vocab_size, k):
     torch.testing.assert_close(fast, ref, rtol=1e-5, atol=1e-6)
 
 
+def test_triton_renorm_boundary_semantics():
+    """Exact boundary top_p (including fp32 1-p rounding) and non-positive top_k."""
+    from sglang.kernels.ops.sampling.renorm_triton import (
+        top_k_renorm_probs_triton,
+        top_p_renorm_probs_triton,
+    )
+
+    probs = torch.tensor(
+        [
+            [0.5, 0.5, 0.0, 0.0],
+            [0.8, 0.2, 0.0, 0.0],
+            [0.6, 0.4, 0.0, 0.0],
+            [0.8, 0.2, 0.0, 0.0],
+        ],
+        dtype=torch.float32,
+        device="cuda:0",
+    )
+    top_ps = torch.tensor([0.5, 0.8, 0.6, 0.0], dtype=torch.float32, device="cuda:0")
+    out_p = top_p_renorm_probs_triton(probs, top_ps)
+    expected_p = torch.tensor(
+        [
+            [0.5, 0.5, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=torch.float32,
+        device="cuda:0",
+    )
+    torch.testing.assert_close(out_p, expected_p, rtol=1e-5, atol=1e-6)
+
+    top_ks = torch.tensor([-1, 0, 1, 2], dtype=torch.int32, device="cuda:0")
+    out_k = top_k_renorm_probs_triton(probs, top_ks)
+    expected_k = torch.tensor(
+        [
+            [0.5, 0.5, 0.0, 0.0],
+            [0.8, 0.2, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.8, 0.2, 0.0, 0.0],
+        ],
+        dtype=torch.float32,
+        device="cuda:0",
+    )
+    torch.testing.assert_close(out_k, expected_k, rtol=1e-5, atol=1e-6)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
