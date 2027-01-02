@@ -198,13 +198,13 @@ async def worker_result(future: Future, group: Sequence[Future] = ()) -> Any:
     """A worker future's result, suspending only while it still runs.
 
     After ``wait_for_all`` that happens only when another input failed first.
-    Cancelling the read cancels the futures in ``group`` that have not started.
+    A failed or cancelled read cancels queued work in the same request.
     """
-    if future.done():
-        return future.result()
     try:
+        if future.done():
+            return future.result()
         return await asyncio.wrap_future(future)
-    except asyncio.CancelledError:
+    except BaseException:
         for sibling in group:
             sibling.cancel()
         raise
