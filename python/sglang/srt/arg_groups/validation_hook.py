@@ -1221,6 +1221,15 @@ def validate_sampling_mask_max_tokens(server_args: Any):
         )
 
 
+def validate_triton_attention_num_kv_splits(server_args: Any):
+    cfg = resolving_view(server_args)
+    if cfg.triton_attention_num_kv_splits < 1:
+        raise ValueError(
+            "--triton-attention-num-kv-splits must be >= 1 "
+            f"(got {cfg.triton_attention_num_kv_splits})."
+        )
+
+
 _AUX_HIDDEN_STATE_CAPTURE_METHODS = ("EAGLE3", "DFLASH", "DSPARK")
 
 
