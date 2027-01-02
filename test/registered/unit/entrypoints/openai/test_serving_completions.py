@@ -110,6 +110,7 @@ class ServingCompletionTestCase(unittest.TestCase):
         tm.tokenizer.bos_token_id = 1
 
         tm.model_config = Mock(is_multimodal=False, vocab_size=32000)
+        tm.model_config.get_default_sampling_params.return_value = {}
         tm.server_args = Mock(enable_cache_report=False)
 
         tm.generate_request = AsyncMock()
@@ -132,6 +133,41 @@ class ServingCompletionTestCase(unittest.TestCase):
                 CompletionRequest(model="hy4", prompt="Hi", temperature=0.9)
             )
             self.assertEqual((explicit["temperature"], explicit["top_k"]), (0.9, -1))
+
+    def test_model_sampling_defaults_preserve_explicit_completion_params(self):
+        tm = self.sc.tokenizer_manager
+        default_params = {
+            "temperature": 0.7,
+            "top_p": 0.8,
+            "top_k": 20,
+            "min_p": 0.1,
+            "repetition_penalty": 1.15,
+        }
+        tm.model_config.get_default_sampling_params.return_value = default_params
+        serving = OpenAIServingCompletion(tm, self.template_manager)
+        internal, _ = serving._convert_to_internal_request(
+            CompletionRequest(prompt="Hi")
+        )
+        for name, value in default_params.items():
+            self.assertEqual(internal.sampling_params[name], value)
+
+        internal, _ = serving._convert_to_internal_request(
+            CompletionRequest(
+                prompt="Hi", temperature=0.0, top_p=1.0, top_k=-1, min_p=0.0
+            )
+        )
+        params = internal.sampling_params
+        self.assertEqual(
+            (params["temperature"], params["top_p"], params["top_k"], params["min_p"]),
+            (0.0, 1.0, -1, 0.0),
+        )
+        self.assertEqual(params["repetition_penalty"], 1.15)
+
+        internal, _ = self.sc._convert_to_internal_request(
+            CompletionRequest(prompt="Hi")
+        )
+        self.assertEqual(internal.sampling_params["temperature"], 1.0)
+        self.assertEqual(internal.sampling_params["top_k"], -1)
 
     def test_validate_request_bounds_logprobs_to_vocab(self):
         """logprobs outside [0, vocab_size] must be a 400, not a topk that
