@@ -14,6 +14,7 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.model_loader.loader import PreshardedModelLoader
 from sglang.srt.runtime_context import get_context, get_flags, get_parallel
@@ -570,7 +571,9 @@ class TestModelOptFp8ShardConfig(CustomTestCase):
                     get_flags().moe.override(runner_backend=backend),
                 ):
                     model_config = SimpleNamespace(
-                        quantization=quantization, dtype=torch.bfloat16
+                        hf_config=SimpleNamespace(model_type="qwen3_moe"),
+                        quantization=quantization,
+                        dtype=torch.bfloat16,
                     )
                     current = loader._collect_shard_config(model_config)
                     legacy = dict(current)
@@ -710,7 +713,9 @@ class TestShardConfig(unittest.TestCase):
                     ),
                 ):
                     model_config = SimpleNamespace(
-                        quantization=quantization, dtype=torch.bfloat16
+                        hf_config=SimpleNamespace(model_type="qwen3_moe"),
+                        quantization=quantization,
+                        dtype=torch.bfloat16,
                     )
                     configs[quantization, backend] = loader._collect_shard_config(
                         model_config
@@ -809,6 +814,68 @@ class TestShardConfig(unittest.TestCase):
             with open(os.path.join(tmp, PreshardedModelLoader.CHECKSUM_FILENAME)) as f:
                 plan = json.load(f)
             self.assertEqual(plan["shard_config"]["tp"], 8)
+
+
+class TestLoadFromPresharded(CustomTestCase):
+    def test_runs_presharded_post_load_hook_after_weights(self):
+        # The checkpoint holds post-processed parameters: rerunning
+        # post_load_weights would rewrite them again, and skipping the model's
+        # hook leaves the caches derived from them stale.
+        import torch.nn as nn
+
+        from sglang.srt.configs.device_config import DeviceConfig
+
+        ref_w = torch.tensor([[[1.0, 2.0], [3.0, 4.0]]])
+        seen = []
+
+        class TinyModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = nn.Parameter(torch.zeros(2, 2), requires_grad=False)
+
+            def prepare_presharded_weights(self, saved_names):
+                if "weight" not in saved_names:
+                    return
+                self.weight.data = self.weight.data.view(1, 2, 2)
+
+            def post_load_weights(self):
+                raise AssertionError("post_load_weights reran on a presharded load")
+
+            def post_load_presharded_weights(self, *, target_device):
+                seen.append((target_device, self.weight.detach().clone()))
+
+        loader = PreshardedModelLoader(LoadConfig())
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                mock.patch.object(
+                    PreshardedModelLoader, "_world_rank_and_size", return_value=(0, 1)
+                ),
+                mock.patch.object(
+                    PreshardedModelLoader, "_world_barrier", return_value=None
+                ),
+                mock.patch.object(
+                    PreshardedModelLoader, "model_quant_config", return_value=None
+                ),
+                mock.patch(
+                    "sglang.srt.model_loader.loader._initialize_model",
+                    side_effect=lambda *a, **kw: TinyModel(),
+                ),
+            ):
+                loader._dump_state_to_disk(
+                    state_dict={"weight": ref_w},
+                    extras={},
+                    presharded_dir=tmp,
+                    shard_config={"tp": 1},
+                )
+                loader._load_from_presharded(
+                    model_config=SimpleNamespace(dtype=torch.float32),
+                    device_config=DeviceConfig(device="cpu"),
+                    presharded_dir=tmp,
+                )
+
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][0], torch.device("cpu"))
+        torch.testing.assert_close(seen[0][1], ref_w)
 
 
 if __name__ == "__main__":

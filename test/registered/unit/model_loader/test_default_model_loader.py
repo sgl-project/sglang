@@ -695,7 +695,7 @@ class TestModelOptFp8ProcessedShards(CustomTestCase):
                 quantization="modelopt_fp8",
                 _is_already_quantized=lambda: True,
                 is_draft_model=False,
-                hf_config=SimpleNamespace(),
+                hf_config=SimpleNamespace(model_type="qwen3_moe"),
             )
             checkpoint = os.path.join(directory, "model.safetensors")
             source = self._model(is_gated=True, intermediate=232)

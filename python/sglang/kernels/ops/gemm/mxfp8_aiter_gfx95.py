@@ -10,10 +10,12 @@ from functools import cache
 from typing import Optional
 
 import torch
-from aiter import gemm_a8w8_blockscale
 
 from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import mxfp8_operand
 from sglang.srt.environ import envs
+
+if torch.version.hip is not None:
+    from aiter import gemm_a8w8_blockscale
 
 
 @cache
@@ -22,14 +24,15 @@ def _aiter_has_preshuffled_mxfp8() -> bool:
     return importlib.util.find_spec("aiter.ops.flydsl.batched_gemm_a8w8") is not None
 
 
+def aiter_preshuffle_enabled() -> bool:
+    return (
+        envs.SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE.get() and _aiter_has_preshuffled_mxfp8()
+    )
+
+
 def aiter_preshuffle_supported(n: int, k: int) -> bool:
     """Whether an [N, K] weight of the aiter route is kept (16, 16)-preshuffled."""
-    return (
-        envs.SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE.get()
-        and n % 16 == 0
-        and k % 32 == 0
-        and _aiter_has_preshuffled_mxfp8()
-    )
+    return n % 16 == 0 and k % 32 == 0 and aiter_preshuffle_enabled()
 
 
 def aiter_mxfp8_blockscaled_linear(

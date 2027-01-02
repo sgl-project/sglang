@@ -2330,8 +2330,63 @@ class PreshardedModelLoader(DefaultModelLoader):
             "init_expert_location": self._normalize_init_expert_location(
                 get_exec().moe.init_expert_location
             ),
-            "structural_signature": self._compute_structural_signature(model_config),
         }
+        if (
+            model_config.hf_config.model_type == "deepseek_v4"
+            and get_platform().is_gfx95
+        ):
+            from sglang.srt.layers.quantization.fp8_utils import (
+                aiter_w8a8_block_fp8_linear,
+                dispatch_w8a8_block_fp8_linear,
+            )
+            from sglang.srt.utils.aiter import use_aiter_bpreshuffle_gfx95
+
+            # V4 forces CK on gfx950. Its (16, 16) shuffle preserves the shape
+            # and dtype, and auto dispatch can select either AITER or Triton.
+            shard_config["dsv4_block128_bpreshuffle"] = (
+                use_aiter_bpreshuffle_gfx95()
+                and dispatch_w8a8_block_fp8_linear(weight_block_size=[128, 128])
+                is aiter_w8a8_block_fp8_linear
+            )
+        if model_config.hf_config.model_type == "deepseek_v41":
+            from sglang.srt.layers.quantization.fp8_utils import (
+                get_fp8_gemm_runner_backend,
+                resolve_block_fp8_mxfp8_backend,
+            )
+
+            # AITER can shuffle a weight without changing its shape.
+            backend = resolve_block_fp8_mxfp8_backend()
+            if backend.is_gfx95():
+                shard_config["dsv4_mxfp8_layout"] = backend.value
+                if backend.is_gfx95_mxfp8_aiter():
+                    from sglang.kernels.ops.gemm.mxfp8_aiter_gfx95 import (
+                        aiter_preshuffle_enabled,
+                    )
+                    from sglang.srt.layers.quantization.fp8_hip import (
+                        flydsl_mxfp8_available,
+                    )
+
+                    shard_config["dsv4_aiter_preshuffle"] = aiter_preshuffle_enabled()
+                    shard_config["dsv4_aiter_flydsl"] = flydsl_mxfp8_available()
+            # Interleaved MegaAttention queries can have the same shape as plain ones.
+            if get_exec().kernel.dsv4_attn_backend == "flashmla_mega":
+                shard_config["dsv4_mega_attention"] = (
+                    get_fp8_gemm_runner_backend().value
+                )
+            engram = get_exec().offload.engram_config
+            if engram and engram.group_size and not model_config.is_draft_model:
+                from sglang.srt.layers.engram import get_engram_group_slot
+
+                # Slots are assigned by arrival order, not TP rank. Reuse only the same rows.
+                slot = get_engram_group_slot(engram.group_store, engram.group_size)
+                shard_config["engram_group"] = (
+                    self._make_rank_invariant_structural_signature(
+                        f"{slot}/{engram.group_size}"
+                    )
+                )
+        shard_config["structural_signature"] = self._compute_structural_signature(
+            model_config
+        )
         if model_config.quantization in ("modelopt", "modelopt_fp8", "modelopt_mixed"):
             # The meta-model signature precedes post-load padding. Include the
             # layout revision even when Triton is selected via a backend fallback.
@@ -2567,10 +2622,11 @@ class PreshardedModelLoader(DefaultModelLoader):
             if tensor.numel() > 0:
                 param_storages.add((tensor.device, tensor.untyped_storage().data_ptr()))
         extras: Dict[str, torch.Tensor] = {}
+        ignored = getattr(model, "presharded_skip_extras", ())
         for module_name, module in model.named_modules():
             prefix = f"{module_name}." if module_name else ""
             for attr_name in list(vars(module).keys()):
-                if attr_name.startswith("_"):
+                if attr_name.startswith("_") or attr_name in ignored:
                     continue
                 try:
                     val = getattr(module, attr_name)
@@ -2969,6 +3025,9 @@ class PreshardedModelLoader(DefaultModelLoader):
             tensor = cached[r["stored_key"]]
             if r.get("is_extra"):
                 module_path, _, attr_name = r["name"].rpartition(".")
+                # Older dumps may contain aliases of constructor-owned buffers.
+                if attr_name in getattr(model, "presharded_skip_extras", ()):
+                    continue
                 module = model.get_submodule(module_path) if module_path else model
                 if hasattr(module, attr_name):
                     try:
@@ -2981,8 +3040,8 @@ class PreshardedModelLoader(DefaultModelLoader):
                 continue
             param_data = state_dict[r["name"]].data
             param_shape = state_dict[r["name"]].shape
-            for dim, size in enumerate(tensor.shape):
-                if size < param_shape[dim]:
+            for dim, (size, capacity) in enumerate(zip(tensor.shape, param_shape)):
+                if size < capacity:
                     param_data = param_data.narrow(dim, 0, size)
             if tensor.shape != param_data.shape:
                 raise ValueError(
@@ -3011,12 +3070,6 @@ class PreshardedModelLoader(DefaultModelLoader):
             with target_device:
                 model = _initialize_model(model_config, self.load_config, quant_config)
 
-            for _, module in model.named_modules():
-                quant_method = getattr(module, "quant_method", None)
-                if quant_method is not None:
-                    with device_loading_context(module, target_device):
-                        quant_method.process_weights_after_loading(module)
-
             rank, _ = self._world_rank_and_size()
             with open(os.path.join(presharded_dir, self.CHECKSUM_FILENAME)) as f:
                 plan = json.load(f)
@@ -3026,9 +3079,20 @@ class PreshardedModelLoader(DefaultModelLoader):
                     f"at {presharded_dir}; expected {self.PLAN_VERSION}."
                 )
 
-            state_dict = dict(model.state_dict())
             reads = plan.get("rank_to_reads", {}).get(str(rank), [])
+            # Match raw loading: prepare model layouts before quantization builds
+            # its derived parameters, then copy the saved tensors into both.
+            prepare = getattr(model, "prepare_presharded_weights", None)
+            if prepare is not None:
+                prepare({r["name"] for r in reads if not r.get("is_extra")})
 
+            for _, module in model.named_modules():
+                quant_method = getattr(module, "quant_method", None)
+                if quant_method is not None:
+                    with device_loading_context(module, target_device):
+                        quant_method.process_weights_after_loading(module)
+
+            state_dict = dict(model.state_dict())
             by_file: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
             for r in reads:
                 by_file[r["filename"]].append(r)
@@ -3076,6 +3140,12 @@ class PreshardedModelLoader(DefaultModelLoader):
 
             if self._verify_on_load:
                 self._verify_rank_checksum(verify_hashes, plan, rank, presharded_dir)
+
+            # The checkpoint holds post-processed parameters, so post_load_weights
+            # must not run again; the model rebuilds what it keeps outside them.
+            post_load = getattr(model, "post_load_presharded_weights", None)
+            if post_load is not None:
+                post_load(target_device=target_device)
 
         return model.eval()
 
