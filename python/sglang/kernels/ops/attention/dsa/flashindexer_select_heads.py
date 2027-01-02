@@ -9,10 +9,69 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.jit.utils import (
+    cache_once,
+    is_arch_support_pdl,
+    load_jit,
+    make_cpp_args,
+)
 
 _BLOCK_M = 32
 _BLOCK_K = 64
+_BLACKWELL_CLUSTER_MAX_TOKENS = 1024
+
+
+@cache_once
+def _jit_flashindexer_select_heads_module(w_is_bf16: bool, use_pdl: bool):
+    args = make_cpp_args(w_is_bf16, use_pdl)
+    return load_jit(
+        "flashindexer_select_heads",
+        *args,
+        cuda_files=["dsa/flashindexer_select_heads.cuh"],
+        cuda_wrappers=[
+            (
+                "run",
+                f"dsa::flashindexer::FlashIndexerSelectHeadsKernel<{args}>::run",
+            )
+        ],
+    )
+
+
+def _use_blackwell_cluster_path(
+    tokens: int,
+    num_heads: int,
+    hidden_size: int,
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    gate_weight: torch.Tensor,
+    bias: torch.Tensor,
+    hidden: torch.Tensor,
+) -> bool:
+    if (
+        tokens <= 0
+        or tokens > _BLACKWELL_CLUSTER_MAX_TOKENS
+        or num_heads <= 0
+        or num_heads > 64
+        or hidden_size < 128
+        or hidden_size % 64 != 0
+        or os.environ.get("TRITON_INTERPRET") == "1"
+        or not q.is_cuda
+        or torch.version.hip is not None
+        or hidden.dtype != torch.bfloat16
+        or gate_weight.dtype != torch.bfloat16
+        or bias.dtype != torch.float32
+        or weights.dtype not in (torch.float32, torch.bfloat16)
+    ):
+        return False
+    major, _ = torch.cuda.get_device_capability(q.device)
+    if major < 10:
+        return False
+    cuda_ver = torch.version.cuda
+    if cuda_ver is not None:
+        parts = cuda_ver.split(".")
+        if len(parts) >= 2 and (int(parts[0]), int(parts[1])) < (12, 9):
+            return False
+    return True
 
 
 def flashindexer_select_heads_unsupported_reason(
@@ -117,6 +176,23 @@ def flashindexer_select_heads_fused(
 
     # PDL chains compute_q -> FlashIndexer -> logits on SM90+; not under TRITON_INTERPRET.
     pdl_enabled = is_arch_support_pdl() and os.environ.get("TRITON_INTERPRET") != "1"
+    if _use_blackwell_cluster_path(
+        tokens, num_heads, hidden.shape[-1], q, weights, gate_weight, bias, hidden
+    ):
+        mod = _jit_flashindexer_select_heads_module(
+            weights.dtype == torch.bfloat16, pdl_enabled
+        )
+        mod.run(
+            hidden.contiguous(),
+            gate_weight.contiguous(),
+            bias.contiguous(),
+            weights.contiguous(),
+            q.contiguous().view(torch.int32),
+            q_sel_i32,
+            w_sel,
+        )
+        return q_sel_i32.view(torch.uint8).view(q.dtype), w_sel
+
     pdl_kwargs = (
         {"USE_GDC": True, "launch_pdl": True} if pdl_enabled else {"USE_GDC": False}
     )
