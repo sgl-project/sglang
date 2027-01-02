@@ -6398,12 +6398,11 @@ class Scheduler(
         )
 
     def _prefetch_ready(self, req: Req) -> bool:
-        if (
-            req.storage_prefetch_last_match_len is None
-            and self.tree_cache.storage_prefetch_window() is not None
-        ):
-            # The scan is past the window: there is room to admit this request, or
-            # the policy admits in another order than the queue's.
+        window = self.tree_cache.storage_prefetch_window()
+        if req.storage_prefetch_last_match_len is None and window is not None:
+            # The scan is past the window; wait while a window of tokens is loading.
+            if self.tree_cache.cache_controller.prefetch_tokens_occupied >= window:
+                return False
             self._prefetch_kvcache(req)
             # best_effort would stop a lookup in the pass that issued it.
             if req.cache_request_handle in self.tree_cache.ongoing_prefetch:
