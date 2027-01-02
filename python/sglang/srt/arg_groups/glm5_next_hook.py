@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from sglang.srt.arg_groups.attention_hook import pin_deterministic_kda_verify_backend
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.runtime_context import get_platform
@@ -17,6 +18,10 @@ def apply_glm5_next_spec_backend_defaults(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     platform = get_platform()
 
+    if pin_deterministic_kda_verify_backend(
+        server_args, "apply_glm5_next_spec_backend_defaults"
+    ):
+        return
     if (
         cfg.speculative_algorithm is None
         or cfg.linear_attn_verify_backend is not None
