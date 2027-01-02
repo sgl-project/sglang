@@ -1160,7 +1160,7 @@ torch::Tensor fp8_scaled_mm(
   scalar_a_scale_supported = scalar_a_scale_supported || sm_version >= 100;
 #endif
   TORCH_CHECK(
-      scales_a.numel() != 1 || mat_a.size(0) == 1 || scalar_a_scale_supported,
+      scales_a.numel() != 1 || mat_a.size(0) <= 1 || scalar_a_scale_supported,
       "scalar scales_a with M > 1 is unsupported on SM",
       sm_version,
       " for this build; got M=",
@@ -1179,6 +1179,9 @@ torch::Tensor fp8_scaled_mm(
 
   torch::Tensor out = torch::empty({mat_a.size(0), mat_b.size(1)}, mat_a.options().dtype(out_dtype));
   TORCH_CHECK((out.size(1) * out.element_size()) % 16 == 0, "out must be multiple of 16 bytes for memory alignment");
+  if (mat_a.size(0) == 0) {
+    return out;
+  }
 
 #if defined CUDA_VERSION && CUDA_VERSION >= 12080
   if (sm_version >= 120) {
