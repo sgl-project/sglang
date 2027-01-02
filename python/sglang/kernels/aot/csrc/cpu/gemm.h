@@ -26,6 +26,9 @@ inline bool can_use_brgemm<at::BFloat16>(int M) {
 }
 template <>
 inline bool can_use_brgemm<at::Half>(int M) {
+  // brgemm accepts VNNI-packed half on AVX512-FP16 too, but reads it as plain rows there
+  static const bool has_vnni_half = at::native::cpublas::could_pack(at::kHalf);
+  TORCH_CHECK(has_vnni_half, "float16 needs a CPU with AMX-FP16, please use bfloat16.");
   return true;
 }
 // this requires PyTorch 2.7 or above

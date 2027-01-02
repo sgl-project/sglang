@@ -255,6 +255,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
         handle_sail_backends,
         handle_symm_mem_device_support,
         handle_xpu_backends,
+        validate_cpu_dtype,
     )
 
     run_hook(handle_hpu_backends, server_args)
@@ -283,6 +284,8 @@ def run_resolution_pipeline(server_args: Any) -> None:
     )
 
     run_hook(handle_model_specific_adjustments, server_args)
+    # After the model overrides: some models set their own dtype there.
+    run_hook(validate_cpu_dtype, server_args)
 
     from sglang.srt.kernel_plugins.megakernel import (
         select_oot_megakernel,
