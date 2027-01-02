@@ -21,6 +21,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     FinalizeAcceptLens,
     SelectMixedAccept,
     SoftmaxTemp,
+    top_p_one_call,
 )
 from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
     BuildCommitInjectLayout,
@@ -1450,9 +1451,10 @@ def sample_simulated_bonus(
     draft_block: Optional[DraftBlockResult] = None,
 ) -> torch.Tensor:
     """The bonus token at the (simulated) correct_len row, drawn from the target
-    distribution the sampling accept uses: temperature, then top-k / top-p / min-p.
-    Unfiltered with sampled draft logits, the stop row after c forced drafts draws
-    from max(p - c/(c+1) q, 0) instead (blockwise_rejection.py)."""
+    distribution the sampling accept uses: temperature, then top-k / top-p / min-p,
+    with the accept's own target-probability options. Unfiltered with sampled draft
+    logits, the stop row after c forced drafts draws from max(p - c/(c+1) q, 0)
+    instead (blockwise_rejection.py)."""
     if sampling_info.facts.truncates:
         print_warning_once(
             "Simulated acceptance: a greedy / top-k / top-p / min-p request in the batch "
@@ -1465,6 +1467,7 @@ def sample_simulated_bonus(
             sampling_info=sampling_info,
             draft_token_num=1,
             bs=bs,
+            one_call_top_p=top_p_one_call(),
         ).view(bs, -1)
         bonus = torch.multinomial(probs, num_samples=1)
     elif (
