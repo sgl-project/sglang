@@ -100,6 +100,66 @@ def _is_fa3_supported() -> bool:
     return False
 
 
+def _validate_paged_kvcache_metadata(
+    k_cache: Optional[torch.Tensor],
+    v_cache: torch.Tensor,
+    page_table: Optional[torch.Tensor],
+    cache_seqlens: Optional[Union[int, torch.Tensor]],
+) -> None:
+    """Validate page-table width and page ids before launching the paged kernel.
+
+    The paged-KV kernel trusts ``page_table`` as an int32 block index table.
+    Without this guard, a narrow table or an out-of-range page id makes it read
+    past the page table or the KV cache (illegal address / wrong output). Only
+    the columns actually addressed by ``cache_seqlens`` are checked, so unused
+    padding columns may keep their sentinel values.
+    """
+    if page_table is None or cache_seqlens is None:
+        return
+    paged_cache = k_cache if k_cache is not None else v_cache
+    if paged_cache.ndim < 2:
+        raise ValueError(
+            f"paged k/v cache must have at least 2 dimensions, got "
+            f"{tuple(paged_cache.shape)}"
+        )
+    num_blocks, page_size = paged_cache.shape[0], paged_cache.shape[1]
+    width = page_table.shape[-1]
+    capacity = width * page_size
+    if isinstance(cache_seqlens, int):
+        if cache_seqlens > capacity:
+            raise ValueError(
+                f"cache_seqlens={cache_seqlens} exceeds page_table capacity "
+                f"{capacity} ({width} pages x {page_size})"
+            )
+        pages_used = (cache_seqlens + page_size - 1) // page_size
+    else:
+        # Async assertions keep this hot-path guard sync-free and CUDA-graph safe.
+        torch._assert_async(
+            (cache_seqlens <= capacity).all(),
+            f"cache_seqlens exceeds page_table capacity {capacity} "
+            f"({width} pages x {page_size})",
+        )
+        pages_used = (cache_seqlens + page_size - 1) // page_size
+
+    valid_ids = (page_table >= 0) & (page_table < num_blocks)
+    if (
+        page_table.ndim == 2
+        and isinstance(pages_used, torch.Tensor)
+        and cache_seqlens.ndim == 1
+        and cache_seqlens.shape[0] == page_table.shape[0]
+    ):
+        cols = torch.arange(width, device=page_table.device)
+        used = cols.unsqueeze(0) < pages_used.unsqueeze(1)
+        valid_ids = valid_ids | ~used
+    elif isinstance(pages_used, int):
+        cols = torch.arange(width, device=page_table.device)
+        valid_ids = valid_ids | ~(cols < pages_used)
+    torch._assert_async(
+        valid_ids.all(),
+        f"page_table entries must be in [0, {num_blocks})",
+    )
+
+
 @debug_kernel_api
 def flash_attn_with_kvcache(
     q,
@@ -148,6 +208,7 @@ def flash_attn_with_kvcache(
     if k_cache is not None:
         assert k_cache.stride(-1) == 1, "k_cache must have contiguous last dimension"
     assert v_cache.stride(-1) == 1, "v_cache must have contiguous last dimension"
+    _validate_paged_kvcache_metadata(k_cache, v_cache, page_table, cache_seqlens)
 
     return _call_fa3_kernel(
         _load_fa3_kernels()["flash_attn_with_kvcache"],
