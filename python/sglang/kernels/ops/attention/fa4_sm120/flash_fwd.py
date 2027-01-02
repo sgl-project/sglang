@@ -500,24 +500,30 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
         elif (
             shape == (128, 128)
             and is_plain_packed_self_attention
-            and num_sms == 188
-            and num_head_kv == 56
+            and (num_sms or 0) >= 170
+            and num_head_kv is not None
             and qhead_per_kvhead == 1
-            and num_batch == 2
+            and num_batch in (1, 2)
             and not (is_local or is_causal or paged_kv)
             and seqlen_q is not None
             and seqlen_q == seqlen_k
-            and 3072 <= seqlen_q <= 6400
+            and seqlen_q >= 3072
             and total_q_rows is not None
-            and 0 < total_q_rows - seqlen_q * num_head_kv <= 64 * num_head_kv
+            and (
+                total_q_rows == seqlen_q * num_head_kv
+                if num_batch == 1
+                else 0 < total_q_rows - seqlen_q * num_head_kv <= 64 * num_head_kv
+            )
         ):
-            # One long sequence and a short padding sequence. Both M tiles fit
-            # one CTA per SM. M128 reuses K/V across more queries, but a thin
-            # final wave of long CTAs costs more than that reuse saves.
-            long_ctas = ((seqlen_q + 127) // 128) * num_head_kv
-            tail = long_ctas % num_sms
+            # One long sequence (optional <=64-row pad), 1 CTA/SM on 170+ SM SKUs;
+            # M128 halves K/V loads at ~2x work per wave,
+            # so take it when wave rounding adds <=10% over M64 (measured on SM120).
+            ctas_128 = ((seqlen_q + 127) // 128) * num_head_kv
+            ctas_64 = ((seqlen_q + 63) // 64) * num_head_kv
+            waves_128 = (ctas_128 + num_sms - 1) // num_sms
+            waves_64 = (ctas_64 + num_sms - 1) // num_sms
             fallback_candidates = ((64, 64, 1),)
-            if tail == 0 or 2 * tail >= num_sms:
+            if 2 * waves_128 * 10 <= waves_64 * 11:
                 fallback_candidates = ((128, 64, 1),) + fallback_candidates
         elif qualified_shape:
             # M64 is the zero-spill fallback across the qualified exact shapes.
