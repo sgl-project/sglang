@@ -8,6 +8,9 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import torch
+
+from sglang.srt.elastic_ep import elastic_ep
 from sglang.srt.elastic_ep.elastic_ep import (
     ElasticEPStateManager,
     maybe_rebalance_after_rank_fault,
@@ -49,6 +52,50 @@ class TestRebalanceStandsDownMidResize(_StateFixture):
         self._state(None, is_active_equal_last=compare)
         self.assertFalse(_rebalance_after_fault())
         compare.assert_called_once_with()
+
+
+class TestMooncakeMembership(_StateFixture):
+    def test_fault_rebalances_once_and_does_not_readmit_a_peer(self):
+        for device in ("cpu", "device"):
+            with self.subTest(device=device):
+                group = SimpleNamespace(
+                    active_ranks=torch.ones(4, dtype=torch.int32),
+                    active_ranks_cpu=torch.ones(4, dtype=torch.int32),
+                )
+                state = ElasticEPStateManager._build_state(
+                    ep_size=4, device=torch.device("cpu")
+                )
+                state.effective_ep_size = 4
+                manager = mock.Mock()
+                manager.rebalance.return_value = iter(())
+                with (
+                    mock.patch.object(ElasticEPStateManager, "_instance", state),
+                    mock.patch.object(
+                        ElasticEPStateManager,
+                        "_poll_faults",
+                        ElasticEPStateManager._poll_faults_mooncake_pg,
+                    ),
+                    mock.patch.object(
+                        elastic_ep,
+                        "get_parallel",
+                        return_value=SimpleNamespace(tp_group=group),
+                    ),
+                ):
+                    mask = (
+                        group.active_ranks_cpu
+                        if device == "cpu"
+                        else group.active_ranks
+                    )
+                    mask[1] = 0
+                    self.assertTrue(
+                        maybe_rebalance_after_rank_fault(eplb_manager=manager)
+                    )
+                    mask[1] = 1
+                    self.assertFalse(
+                        maybe_rebalance_after_rank_fault(eplb_manager=manager)
+                    )
+                    self.assertEqual(state.active_ranks_cpu.tolist(), [1, 0, 1, 1])
+                    manager.rebalance.assert_called_once()
 
 
 class _ExplodingSelf:

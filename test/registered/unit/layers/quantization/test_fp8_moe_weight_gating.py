@@ -26,6 +26,37 @@ BLOCK_N = 128
 BLOCK_K = 128
 
 
+class TestExpertScaleReload(CustomTestCase):
+    def test_partial_reload_keeps_moved_experts_and_graph_addresses(self):
+        from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
+
+        method = Fp8MoEMethod.__new__(Fp8MoEMethod)
+        method._bi_state = None
+        layer = torch.nn.Module()
+        for name, raw, fused in (
+            ("w13_weight_scale", torch.ones(2, 2), torch.tensor([2.0, 3.0])),
+            ("w2_input_scale", torch.ones(2), torch.tensor(3.0)),
+        ):
+            param = torch.nn.Parameter(raw, requires_grad=False)
+            param.weight_loader = MagicMock()
+            setattr(layer, name, param)
+            method._install_fused_scale(layer, name, fused)
+        saved = layer.w13_weight_scale
+        address = saved.data_ptr()
+        saved[0] = 5
+        with patch.object(method, "_stages_deepgemm_scales", return_value=False):
+            method.restore_weights_before_loading(layer)
+        self.assertTrue(hasattr(layer.w13_weight_scale, "weight_loader"))
+        self.assertEqual(layer.w2_input_scale.tolist(), [3.0, 3.0])
+        self.assertEqual(layer.w13_weight_scale.tolist(), [[5.0, 5.0], [3.0, 3.0]])
+        layer.w13_weight_scale[1, 0] = 7
+        method._install_fused_scale(
+            layer, "w13_weight_scale", layer.w13_weight_scale.amax(1)
+        )
+        self.assertEqual(layer.w13_weight_scale.data_ptr(), address)
+        self.assertEqual(saved.tolist(), [5.0, 7.0])
+
+
 class _RecordingLayer:
     """Collects the parameters ``create_fp8_moe_weight_`` registers."""
 

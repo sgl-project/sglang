@@ -220,6 +220,13 @@ class ElasticEPStateManager:
             if get_exec().moe.moe_a2a_backend == "nixl":
                 cls._on_scale = cls._on_scale_nixl
                 cls._poll_faults = cls._poll_faults_nixl
+                if (
+                    get_exec().moe.elastic_ep_backend == "mooncake"
+                    and get_parallel().attn_tp_size == 1
+                    and get_parallel().tp_size == world_size
+                    and active_rank_capacity == world_size
+                ):
+                    cls._poll_faults = cls._poll_faults_mooncake_pg
             elif get_exec().moe.moe_a2a_backend == "mooncake":
                 cls._on_scale = cls._on_scale_mooncake
                 cls._poll_faults = cls._poll_faults_mooncake
@@ -479,6 +486,17 @@ class ElasticEPStateManager:
     def poll_faults(cls) -> None:
         if cls._poll_faults is not None:
             cls._poll_faults()
+
+    @classmethod
+    def _poll_faults_mooncake_pg(cls) -> None:
+        # Full-width DP attention synchronizes the TP group before the forward.
+        # Use the participating ranks from that collective. Local NIXL heartbeat
+        # deadlines can expire on different steps and split the EPLB collective.
+        inst = cls.instance()
+        group = get_parallel().tp_group
+        inst.active_ranks.mul_(group.active_ranks)
+        if not torch.equal(inst.active_ranks_cpu, group.active_ranks_cpu):
+            inst.active_ranks.mul_(group.active_ranks_cpu.to(inst.active_ranks.device))
 
     @staticmethod
     def _poll_faults_nixl() -> None:
