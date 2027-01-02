@@ -5,6 +5,7 @@ import unittest
 from sglang.srt.speculative.adaptive_spec_params import (
     AdaptiveSpeculativeParams,
     AdaptiveStepSlot,
+    adaptive_unsupported_reason,
     resolve_candidate_steps_from_config,
 )
 from sglang.test.ci.ci_register import register_cpu_ci, register_xpu_ci
@@ -151,6 +152,24 @@ class TestAdaptiveStepSlot(CustomTestCase):
         # ceiling = ceil(1.0 * 1.0) = 1, target capped to 1
         self.assertEqual(params.current_steps, 1)
 
+    def test_update_ignores_right_censored_and_zero_executed_steps(self):
+        params = self._make_slot(5, candidate_steps=[1, 3, 5, 7], ema_alpha=0.5)
+        initial_ema = params.ema_accept_len
+        initial_batches = params._batch_count
+
+        # Consensus forced steps=0 or steps=1 while this slot is at steps=5:
+        # observations are right-censored and must not poison EMA or _batch_count.
+        self.assertFalse(params.update([0, 0], executed_steps=0))
+        self.assertFalse(params.update([1, 1], executed_steps=1))
+        self.assertEqual(params.ema_accept_len, initial_ema)
+        self.assertEqual(params._batch_count, initial_batches)
+        self.assertEqual(params.current_steps, 5)
+
+        # Uncensored observation (executed_steps == current_steps) updates normally.
+        self.assertTrue(params.update([0, 0], executed_steps=5))
+        self.assertLess(params.ema_accept_len, initial_ema)
+        self.assertEqual(params._batch_count, initial_batches + 1)
+
 
 class TestAdaptiveSpeculativeParams(CustomTestCase):
     def test_config_file(self):
@@ -250,6 +269,102 @@ class TestBatchSizeRouting(CustomTestCase):
         self.assertEqual(params.cuda_graph_bs_for_step(5), [4])
         # step=7 lives only in the bs=1 slot: only graph BS 4 floors into it.
         self.assertEqual(params.cuda_graph_bs_for_step(7), [4])
+
+    def test_cuda_graph_bs_for_step_captures_downward_steps_under_attn_dp(self):
+        params = AdaptiveSpeculativeParams(initial_steps=3, attn_dp_enabled=True)
+        params.set_cuda_graph_bs([4, 8, 16, 32])
+        # Under attention DP, MIN consensus can pull any active rank down to
+        # lower steps (e.g. steps=0), and min_bs captures all candidate steps
+        # for idle ranks.
+        self.assertEqual(params.cuda_graph_bs_for_step(0), [4, 8, 16, 32])
+        self.assertEqual(params.cuda_graph_bs_for_step(1), [4, 8, 16, 32])
+        self.assertEqual(params.cuda_graph_bs_for_step(3), [4, 8, 16])
+        # Higher steps remain pruned to the low-BS graphs that can propose them.
+        self.assertEqual(params.cuda_graph_bs_for_step(5), [4])
+        self.assertEqual(params.cuda_graph_bs_for_step(7), [4])
+
+    def test_cuda_graph_bs_for_step_non_monotonic_and_idle_ranks_under_attn_dp(self):
+        # Non-monotonic custom config: BS=8 can be pulled to step=1 by BS=1 via MIN.
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
+            json.dump(
+                {
+                    "1": {"candidate_steps": [1, 3, 5]},
+                    "8": {"candidate_steps": [0, 2, 4]},
+                },
+                f,
+            )
+            f.flush()
+            params = AdaptiveSpeculativeParams(
+                initial_steps=3, cfg_path=f.name, attn_dp_enabled=True
+            )
+        params.set_cuda_graph_bs([1, 4, 8, 16])
+        self.assertEqual(params.cuda_graph_bs_for_step(1), [1, 4, 8, 16])
+        self.assertEqual(params.cuda_graph_bs_for_step(2), [1, 4, 8, 16])
+        self.assertEqual(params.cuda_graph_bs_for_step(5), [1, 4])
+
+        # Higher-BS-only step (7) must still be captured on min_bs (idle rank).
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
+            json.dump(
+                {
+                    "1": {"candidate_steps": [1, 5]},
+                    "8": {"candidate_steps": [3, 5, 7]},
+                },
+                f,
+            )
+            f.flush()
+            params = AdaptiveSpeculativeParams(
+                initial_steps=5, cfg_path=f.name, attn_dp_enabled=True
+            )
+        params.set_cuda_graph_bs([1, 4, 8])
+        self.assertEqual(params.cuda_graph_bs_for_step(7), [1, 8])
+        self.assertEqual(params.cuda_graph_bs_for_step(3), [1, 4, 8])
+
+    def test_adaptive_unsupported_reason_allows_attn_dp_and_guards_elastic_ep(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        def _make_args(**overrides):
+            base = dict(
+                speculative_algorithm="EAGLE3",
+                speculative_eagle_topk=1,
+                enable_multi_layer_eagle=False,
+                enable_two_batch_overlap=False,
+                elastic_ep_backend=None,
+            )
+            base.update(overrides)
+            return SimpleNamespace(**base)
+
+        with (
+            patch(
+                "sglang.srt.speculative.adaptive_spec_params.resolving_view",
+                side_effect=lambda x: x,
+            ),
+            patch(
+                "sglang.srt.speculative.adaptive_spec_params.resolved_view",
+                side_effect=lambda x: x,
+            ),
+            patch(
+                "sglang.srt.speculative.adaptive_spec_params.attn_dp_enabled_of",
+                return_value=True,
+            ),
+        ):
+            self.assertIsNone(adaptive_unsupported_reason(_make_args()))
+            self.assertIn(
+                "elastic EP",
+                adaptive_unsupported_reason(
+                    _make_args(elastic_ep_backend="mooncake")
+                ),
+            )
+            self.assertIn(
+                "topk",
+                adaptive_unsupported_reason(_make_args(speculative_eagle_topk=2)),
+            )
+            self.assertIn(
+                "enable_two_batch_overlap",
+                adaptive_unsupported_reason(
+                    _make_args(enable_two_batch_overlap=True)
+                ),
+            )
 
     def test_cuda_graph_bs_for_step_returns_none_when_disabled(self):
         params = self._params()
