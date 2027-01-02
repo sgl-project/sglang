@@ -279,7 +279,7 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
         keys = (
             ("video_grid_thw",)
             if self.is_video()
-            else ("image_grid_thw", "image_grid_hws")
+            else ("image_grid_thw", "image_grid_hws", "grid_thws")
         )
         for key in keys:
             grid = self.model_specific_data.get(key)
