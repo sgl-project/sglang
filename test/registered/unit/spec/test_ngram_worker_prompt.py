@@ -137,6 +137,72 @@ class TestNgramWorkerPrompt(CustomTestCase):
             12, worker.ngram_corpus.batch_get(["req-outside"], [[10, 11]], [2])[0]
         )
 
+    def _check_draft(self, corpus, rid, query, expected, *, prefix_len=0):
+        tokens, _ = corpus.batch_get([rid], [query], [prefix_len + len(query)])
+        self.assertEqual(list(tokens), [query[-1], *expected])
+
+    def test_long_prompt_start_is_request_local(self):
+        corpus = NgramCorpus(
+            max_trie_depth=12,
+            min_bfs_breadth=1,
+            max_bfs_breadth=1,
+            draft_token_num=16,
+            capacity=50000,
+        )
+        prompt = list(range(100, 140)) + list(
+            range(5000, 5000 + NGRAM_EXTEND_PROMPT_WINDOW * 4)
+        )
+        req = Req("long", "", array("q", prompt), SamplingParams())
+        short = Req("short", "", array("q", [1, 2, 3, 4]), SamplingParams())
+        batch = SimpleNamespace(reqs=[req, short], chunked_req=None)
+        NGRAMWorker.insert_prompt_tails(SimpleNamespace(ngram_corpus=corpus), batch)
+        corpus.synchronize()
+        self.assertEqual(corpus.prompt_index_total_tokens, len(prompt))
+
+        query = prompt[:8]
+        self._check_draft(corpus, req.rid, query, prompt[8:23], prefix_len=len(prompt))
+        self._check_draft(corpus, short.rid, query, [0] * 15)
+        self._check_draft(corpus, req.rid, [999991, 999992, 999993, 999994], [0] * 15)
+
+        corpus.erase_match_state([req.rid])
+        self.assertEqual(corpus.prompt_index_total_tokens, 0)
+        self._check_draft(corpus, req.rid, query, [0] * 15)
+
+    def test_prompt_index_evicts_least_recently_used_request(self):
+        corpus = NgramCorpus(
+            max_trie_depth=12, max_bfs_breadth=1, draft_token_num=8, capacity=10000
+        )
+        corpus.set_prompt_index_max_total_tokens(4000)
+        first, second, third = (
+            list(range(start, start + 2000)) for start in (100, 10000, 20000)
+        )
+        corpus.set_request_prompt("first", first)
+        corpus.set_request_prompt("second", second)
+        self.assertEqual(corpus.prompt_index_total_tokens, 4000)
+
+        # Touch the oldest entry so FIFO would evict the wrong request.
+        self._check_draft(corpus, "first", first[:4], first[4:11])
+        corpus.set_request_prompt("third", third)
+        self.assertEqual(corpus.prompt_index_total_tokens, 4000)
+        self._check_draft(corpus, "second", second[:4], [0] * 7)
+        self._check_draft(corpus, "first", first[10:14], first[14:21])
+        self._check_draft(corpus, "third", third[:4], third[4:11])
+
+    def test_oversized_prompt_does_not_join_head_and_tail(self):
+        corpus = NgramCorpus(
+            max_trie_depth=12, max_bfs_breadth=1, draft_token_num=8, capacity=10000
+        )
+        corpus.set_prompt_index_max_total_tokens(4000)
+        prompt = list(range(50000, 56000))
+        corpus.set_request_prompt("big", prompt)
+        self.assertEqual(corpus.prompt_index_total_tokens, 4000)
+        self._check_draft(corpus, "big", prompt[:4], prompt[4:11])
+        self._check_draft(corpus, "big", prompt[-20:-16], prompt[-16:-9])
+        self._check_draft(corpus, "big", prompt[3000:3004], [0] * 7)
+        self._check_draft(corpus, "big", prompt[1996:2000], [0] * 7)
+        corpus.reset()
+        self.assertEqual(corpus.prompt_index_total_tokens, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

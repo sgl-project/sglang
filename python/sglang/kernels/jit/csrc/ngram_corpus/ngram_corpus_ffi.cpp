@@ -83,6 +83,21 @@ struct NgramCorpusObj : public tvm::ffi::Object {
     ngram_->eraseMatchState(state_ids);
   }
 
+  void set_request_prompt(int64_t state_id, const tvm::ffi::TensorView tokens_tv) {
+    auto* data = static_cast<const int32_t*>(tokens_tv.data_ptr());
+    int64_t n = tokens_tv.size(0);
+    std::vector<int32_t> tokens(data, data + n);
+    ngram_->setRequestPrompt(state_id, std::move(tokens));
+  }
+
+  void set_prompt_index_max_total_tokens(int64_t max_tokens) {
+    ngram_->setPromptIndexMaxTotalTokens(static_cast<size_t>(max_tokens));
+  }
+
+  int64_t prompt_index_total_tokens() {
+    return static_cast<int64_t>(ngram_->promptIndexTotalTokens());
+  }
+
   void start_external_corpus_load() {
     ngram_->startExternalCorpusLoad();
   }
@@ -157,6 +172,9 @@ void register_ngram_corpus() {
       .def("async_insert", &NgramCorpusObj::async_insert)
       .def("batch_match_stateful", &NgramCorpusObj::batch_match_stateful)
       .def("erase_match_state", &NgramCorpusObj::erase_match_state)
+      .def("set_request_prompt", &NgramCorpusObj::set_request_prompt)
+      .def("set_prompt_index_max_total_tokens", &NgramCorpusObj::set_prompt_index_max_total_tokens)
+      .def("prompt_index_total_tokens", &NgramCorpusObj::prompt_index_total_tokens)
       .def("start_external_corpus_load", &NgramCorpusObj::start_external_corpus_load)
       .def("append_external_corpus_tokens", &NgramCorpusObj::append_external_corpus_tokens)
       .def("finish_external_corpus_load", &NgramCorpusObj::finish_external_corpus_load)

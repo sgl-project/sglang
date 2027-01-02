@@ -1,6 +1,7 @@
 #pragma once
 
 #include "param.h"
+#include "prompt_index.h"
 #include "queue.h"
 #include "result.h"
 #include "suffix_automaton.h"
@@ -8,6 +9,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -40,6 +42,18 @@ class Ngram {
   std::thread insert_worker_;
   std::unordered_map<int64_t, MatchState> match_state_;
 
+  // Bounded per-request prompt indices (strictly isolated per state_id) with LRU eviction.
+  static constexpr size_t kDefaultPromptIndexMaxTotalTokens = 2 * 1024 * 1024;
+  static constexpr size_t kDefaultPromptIndexMaxReqTokens = 512 * 1024;
+  struct PromptEntry {
+    PromptIndex index;
+    std::list<int64_t>::iterator lru_it;
+  };
+  std::unordered_map<int64_t, PromptEntry> prompt_indices_;
+  std::list<int64_t> prompt_index_lru_;
+  size_t prompt_index_total_tokens_ = 0;
+  size_t prompt_index_max_total_tokens_ = kDefaultPromptIndexMaxTotalTokens;
+
  public:
   Ngram(size_t capacity, const Param& param);
   ~Ngram();
@@ -68,6 +82,12 @@ class Ngram {
       const std::vector<std::vector<int32_t>>& tokens,
       const std::vector<size_t>& total_lens);
 
+  void setRequestPrompt(int64_t state_id, std::vector<int32_t> tokens);
+
+  void setPromptIndexMaxTotalTokens(size_t max_tokens);
+
+  size_t promptIndexTotalTokens() const;
+
   void eraseMatchState(const std::vector<int64_t>& state_ids);
 
   // Resets the online trie and match state but preserves external corpora
@@ -79,6 +99,9 @@ class Ngram {
       trie_->reset();
     }
     match_state_.clear();
+    prompt_indices_.clear();
+    prompt_index_lru_.clear();
+    prompt_index_total_tokens_ = 0;
   }
 
  private:

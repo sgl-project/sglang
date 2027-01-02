@@ -68,7 +68,9 @@ class Trie {
       size_t draft_token_num,
       const Param& param,
       MatchState& state,
-      size_t total_len) const;
+      size_t total_len,
+      int32_t* out_best_depth = nullptr,
+      size_t* out_filled = nullptr) const;
 
   Result buildFrequency(
       const int32_t* context,
@@ -77,7 +79,9 @@ class Trie {
       size_t draft_token_num,
       const Param& param,
       MatchState& state,
-      size_t total_len) const;
+      size_t total_len,
+      int32_t* out_best_depth = nullptr,
+      size_t* out_filled = nullptr) const;
 
   void squeeze(size_t count);
 
