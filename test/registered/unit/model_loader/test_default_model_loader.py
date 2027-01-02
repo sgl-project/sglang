@@ -9,6 +9,8 @@ from unittest.mock import Mock, patch
 
 import safetensors.torch
 import torch
+from safetensors.torch import save_file
+from torch import nn
 
 import sglang.srt.model_loader.loader as loader_mod
 from sglang.srt.beam_search.trie_config import TRIE_OUTPUT_HEAD_FILENAME
@@ -19,8 +21,10 @@ from sglang.srt.model_loader.loader import (
     ModelOptModelLoader,
     PreshardedModelLoader,
 )
+from sglang.srt.model_loader.weight_layout import ModelLayout
+from sglang.srt.runtime_context import override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
@@ -265,25 +269,55 @@ class TestDefaultModelLoader(CustomTestCase):
                     model, weights, target_device
                 )
 
-        for loader_class in (DefaultModelLoader, CustomModelLoader):
-            with self.subTest(loader=loader_class.__name__):
+        for loader_class, enabled in (
+            (DefaultModelLoader, False),
+            (DefaultModelLoader, True),
+            (CustomModelLoader, True),
+        ):
+            with self.subTest(loader_class.__name__, layouts=enabled):
                 events = []
-                loader = object.__new__(loader_class)
-                loader.load_config = object()
+                by_layout = enabled and loader_class is DefaultModelLoader
+
+                class Plan:
+                    reads = ()
+
+                    def load(self, weights):
+                        events.append("plan")
+
+                    def __del__(self):
+                        events.append("release")
+
+                loader = loader_class(LoadConfig())
                 model = Mock(quant_config=None)
+                model.modules.return_value = ()
                 model.eval.return_value = model
                 model.load_weights.side_effect = lambda weights: events.append(
                     ("load", list(weights))
                 )
+                model.post_load_weights = lambda: events.append("hook")
                 module = Mock()
                 module.quant_method.process_weights_after_loading.side_effect = (
                     lambda _: events.append("postprocess")
                 )
                 model.named_modules.return_value = [("layer", module)]
-                model_config = SimpleNamespace(modelopt_quant=None, dtype=torch.float32)
+                model_config = SimpleNamespace(
+                    modelopt_quant=None, dtype=torch.float32, hf_config=None
+                )
                 resolved_source = SimpleNamespace(source=object())
 
                 with (
+                    loader_mod.envs.SGLANG_ENABLE_DECLARATIVE_WEIGHT_LOADER.override(
+                        enabled
+                    ),
+                    patch.object(
+                        loader_mod,
+                        "get_weight_layout",
+                        return_value=ModelLayout(),
+                    ),
+                    patch.object(loader_mod, "LoadPlan", lambda **_: Plan()),
+                    # A log handler that keeps its records must not keep the plan.
+                    self.assertLogs(loader_mod.logger) if by_layout else nullcontext(),
+                    patch.object(loader, "resolve_model_weights", return_value=()),
                     patch.object(loader_mod, "is_cuda_alike", return_value=False),
                     patch.object(
                         loader_mod, "_get_quantization_config", return_value=None
@@ -323,6 +357,10 @@ class TestDefaultModelLoader(CustomTestCase):
                     if loader_class is CustomModelLoader:
                         expected.append("override")
                     expected.extend([("load", weights), "postprocess"])
+                # A layout replaces only the serial load of the default loader. Its plan
+                # refers to every parameter, so packing must not run beside it.
+                if by_layout:
+                    expected[:2] = ["plan", "hook", "release", "postprocess"]
                 self.assertEqual(events, expected)
                 get_weights.assert_called_once_with(
                     resolved_source.source,
@@ -330,6 +368,177 @@ class TestDefaultModelLoader(CustomTestCase):
                     startup_prefetch_started=True,
                     startup_prefetch_active=True,
                 )
+
+    def test_what_keeps_its_own_way_to_load(self):
+        class CustomModelLoader(DefaultModelLoader):
+            """It can load in another way."""
+
+        def may_use_layouts(
+            *,
+            on=True,
+            loader_class=DefaultModelLoader,
+            ascend=False,
+            sail=False,
+            hf_config=None,
+            **load_config,
+        ):
+            with (
+                loader_mod.envs.SGLANG_ENABLE_DECLARATIVE_WEIGHT_LOADER.override(on),
+                patch.object(loader_mod, "_is_npu", ascend),
+                override_platform(is_sail=sail),
+            ):
+                return loader_class(LoadConfig(**load_config))._may_use_layouts(
+                    SimpleNamespace(hf_config=hf_config)
+                )
+
+        self.assertTrue(may_use_layouts())
+        self.assertTrue(may_use_layouts(load_format=LoadFormat.SAFETENSORS))
+        for changed in (
+            dict(on=False),
+            dict(loader_class=CustomModelLoader),
+            # It frees the tensors of one file when it goes on to the next.
+            dict(load_format=LoadFormat.FASTSAFETENSORS),
+            # These builds have parameters that no layout describes yet.
+            dict(ascend=True),
+            dict(sail=True),
+            # The reader gives these weights other names or values than the headers.
+            dict(draft_model_idx=1),
+            dict(hf_config=SimpleNamespace(ora_precision="fp8")),
+        ):
+            with self.subTest(changed):
+                self.assertFalse(may_use_layouts(**changed))
+
+    @staticmethod
+    def _load_small(build, files, *, layout, cut=()):
+        """A model that ``build`` makes, loaded from files of these tensors. Those in
+        ``cut`` have a header and nothing after it."""
+        with (
+            tempfile.TemporaryDirectory() as path,
+            published_topology(),
+            loader_mod.envs.SGLANG_ENABLE_DECLARATIVE_WEIGHT_LOADER.override(layout),
+            patch.object(loader_mod, "_initialize_model", lambda *_: build()),
+            patch.object(loader_mod, "_get_quantization_config", return_value=None),
+        ):
+            for name, tensors in files.items():
+                file = os.path.join(path, f"{name}.safetensors")
+                save_file(tensors, file)
+                if name in cut:
+                    data = sum(tensor.nbytes for tensor in tensors.values())
+                    os.truncate(file, os.path.getsize(file) - data)
+            return DefaultModelLoader(LoadConfig()).load_model(
+                model_config=SimpleNamespace(
+                    model_path=path,
+                    revision=None,
+                    dtype=torch.float32,
+                    hf_config=SimpleNamespace(),
+                ),
+                device_config=SimpleNamespace(device="cpu"),
+            )
+
+    def test_a_layout_sees_the_names_that_load_weights_sees(self):
+        """MXFP8 files spell a scale differently. A tensor in two files is refused."""
+
+        class Model(nn.Module):
+            weight_layout = ModelLayout()
+
+            def __init__(self):
+                super().__init__()
+                self.config = SimpleNamespace()
+                self.quant_config = SimpleNamespace(get_name=lambda: "mxfp8")
+                self.proj = nn.Linear(4, 2, bias=False)
+                self.proj.weight_scale_inv = nn.Parameter(torch.zeros(2, 1))
+
+            def load_weights(self, weights):
+                for name, tensor in weights:
+                    self.get_parameter(name).data.copy_(tensor)
+
+        tensors = {
+            "proj.weight": torch.arange(8.0).reshape(2, 4),
+            "proj.weight_scale": torch.tensor([[3.0], [5.0]]),
+        }
+        for layout in (False, True):
+            model = self._load_small(Model, {"a": tensors}, layout=layout)
+            torch.testing.assert_close(
+                model.proj.weight_scale_inv, tensors["proj.weight_scale"]
+            )
+        files = {"a": tensors, "b": {"proj.weight": torch.zeros(2, 4)}}
+        with self.assertRaisesRegex(ValueError, "proj.weight is in .*a.* and .*b"):
+            self._load_small(Model, files, layout=True)
+        # Prefixed MXFP8 sources rename weight_scale after applying the prefix,
+        # and a corrupt shard header is rejected rather than silently skipped.
+        with tempfile.TemporaryDirectory() as path:
+            prefixed = os.path.join(path, "prefixed.safetensors")
+            save_file(
+                {
+                    "weight": tensors["proj.weight"],
+                    "weight_scale": tensors["proj.weight_scale"],
+                },
+                prefixed,
+            )
+            source = DefaultModelLoader.ResolvedSource(
+                source=DefaultModelLoader.Source(path, None, prefix="proj."),
+                hf_folder=path,
+                weight_files=(prefixed,),
+                use_safetensors=True,
+            )
+            headers, _ = loader_mod._read_headers(model=Model(), sources=(source,))
+            self.assertIn("proj.weight_scale_inv", headers)
+            bad = os.path.join(path, "bad.safetensors")
+            with open(bad, "wb"):
+                pass
+            bad_source = DefaultModelLoader.ResolvedSource(
+                source=DefaultModelLoader.Source(path, None),
+                hf_folder=path,
+                weight_files=(bad,),
+                use_safetensors=True,
+            )
+            with self.assertRaisesRegex(ValueError, "Invalid safetensors header"):
+                loader_mod._read_headers(model=Model(), sources=(bad_source,))
+
+    def test_only_the_header_of_a_file_without_needed_tensors_is_read(self):
+        class Model(nn.Module):
+            weight_layout = ModelLayout(ignore=["draft.*"])
+
+            def __init__(self):
+                super().__init__()
+                self.config = SimpleNamespace()
+                self.quant_config = None
+                self.proj = nn.Linear(4, 2, bias=False)
+
+        value = torch.arange(8.0).reshape(2, 4)
+        files = {"a": {"proj.weight": value}, "b": {"draft.proj.weight": value}}
+        model = self._load_small(Model, files, layout=True, cut=("b",))
+        torch.testing.assert_close(model.proj.weight, value)
+
+    def test_a_model_picks_its_layout_from_the_checkpoint(self):
+        """The function sees every name of the files. Returning None loads as before."""
+
+        def pick(config, names):
+            if "old.weight" in names:
+                return None
+            source = "packed" if "packed.weight" in names else config.source
+            return ModelLayout(weights={"proj": source})
+
+        class Model(nn.Module):
+            weight_layout = pick
+
+            def __init__(self):
+                super().__init__()
+                self.config = SimpleNamespace(source="plain")
+                self.quant_config = None
+                self.proj = nn.Linear(4, 2, bias=False)
+
+            def load_weights(self, weights):
+                self.proj.weight.data.copy_(dict(weights)["old.weight"] * 10)
+
+        value = torch.arange(8.0).reshape(2, 4)
+        for name, scale in (("packed", 1), ("plain", 1), ("old", 10)):
+            with self.subTest(name):
+                files = {"a": {f"{name}.weight": value}}
+                model = self._load_small(Model, files, layout=True)
+                torch.testing.assert_close(model.proj.weight, value * scale)
+        with self.assertRaisesRegex(ValueError, "has no plain.weight"):
+            self._load_small(Model, {"a": {"other.weight": value}}, layout=True)
 
 
 def _shard_loaders():

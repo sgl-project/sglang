@@ -67,7 +67,8 @@ class LoadPlan:
             if len(self._problems) > len(listed):
                 listed.append(f"and {len(self._problems) - len(listed)} more")
             raise ValueError(
-                f"The weight layout of {self._name} does not fit this checkpoint.\n  "
+                f"The weight layout of {self._name} does not fit this checkpoint. Unset "
+                "SGLANG_ENABLE_DECLARATIVE_WEIGHT_LOADER to load without it.\n  "
                 + "\n  ".join(listed)
             )
         self._readers: dict[str, list[LoadStep]] = defaultdict(list)
