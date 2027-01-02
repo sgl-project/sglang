@@ -75,6 +75,7 @@ def launch_server(
             launch_callback=launch_callback,
             reserved_socket=reserved_socket,
             reserved_metrics_socket=reserved_metrics_socket,
+            weight_cache_daemon_procs=_weight_cache_daemon_procs,
         )
     finally:
         if reserved_socket is not None:

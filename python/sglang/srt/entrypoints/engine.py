@@ -475,13 +475,15 @@ class Engine(EngineScoreMixin, EngineBase):
 
     @classmethod
     def _stop_subprocesses(cls, scheduler_init_result, watchdog, daemon_procs):
-        # A rank failing a collective while another is killed sends SIGQUIT to
-        # this process; during rollback that notice is expected.
-        restore_sigquit = threading.current_thread() is threading.main_thread()
-        previous_sigquit = signal.getsignal(signal.SIGQUIT) if restore_sigquit else None
-        if restore_sigquit:
-            signal.signal(signal.SIGQUIT, signal.SIG_IGN)
+        # A rank failing a collective sends SIGQUIT and a second Stop sends
+        # SIGINT while rollback is still killing the remaining workers.
+        previous = {}
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGINT, signal.SIGQUIT):
+                previous[sig] = signal.getsignal(sig)
         try:
+            for sig in previous:
+                signal.signal(sig, signal.SIG_IGN)
             if watchdog is not None:
                 watchdog.stop()
             if scheduler_init_result is not None:
@@ -489,8 +491,8 @@ class Engine(EngineScoreMixin, EngineBase):
                     kill_process_tree(pid)
             cls._terminate_weight_cache_daemons(daemon_procs)
         finally:
-            if restore_sigquit:
-                signal.signal(signal.SIGQUIT, previous_sigquit)
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
 
     def generate(
         self,
@@ -959,7 +961,11 @@ class Engine(EngineScoreMixin, EngineBase):
                     f"{timeout}s of SIGTERM; sending SIGKILL."
                 )
                 p.kill()
-                p.join()
+                p.join(timeout=1.0)
+                if p.is_alive():
+                    logger.warning(
+                        f"Weight cache daemon (pid={p.pid}) still alive after SIGKILL."
+                    )
 
     @classmethod
     def _launch_scheduler_processes(

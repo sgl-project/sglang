@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -18,7 +19,7 @@ from sglang.srt.entrypoints.engine import Engine, SchedulerInitResult
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.network import get_free_port
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, run_in_child
 
 register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
@@ -32,6 +33,8 @@ def _sleeper(*args, **kwargs):
 def _scheduler_init_probe(ready_path):
     import types
 
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+
     from sglang.srt.managers import scheduler as scheduler_mod
 
     scheduler_mod.load_plugins = lambda: None
@@ -39,9 +42,7 @@ def _scheduler_init_probe(ready_path):
     scheduler_mod.resolve_spawn_dp_rank = lambda dp_rank: dp_rank
     scheduler_mod.publish = lambda *a, **k: None
     scheduler_mod.configure_scheduler_process = lambda *a, **k: None
-    scheduler_mod.get_observability = lambda: types.SimpleNamespace(
-        enable_trace=False
-    )
+    scheduler_mod.get_observability = lambda: types.SimpleNamespace(enable_trace=False)
     scheduler_mod.install_megakernel_hooks = lambda *a, **k: None
     scheduler_mod.get_foundry_adapter = lambda: types.SimpleNamespace(
         log_init_summary=lambda: None
@@ -101,7 +102,8 @@ def _rank_sigquit_probe(
             break
         time.sleep(0.01)
     psutil.Process().parent().send_signal(signal.SIGQUIT)
-    time.sleep(5)
+    while True:
+        time.sleep(1)
 
 
 class _PopenProc:
@@ -264,10 +266,12 @@ class TestStopRollbackFixes(CustomTestCase):
         self.assertFalse(alive, f"workers survived: {[p.pid for p in alive]}")
 
     def test_scheduler_init_ignores_sigint(self):
-        ctx = multiprocessing.get_context("spawn")
+        ctx = multiprocessing.get_context("fork")
         with tempfile.TemporaryDirectory() as tmp:
             ready_path = os.path.join(tmp, "ready")
-            proc = ctx.Process(target=_scheduler_init_probe, args=(ready_path,))
+            proc = ctx.Process(
+                target=run_in_child, args=(_scheduler_init_probe, ready_path)
+            )
             proc.start()
 
             def cleanup_proc():
@@ -288,7 +292,7 @@ class TestStopRollbackFixes(CustomTestCase):
                 time.sleep(0.05)
             self.assertIsNone(proc.exitcode, "SIGINT killed Scheduler() during init")
 
-    def test_rollback_ignores_rank_sigquit(self):
+    def test_rollback_ignores_sigquit_and_second_sigint(self):
         from sglang.srt.entrypoints import engine as engine_mod
         from sglang.srt.server_args import PortArgs
 
@@ -305,16 +309,28 @@ class TestStopRollbackFixes(CustomTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             pids = []
             sigquits = []
-            previous = signal.getsignal(signal.SIGQUIT)
-            signal.signal(signal.SIGQUIT, lambda signum, frame: sigquits.append(signum))
+            during = []
+            previous_int = signal.getsignal(signal.SIGINT)
+            previous_quit = signal.getsignal(signal.SIGQUIT)
+            sigquit_handler = lambda signum, frame: sigquits.append(signum)
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            signal.signal(signal.SIGQUIT, sigquit_handler)
             real_kill = engine_mod.kill_process_tree
             kill_calls = []
 
             def slow_kill(pid, *args, **kwargs):
                 kill_calls.append(pid)
+                during.append(
+                    (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGQUIT))
+                )
                 result = real_kill(pid, *args, **kwargs)
                 if len(kill_calls) == 1:
+                    timer = threading.Timer(
+                        0.2, os.kill, args=(os.getpid(), signal.SIGINT)
+                    )
+                    timer.start()
                     time.sleep(0.5)
+                    timer.join()
                 return result
 
             def init_tokenizer(*args):
@@ -378,13 +394,48 @@ class TestStopRollbackFixes(CustomTestCase):
                             run_detokenizer_process_func=_sleeper,
                         )
             finally:
-                signal.signal(signal.SIGQUIT, previous)
+                restored_int = signal.getsignal(signal.SIGINT)
+                restored_quit = signal.getsignal(signal.SIGQUIT)
+                signal.signal(signal.SIGINT, previous_int)
+                signal.signal(signal.SIGQUIT, previous_quit)
                 self.addCleanup(_kill, pids)
                 self._assert_dead(pids)
             self.assertEqual(sigquits, [])
+            self.assertEqual(restored_int, signal.default_int_handler)
+            self.assertIs(restored_quit, sigquit_handler)
+            self.assertEqual(during[0], (signal.SIG_IGN, signal.SIG_IGN))
+
+    def test_stop_subprocesses_restores_handlers_on_error(self):
+        from sglang.srt.entrypoints import engine as engine_mod
+
+        previous_int = signal.getsignal(signal.SIGINT)
+        previous_quit = signal.getsignal(signal.SIGQUIT)
+        sentinel_int = lambda signum, frame: None
+        sentinel_quit = lambda signum, frame: None
+        signal.signal(signal.SIGINT, sentinel_int)
+        signal.signal(signal.SIGQUIT, sentinel_quit)
+        try:
+            init = types.SimpleNamespace(all_child_pids=[123])
+            observed = {}
+
+            def fail(pid):
+                observed["int"] = signal.getsignal(signal.SIGINT)
+                observed["quit"] = signal.getsignal(signal.SIGQUIT)
+                raise RuntimeError("stuck")
+
+            with patch.object(engine_mod, "kill_process_tree", fail):
+                with self.assertRaises(RuntimeError):
+                    Engine._stop_subprocesses(init, None, None)
+            self.assertEqual(observed, {"int": signal.SIG_IGN, "quit": signal.SIG_IGN})
+            self.assertIs(signal.getsignal(signal.SIGINT), sentinel_int)
+            self.assertIs(signal.getsignal(signal.SIGQUIT), sentinel_quit)
+        finally:
+            signal.signal(signal.SIGINT, previous_int)
+            signal.signal(signal.SIGQUIT, previous_quit)
 
     def test_multi_tokenizer_daemon_stops_before_sweep(self):
-        from sglang.srt.entrypoints import engine as engine_mod, http_server
+        from sglang.srt.entrypoints import engine as engine_mod
+        from sglang.srt.entrypoints import http_server
 
         with tempfile.TemporaryDirectory() as tmp:
             socket_path = os.path.join(tmp, "daemon.sock")
