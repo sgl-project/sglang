@@ -44,7 +44,7 @@ This document provides a list of commonly used environment variables and aims to
     </tr>
     <tr>
       <td><code>SGLANG_NPU_USE_MULTI_STREAM</code></td>
-      <td>Enables dual-stream computation of shared experts <br/> and routing experts in DeepSeek models.<br/> Enables dual-stream computation in DeepSeek DSA Indexer.</td>
+      <td>Enables dual-stream computation of shared experts <br/> and routing experts in DeepSeek models.<br/> Enables dual-stream computation in DeepSeek DSA Indexer.<br/> On Ascend 950, setting this to <code>1</code> also lets eligible decode or idle batches overlap the DSA indexer with MLA projections. This overlap requires an auxiliary stream and both the MLA layer and its indexer to run without RoPE.</td>
       <td><code>false</code></td>
     </tr>
     <tr>
