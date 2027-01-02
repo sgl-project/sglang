@@ -13,6 +13,7 @@ from sglang.kernels.ops.attention.verify_mla import (
     VerifyMLA,
     _active_splits,
 )
+from sglang.kernels.ops.attention.verify_splitkv import _AMD_LAUNCH_KWARGS
 
 _BLOCK_CONFIG = {
     # M3.1 DSpark draft, 16 q heads per KV head; measured on gfx950 at bs 8 / 32
@@ -171,6 +172,11 @@ class WindowedVerifyMLA(VerifyMLA):
 
     # measured on gfx950 for the M3.1 draft window
     prefix_num_stages = 2
+    # At 4 waves per EU, LLVM aborts compiling this tile for K/V buffers past 2 GiB on
+    # gfx950 (iota_range "Begin must be less or equal to End").
+    prefix_launch_kwargs = (
+        {**_AMD_LAUNCH_KWARGS, "waves_per_eu": 2} if _AMD_LAUNCH_KWARGS else {}
+    )
 
     @staticmethod
     def block_config(head_dim):

@@ -401,6 +401,7 @@ def _verify_mla_combine_stage2(
 class VerifyMLA:
     block_config = staticmethod(block_config)
     prefix_num_stages = 1
+    prefix_launch_kwargs = _AMD_LAUNCH_KWARGS
 
     def __init__(
         self,
@@ -517,7 +518,7 @@ class VerifyMLA:
             SLIDING_WINDOW_SIZE=sliding_window_size,
             num_warps=self.num_warps,
             num_stages=self.prefix_num_stages,
-            **_AMD_LAUNCH_KWARGS,
+            **self.prefix_launch_kwargs,
         )
 
     def _run_combine_kernel(
