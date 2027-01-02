@@ -2,6 +2,8 @@
 
 import socket
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 from transformers import Gemma4Config, Gemma4TextConfig, Gemma4VisionConfig
@@ -12,8 +14,14 @@ from sglang.srt.distributed.parallel_state import (
     init_distributed_environment,
     initialize_model_parallel,
 )
+from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 from sglang.srt.layers.dp_attention import initialize_dp_attention
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.models import gemma4_mm
 from sglang.srt.models.gemma4_mm import Gemma4ForConditionalGeneration
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import SpawnRanks, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -103,6 +111,39 @@ class TestGemma4LanguageModelOnly(CustomTestCase):
         self.assertEqual(
             lm_only, {n for n in full if not n.startswith(VISION_PREFIXES)}
         )
+
+    def test_video_frames_have_separate_sliding_attention_masks(self):
+        """Video tokens see later tokens in their own frame, never in the next."""
+        config = build_config(language_model_only=False)
+        config.text_config.use_bidirectional_attention = "vision"
+        with torch.device("cuda"):
+            model = Gemma4ForConditionalGeneration(config)
+
+        ids = torch.arange(9)
+        video = MultimodalDataItem(modality=Modality.VIDEO, offsets=[(1, 2), (4, 5)])
+        audio = MultimodalDataItem(modality=Modality.AUDIO, offsets=[(7, 8)])
+        batch = ForwardBatch(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=1,
+            input_ids=ids,
+            req_pool_indices=torch.tensor([0]),
+            seq_lens=torch.tensor([9]),
+            out_cache_loc=ids,
+            seq_lens_sum=9,
+            extend_seq_lens=torch.tensor([9]),
+            extend_prefix_lens=torch.tensor([0]),
+            mm_inputs=[MultimodalInputs(mm_items=[video, audio])],
+        )
+        metadata = SimpleNamespace(custom_mask=None)
+        backend = Mock(spec=TritonAttnBackend, forward_metadata=metadata)
+        with patch.object(gemma4_mm, "get_attn_backend") as get_backend:
+            get_backend.return_value.resolve.return_value = backend
+            model.prepare_attn_masks(batch, ids, torch.bool)
+
+        expected = torch.ones((9, 9), dtype=torch.bool).tril()
+        expected[1, 2] = expected[4, 5] = True
+        torch.testing.assert_close(metadata.custom_mask.view(9, 9), expected)
+        self.assertTrue(metadata.custom_mask_sliding_layers_only)
 
 
 if __name__ == "__main__":
