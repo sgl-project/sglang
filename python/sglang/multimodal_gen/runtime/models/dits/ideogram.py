@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from sglang.kernels.ops.diffusion import (
     FUSED_GATE_RMSNORM,
     BitExactFusionGate,
+    can_use_silu_mul_bitexact_npu,
     fused_rmsnorm_scale,
     fused_rmsnorm_tanh_residual,
     fused_rope_rotate_half_bitexact,
@@ -75,6 +76,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 from sglang.srt.utils import is_device_stream_capturing
 
 _is_cuda = current_platform.is_cuda()
+_is_npu = current_platform.is_npu()
 
 logger = init_logger(__name__)
 
@@ -121,7 +123,9 @@ def _ideogram_rope(
 
 def _ideogram_swiglu(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """``silu(a) * b`` in one kernel, bit-exact vs the eager pair."""
-    if _is_cuda and a.is_cuda and a.dtype is torch.bfloat16:
+    if (_is_cuda and a.is_cuda and a.dtype is torch.bfloat16) or (
+        _is_npu and a.device.type == "npu" and can_use_silu_mul_bitexact_npu(a, b)
+    ):
         return _IDEOGRAM_SWIGLU.run(
             lambda: fused_silu_mul_bitexact(a, b),
             lambda: F.silu(a) * b,

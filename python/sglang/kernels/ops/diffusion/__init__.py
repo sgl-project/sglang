@@ -267,6 +267,8 @@ _EXPORTS: dict[str, str] = {
     "try_sana_context_scale": "attention.sana_context_triton",
     "sana_wm_spatial_glu": "sglang.kernels.kda_kernels.sana_wm_spatial_glu",
     "fused_depthwise_conv3x3_bias_glu": "sglang.kernels.kda_kernels.sana_depthwise_glu_triton",
+    "can_use_packed_silu_mul_bitexact_npu": "activation.silu_mul_bitexact",
+    "can_use_silu_mul_bitexact_npu": "activation.silu_mul_bitexact",
     "fused_packed_silu_mul_bitexact": "activation.silu_mul_bitexact",
     "fused_silu_mul_bitexact": "activation.silu_mul_bitexact",
     "fused_silu_temporal_pad": "sglang.kernels.kda_kernels.silu_temporal_pad",
@@ -671,7 +673,12 @@ _register("fused_complex_rope", KernelBackend.TRITON, op="complex_rope")
 _register("hunyuan_qkv_rope_pack", KernelBackend.TRITON)
 _register("cosmos3_lidar_qknorm_rope_pad", KernelBackend.TRITON)
 _register("joint_qkv_cat", KernelBackend.TRITON)
-_register("fused_silu_mul_bitexact", KernelBackend.TRITON, op="silu_mul")
+_register(
+    "fused_silu_mul_bitexact",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY | {CapabilityRequirement.NPU},
+    op="silu_mul",
+)
 _register("fused_silu_temporal_pad", KernelBackend.KDA, op="silu_temporal_pad")
 _register("sana_wm_bidirectional_short_conv", KernelBackend.KDA, spec.CUDA_SM10X)
 _register(
