@@ -51,7 +51,7 @@ class NPUPlatformBase(Platform):
 
     @classmethod
     def is_full_nvlink(cls, physical_device_ids: list[int]) -> bool:
-        logger.exception(
+        logger.warning(
             "NVLink detection not possible, as context support was"
             " not found. Assuming no NVLink available."
         )

@@ -337,7 +337,7 @@ def ulysses_input_qkv(q, k, v, info: ParallelInfo):
     if info.sp_size == 1:
         return q, k, v
     # The packed inference exchange has no backward implementation.
-    if info.sp_size == 2 and info.tp_size == 1 and not torch.is_grad_enabled():
+    if info.sp_size >= 2 and info.tp_size == 1 and not torch.is_grad_enabled():
         return _usp_input_all_to_all_qkv(q, k, v)
     return tuple(ulysses_all_to_all(x, info, 2, 1) for x in (q, k, v))
 

@@ -16,6 +16,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
+import io
 import os
 import shutil
 import tempfile
@@ -158,6 +159,41 @@ class TestShardedEviction(HiCacheFileLRUTestBase):
         ):
             HiCacheFile(config, file_path=self.tmpdir)
         scan.assert_not_called()
+
+
+class TestUnlinkFailure(HiCacheFileLRUTestBase):
+    def test_failed_unlink_does_not_block_other_victims(self):
+        b = self.make_backend(max_size="128", eviction_ratio=1.0)
+        self.assertTrue(b.set("blocked", _t(64, 1)))
+        self.assertTrue(b.set("victim", _t(64, 2)))
+        blocked_path = os.path.join(
+            b.file_path, f"{b._get_suffixed_key('blocked')}.bin"
+        )
+        real_remove = os.remove
+
+        def remove(path):
+            if path == blocked_path:
+                raise PermissionError(path)
+            real_remove(path)
+
+        with mock.patch("os.remove", side_effect=remove):
+            self.assertTrue(b.set("new", _t(64, 3)))
+        self.assertTrue(b.exists("blocked"))
+        self.assertFalse(b.exists("victim"))
+        self.assertTrue(torch.equal(b.get("new", _t(64)), _t(64, 3)))
+        self.assertEqual(b._evictor._total_bytes, 128)
+
+    def test_unlink_failures_are_bounded_and_keep_bytes_charged(self):
+        b = self.make_backend(max_size="128", eviction_ratio=1.0)
+        for i in range(16):
+            self.assertTrue(b.set(f"k{i}", _t(8)))
+        with mock.patch("os.remove", side_effect=PermissionError) as remove:
+            self.assertFalse(b.set("new", _t(8)))
+        self.assertLess(remove.call_count, 16)
+        self.assertEqual(b._evictor._total_bytes, 128)
+        # The next write evicts normally once unlink works again.
+        self.assertTrue(b.set("new", _t(8)))
+        self.assertEqual(b._evictor._total_bytes, 128)
 
 
 class TestCapBasedEviction(HiCacheFileLRUTestBase):
@@ -802,6 +838,29 @@ class TestUncachedBatchExists(HiCacheFileLRUTestBase):
             os.remove(os.path.join(b.file_path, f"{b._get_component_key('k1')}.bin"))
             self.assertEqual(b.batch_exists_v2(keys).kv_hit_pages, 0)
             self.assertEqual(b.batch_exists_v2([]).kv_hit_pages, 0)
+
+    def test_get_fills_non_contiguous_target(self):
+        b = self.make_backend()
+        src = torch.arange(64, dtype=torch.bfloat16).reshape(8, 8)
+        self.assertTrue(b.set("k", src))
+        target = torch.zeros((8, 16), dtype=torch.bfloat16)[:, ::2]
+        self.assertIs(b.get("k", target), target)
+        self.assertTrue(torch.equal(target, src))
+
+    def test_get_continues_after_short_reads(self):
+        class ShortReader(io.FileIO):
+            def readinto(self, buf):
+                return super().readinto(memoryview(buf)[:17])
+
+        b = self.make_backend()
+        src = torch.arange(64, dtype=torch.uint8)
+        self.assertTrue(b.set("k", src))
+        target = torch.zeros_like(src)
+        with mock.patch(
+            "builtins.open", side_effect=lambda p, *a, **kw: ShortReader(p)
+        ):
+            self.assertIs(b.get("k", target), target)
+        self.assertTrue(torch.equal(target, src))
 
 
 if __name__ == "__main__":

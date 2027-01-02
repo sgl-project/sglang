@@ -7,6 +7,7 @@ import unittest
 
 import torch
 
+from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported
 from sglang.test.ci.ci_register import register_amd_ci
 
 PAGE, TOPK = 64, 2048
@@ -15,6 +16,8 @@ PAGE, TOPK = 64, 2048
 def _skip_reason():
     if not torch.cuda.is_available() or torch.version.hip is None:
         return "ROCm GPU required"
+    if not (is_gfx942_supported() or is_gfx95_supported()):
+        return "the collector hard-codes wave64; _use_triton_topk skips other GPUs"
     try:
         from sglang.kernels.ops.attention.dsa import triton_topk_transform  # noqa: F401
     except ImportError as exc:  # pragma: no cover - build-environment dependent

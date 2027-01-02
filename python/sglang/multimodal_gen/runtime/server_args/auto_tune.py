@@ -33,6 +33,9 @@ from sglang.multimodal_gen.runtime.loader.utils import (
     dit_parameter_count,
 )
 from sglang.multimodal_gen.runtime.loader.weights.overlay import resolve_model_overlay
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
+    physical_host_memory_available_bytes,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
     LAYERWISE_OFFLOAD_ALL_COMPONENTS,
     LAYERWISE_OFFLOAD_DIT_GROUP,
@@ -67,6 +70,10 @@ AUTO_DIT_MAX_DEVICE_FRACTION = 0.8
 AUTO_RESIDENT_VAE_MAX_DEVICE_FRACTION = 0.15
 # auto keeps every component resident once the least-free GPU holds all weights this many times
 AUTO_ALL_RESIDENT_WEIGHT_MULTIPLE = 2
+# Unified-memory shared pool (GB10, Jetson) keeps every component resident when
+# available memory covers weights with 25% proportional slack and >= 12 GiB headroom.
+SHARED_POOL_ALL_RESIDENT_WEIGHT_MULTIPLE = 1.25
+SHARED_POOL_ALL_RESIDENT_MIN_HEADROOM_GB = 12.0
 # Minimum runtime activation headroom required before speed mode keeps every component resident.
 SPEED_IMAGE_MIN_ACTIVATION_HEADROOM_GB = 6.0
 SPEED_IMAGE_ACTIVATION_HEADROOM_FRACTION = 0.18
@@ -172,11 +179,7 @@ def _common_auto_residency_args_skip_reason(server_args: ServerArgs) -> str | No
 
 def auto_residency_args_skip_reason(server_args: ServerArgs) -> str | None:
     """Return why args cannot use warmup-calibrated residency."""
-    reason = _common_auto_residency_args_skip_reason(server_args)
-    if reason is not None:
-        return reason
-    # nothing applies calibrated placements yet, so warmup skips the probe and step floor
-    return "residency planner not available"
+    return _common_auto_residency_args_skip_reason(server_args)
 
 
 def runtime_residency_args_skip_reason(server_args: ServerArgs) -> str | None:
@@ -1428,20 +1431,22 @@ class ServerArgsAutoTuner:
     def _fits_all_components_resident(self) -> bool | None:
         """Memory-rich tier: the least-free GPU holds every weight twice over in
         auto; in speed the smallest GPU can allocate, once, the weights main's
-        speed keeps resident. None when the weights cannot be sized.
+        speed keeps resident. Unified-memory shared pools size both auto and
+        speed against available shared memory with shared-pool headroom. None
+        when the weights cannot be sized.
 
         Sized from checkpoint headers, so overrides, quantization and weights we
         cannot size keep the per-model policy; one request's activations are
-        assumed, so batching and shared host/device pools are excluded too.
-        Components the pipeline config says it does not load are left out.
+        assumed, so batching is excluded too. Components the pipeline config
+        says it does not load are left out.
         """
         args = self.server_args
         speed = args.performance_mode == "speed"
+        shared_memory_pool = current_platform.device_shares_host_memory()
         if (
             args.performance_mode not in ("auto", "speed")
             or current_platform.is_cpu()
             or current_platform.is_mps()
-            or current_platform.device_shares_host_memory()
             or args.batching_max_size > 1
             or not self._quantization_bounded_by_checkpoint_sizes(speed=speed)
             or args.transformer_weights_path is not None
@@ -1463,11 +1468,11 @@ class ServerArgsAutoTuner:
         sizes = self._get_checkpoint_component_sizes()
         if sizes is None:
             return None
-        # speed reads a property of the cards, so the same cards always place
-        # the same way whatever else runs on them
+        # Discrete speed reads card capacity; shared-pool OS and host processes
+        # share the same pool, so both modes size against available shared RAM.
         available_gb = (
             self._get_min_device_capacity_gb()
-            if speed
+            if speed and not shared_memory_pool
             else self._get_min_available_device_memory_gb()
         )
         if available_gb is None:
@@ -1490,6 +1495,29 @@ class ServerArgsAutoTuner:
                 - resident_dit_count
                 * args.pipeline_config.auto_resident_weight_savings_gb(args),
             )
+        if shared_memory_pool:
+            required_gb = max(
+                SHARED_POOL_ALL_RESIDENT_WEIGHT_MULTIPLE * weight_gb,
+                weight_gb + SHARED_POOL_ALL_RESIDENT_MIN_HEADROOM_GB,
+            )
+            fits = available_gb >= required_gb
+            if fits or speed:
+                logger.info(
+                    "%s memory policy for %s (shared pool): %.1f GiB of "
+                    "weights per GPU needs %.1f GiB against %.1f GiB "
+                    "available, so %s.",
+                    "Speed" if speed else "Auto",
+                    args.pipeline_config.__class__.__name__,
+                    weight_gb,
+                    required_gb,
+                    available_gb,
+                    (
+                        "every component without an explicit placement stays resident"
+                        if fits
+                        else "components are placed as performance_mode=auto places them"
+                    ),
+                )
+            return fits
         if speed:
             dual_expert_can_swap = (
                 args.pipeline_config.boundary_ratio is not None
@@ -1794,10 +1822,19 @@ class ServerArgsAutoTuner:
 
         # Multi-GPU defaults are limited by the least-free selected GPU. A CUDA
         # context created here would stay on every GPU for the server's life.
-        return min(
+        available_gb = min(
             current_platform.get_available_gpu_memory_without_context(device_id)
             for device_id in self._local_device_ids()
         )
+        if current_platform.device_shares_host_memory():
+            # Integrated GPUs read host psutil.virtual_memory().available, which
+            # ignores container cgroup caps; bound startup sizing and fallback
+            # placement by the cgroup-aware host reading.
+            available_gb = min(
+                available_gb,
+                physical_host_memory_available_bytes() / BYTES_PER_GB,
+            )
+        return available_gb
 
     def _get_min_device_capacity_gb(self) -> float | None:
         if current_platform.is_cpu():
