@@ -42,6 +42,7 @@ def main(args):
     num_questions = args.num_questions
     num_shots = args.num_shots
     few_shot_examples = get_few_shot_examples(lines, num_shots)
+    lines = lines[num_shots:]
 
     questions = []
     choices = []
@@ -50,6 +51,8 @@ def main(args):
         questions.append(get_one_example(lines, i, False))
         choices.append(lines[i]["endings"])
         labels.append(lines[i]["label"])
+    if not questions:
+        raise ValueError("No evaluation questions remain after few-shot selection")
     arguments = [{"question": q, "choices": c} for q, c in zip(questions, choices)]
 
     #####################################
@@ -91,9 +94,9 @@ def main(args):
             "num_gpus": 1,
             "latency": round(latency, 3),
             "accuracy": round(acc, 3),
-            "num_requests": args.num_questions,
+            "num_requests": len(questions),
             "other": {
-                "num_questions": args.num_questions,
+                "num_questions": len(questions),
                 "parallel": args.parallel,
             },
         }
