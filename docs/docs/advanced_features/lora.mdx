@@ -407,6 +407,8 @@ SGLang supports two LoRA backends that you can choose from using the `--lora-bac
 
 The `csgmv` backend was recently introduced to improve performance especially at high-concurrency scenarios. Our benchmark shows that it achieves 20% to 80% latency improvements over the basic triton backend.
 
+The CPU engine uses the `torch_native` backend and selects it by default. LoRA on MoE experts, on the `kv_b_proj` of DeepSeek MLA, and together with CPU graphs is not supported on CPU yet.
+
 
 
 ```python Example
