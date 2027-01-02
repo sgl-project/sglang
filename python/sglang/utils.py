@@ -18,7 +18,6 @@ from typing import Any, Optional, Union
 
 import numpy as np
 import pybase64
-import requests
 from tqdm import tqdm
 
 from sglang.srt.environ import envs
@@ -159,6 +158,8 @@ def http_request(
         headers["Authorization"] = f"Bearer {api_key}"
 
     if stream:
+        import requests
+
         return requests.post(
             url, json=json, stream=True, headers=headers, verify=verify
         )
@@ -286,6 +287,8 @@ def download_and_cache_file(url: str, filename: Optional[str] = None):
     # Check if the cache file already exists
     if os.path.exists(filename):
         return filename
+
+    import requests
 
     print(f"Downloading from {url} to {filename}")
 
@@ -450,6 +453,8 @@ def wait_for_http_ready(
     request_timeout: int = 5,
 ) -> None:
     """Wait for an HTTP endpoint to return status 200."""
+    import requests
+
     start_time = time.perf_counter()
     while True:
         _raise_if_process_exited(process)
