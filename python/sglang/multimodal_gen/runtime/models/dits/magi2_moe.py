@@ -1086,8 +1086,31 @@ class Magi2MultiHeadExperts(nn.Module):
 
     def _unfused(self, tokens, ids, weights):
         """Preserve the base model's rounding through each expert and the reduction."""
+        from sglang.kernels.ops.diffusion.common.platform import is_cuda_cap
+
+        fuse_pointwise = (
+            tokens.is_cuda
+            and tokens.dtype == torch.bfloat16
+            and weights.dtype == torch.float32
+            and self.head_dim == 512
+            and ids.size(1) == 8
+            and not torch.is_autocast_enabled("cuda")
+            and not torch.is_grad_enabled()
+            and request_allows("lossless")
+            and is_cuda_cap(12, 0, tokens.device)
+        )
+        if fuse_pointwise:
+            from sglang.kernels.ops.diffusion import (
+                magi2_moe_combine,
+                magi2_swiglu7_split,
+            )
+
         n = self.num_heads
-        out = torch.zeros_like(tokens, dtype=torch.float32).view(-1, n, self.head_dim)
+        out = (
+            torch.empty_like(tokens, memory_format=torch.contiguous_format)
+            if fuse_pointwise
+            else torch.zeros_like(tokens, dtype=torch.float32)
+        ).view(-1, n, self.head_dim)
         for head in range(n):
             offset = head * self.num_experts_per_head
             local = ids[head::n].flatten() - offset
@@ -1103,21 +1126,32 @@ class Magi2MultiHeadExperts(nn.Module):
                     continue
                 part = slice(start, start + count)
                 w = w13[expert]
-                gate = F.linear(inputs[part], w[::2]).float().clamp(max=SWIGLU7_LIMIT)
-                up = (
-                    F.linear(inputs[part], w[1::2])
-                    .float()
-                    .clamp(-SWIGLU7_LIMIT, SWIGLU7_LIMIT)
-                )
-                activation = gate * torch.sigmoid(SWIGLU7_ALPHA * gate) * (up + 1)
-                values[part] = F.linear(activation.to(tokens.dtype), w2[expert])
+                gate = F.linear(inputs[part], w[::2])
+                up = F.linear(inputs[part], w[1::2])
+                if fuse_pointwise:
+                    activation = magi2_swiglu7_split(
+                        gate, up, alpha=SWIGLU7_ALPHA, limit=SWIGLU7_LIMIT
+                    )
+                else:
+                    gate = gate.float().clamp(max=SWIGLU7_LIMIT)
+                    up = up.float().clamp(-SWIGLU7_LIMIT, SWIGLU7_LIMIT)
+                    activation = (
+                        gate * torch.sigmoid(SWIGLU7_ALPHA * gate) * (up + 1)
+                    ).to(tokens.dtype)
+                values[part] = F.linear(activation, w2[expert])
                 start += count
             probs = weights[head::n].flatten()[order]
             # Invert the expert-major permutation. Sorting each token's positions
             # gives expert ID order without competing CUDA index_add_ updates.
             positions = torch.empty_like(order)
             positions[order] = torch.arange(order.numel(), device=order.device)
-            for choice in positions.view(-1, ids.size(1)).sort(dim=1).values.T:
+            choices = positions.view(-1, ids.size(1)).sort(dim=1).values
+            if fuse_pointwise:
+                magi2_moe_combine(
+                    values, choices, probs[choices], out[:, head], base=True
+                )
+                continue
+            for choice in choices.T:
                 out[:, head].add_(
                     values.index_select(0, choice).float()
                     * probs.index_select(0, choice)[:, None]

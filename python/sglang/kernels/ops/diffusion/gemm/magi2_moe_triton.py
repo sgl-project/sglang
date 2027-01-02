@@ -58,6 +58,43 @@ def _combine_kernel(
     )
 
 
+def magi2_moe_combine(y, pos, weights, out, *, base: bool):
+    """Reduce expert rows in route order, writing only the live rows of out."""
+    rows, width = weights.size(0), y.size(1)
+    if (
+        not y.is_contiguous()
+        or pos.numel() != weights.numel()
+        or not pos.is_contiguous()
+    ):
+        raise ValueError(
+            "Expected contiguous expert rows and one contiguous position per weight"
+        )
+    if (
+        out.size(0) < rows
+        or out.size(1) < width
+        or out.stride(1) != 1
+        or out.stride(0) < width
+    ):
+        raise ValueError(
+            "MAGI-2 combine needs a contiguous last dimension covering the live output"
+        )
+    if rows == 0:
+        return out
+    _combine_kernel[(rows,)](
+        y,
+        pos,
+        weights.float().contiguous(),
+        out,
+        out.stride(0),
+        D=width,
+        BLOCK_D=triton.next_power_of_2(width),
+        TOP_K=weights.size(1),
+        enable_fp_fusion=not base,
+        num_warps=1 if base else 4,
+    )
+    return out
+
+
 def _alloc(size, alignment, stream):
     return torch.empty(size, device="cuda", dtype=torch.int8)
 
@@ -2317,21 +2354,7 @@ def magi2_moe_bf16_ranked(
         del h
     if out is None:
         out = torch.empty_like(tokens, memory_format=torch.contiguous_format)
-    elif out.stride(1) != 1:
-        raise ValueError("MAGI-2 combine output must be contiguous along the last dim")
-    _combine_kernel[(len(tokens),)](
-        y,
-        pos,
-        topk_weights.float().contiguous(),
-        out,
-        out.stride(0),
-        D=tokens.size(1),
-        BLOCK_D=triton.next_power_of_2(tokens.size(1)),
-        TOP_K=topk_weights.size(1),
-        enable_fp_fusion=not base,
-        num_warps=1 if base else 4,
-    )
-    return out
+    return magi2_moe_combine(y, pos, topk_weights, out, base=base)
 
 
 def _ranked_permute(

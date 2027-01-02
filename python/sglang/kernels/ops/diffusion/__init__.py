@@ -275,6 +275,7 @@ _EXPORTS: dict[str, str] = {
     "fused_snake_bitexact": "activation.snake_bitexact",
     "magi2_swiglu7_contiguous": "activation.magi2_swiglu7_triton",
     "magi2_swiglu7_contiguous_fp8": "activation.magi2_swiglu7_triton",
+    "magi2_swiglu7_split": "activation.magi2_swiglu7_triton",
     # Diffusion attention kernels
     "cam_scan_bidi_chunkwise": "attention.sana_wm_gdn_chunkwise_triton",
     "sana_wm_bidirectional_short_conv": "sglang.kernels.kda_kernels.sana_wm_temporal_k",
@@ -318,6 +319,7 @@ _EXPORTS: dict[str, str] = {
     "magi2_prepare_gfx950_mxfp4_weights": "gemm.magi2_moe_gfx950",
     "magi2_preshuffle_gfx950_fp8_weights": "gemm.magi2_moe_gfx950",
     "magi2_moe_bf16_ranked": "gemm.magi2_moe_triton",
+    "magi2_moe_combine": "gemm.magi2_moe_triton",
     "magi2_moe_fp8_ranked": "gemm.magi2_moe_triton",
     "quantize_magi2_experts_nvfp4": "gemm.magi2_moe_fp4_blackwell",
     "magi2_moe_sm103_fp8_ranked": "gemm.magi2_moe_triton",
@@ -745,6 +747,8 @@ for _symbol in (
     "magi2_qkv_norm_rope_perm",
     "magi2_swiglu7_contiguous",
     "magi2_swiglu7_contiguous_fp8",
+    "magi2_swiglu7_split",
+    "magi2_moe_combine",
     "magi2_moe_unpack_scatter_head_major_fp8",
 ):
     _register(_symbol, KernelBackend.TRITON, spec.CUDA_OR_HIP)
