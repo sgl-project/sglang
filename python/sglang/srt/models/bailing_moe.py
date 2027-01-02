@@ -139,6 +139,18 @@ class BailingMoEMLP(nn.Module):
         return hidden_states
 
 
+class BailingMoEGate(RouterGate):
+    def __init__(self, config, params_dtype=None, prefix: str = ""):
+        super().__init__(
+            config.hidden_size, config.num_experts, params_dtype=params_dtype
+        )
+        self.expert_bias = (
+            nn.Parameter(torch.empty(config.num_experts, dtype=torch.float32))
+            if getattr(config, "moe_router_enable_expert_bias", False)
+            else None
+        )
+
+
 class BailingMoESparseMoeBlock(nn.Module):
     def __init__(
         self,
@@ -195,14 +207,9 @@ class BailingMoESparseMoeBlock(nn.Module):
 
         self.num_experts = config.num_experts + get_exec().moe.ep_num_redundant_experts
 
-        has_expert_bias = bool(getattr(config, "moe_router_enable_expert_bias", False))
-        self.gate = RouterGate(
-            hidden_size=config.hidden_size,
-            num_experts=config.num_experts,
-            fp32_compute=False,
+        self.gate = BailingMoEGate(
+            config=config,
             params_dtype=self.router_dtype,
-            has_correction_bias=has_expert_bias,
-            correction_bias_name="expert_bias",
             prefix=add_prefix("gate", prefix),
         )
         self.correction_bias = (
@@ -214,22 +221,14 @@ class BailingMoESparseMoeBlock(nn.Module):
         self.image_correction_bias = None
         self.audio_correction_bias = None
         if self.multi_gate:
-            self.image_gate = RouterGate(
-                hidden_size=config.hidden_size,
-                num_experts=config.num_experts,
-                fp32_compute=False,
+            self.image_gate = BailingMoEGate(
+                config=config,
                 params_dtype=self.router_dtype,
-                has_correction_bias=has_expert_bias,
-                correction_bias_name="expert_bias",
                 prefix=add_prefix("image_gate", prefix),
             )
-            self.audio_gate = RouterGate(
-                hidden_size=config.hidden_size,
-                num_experts=config.num_experts,
-                fp32_compute=False,
+            self.audio_gate = BailingMoEGate(
+                config=config,
                 params_dtype=self.router_dtype,
-                has_correction_bias=has_expert_bias,
-                correction_bias_name="expert_bias",
                 prefix=add_prefix("audio_gate", prefix),
             )
             self.image_correction_bias = (

@@ -40,6 +40,11 @@ import triton.language as tl
 
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.ops.moe.dsv4 import mask_topk_ids
+from sglang.kernels.ops.moe.fill_padded_rows import (
+    _can_fuse_padded_region,
+    _fill_dp_pad_rows,
+    _fill_padded_rows,
+)
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
@@ -340,9 +345,6 @@ class TopKConfig:
     _correction_bias_dtype_cache: Optional[torch.Tensor] = field(
         default=None, init=False, repr=False, compare=False
     )
-    _correction_bias_cache_key: Optional[Tuple] = field(
-        default=None, init=False, repr=False, compare=False
-    )
     _sigmoid_pad_mask_eligible: bool = field(
         default=False, init=False, repr=False, compare=False
     )
@@ -366,19 +368,13 @@ class TopKConfig:
         if correction_bias is None or correction_bias.dtype == dtype:
             return correction_bias
 
-        # Weight loaders update parameters in place. Including the version in
-        # the key prevents an early access from retaining pre-load contents.
-        cache_key = (
-            correction_bias.data_ptr(),
-            correction_bias._version,
-            correction_bias.device,
-            correction_bias.dtype,
-            dtype,
-        )
-        if self._correction_bias_cache_key != cache_key:
-            self._correction_bias_dtype_cache = correction_bias.to(dtype=dtype)
-            self._correction_bias_cache_key = cache_key
-        return self._correction_bias_dtype_cache
+        # Direct weight updates bypass the version counter. Capture the copy
+        # itself so graph replay also reads the current bias.
+        buf = self._correction_bias_dtype_cache
+        if buf is None or buf.dtype != dtype or buf.device != correction_bias.device:
+            buf = torch.empty_like(correction_bias, dtype=dtype)
+            self._correction_bias_dtype_cache = buf
+        return buf.copy_(correction_bias.detach())
 
 
 # -------------------------------- TopKOutput ---------------------------------------
@@ -1975,13 +1971,6 @@ def biased_grouped_topk_impl(
     topk_weights, topk_ids = topk_weights.to(torch.float32), topk_ids.to(torch.int32)
 
     return topk_weights, topk_ids
-
-
-from sglang.kernels.ops.moe.fill_padded_rows import (
-    _can_fuse_padded_region,
-    _fill_dp_pad_rows,
-    _fill_padded_rows,
-)
 
 
 def is_power_of_two(n):

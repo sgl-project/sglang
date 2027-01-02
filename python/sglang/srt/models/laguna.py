@@ -135,11 +135,11 @@ class LagunaMoE(nn.Module):
         self.gate = RouterGate(
             hidden_size=config.hidden_size,
             num_experts=config.num_experts,
-            has_correction_bias=True,
-            zero_init_correction_bias=True,
-            correction_bias_requires_grad=False,
-            fp32_compute=True,
-            prefix=add_prefix("gate", prefix),
+            params_dtype=torch.float32,
+        )
+        # Some checkpoints omit the all-zero correction bias.
+        self.gate.e_score_correction_bias = nn.Parameter(
+            torch.zeros(config.num_experts, dtype=torch.float32), requires_grad=False
         )
 
         self.experts = get_moe_impl_class(quant_config)(

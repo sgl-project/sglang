@@ -375,7 +375,6 @@ class MiMoV2MoE(nn.Module):
         layer_id: int,
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
-        is_nextn: bool = False,
     ):
         super().__init__()
         self.tp_size = get_parallel().tp_size
@@ -401,7 +400,6 @@ class MiMoV2MoE(nn.Module):
             num_experts=config.n_routed_experts,
             params_dtype=router_dtype,
             has_correction_bias=config.topk_method == "noaux_tc",
-            prefix=add_prefix("gate", prefix),
         )
 
         routing_method_type = (

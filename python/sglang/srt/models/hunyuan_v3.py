@@ -112,8 +112,7 @@ class HYV3MoEFused(nn.Module):
         self.gate = RouterGate(
             hidden_size=config.hidden_size,
             num_experts=config.num_experts,
-            fp32_compute=True,
-            prefix=f"{prefix}.gate",
+            params_dtype=torch.float32,
         )
         self.topk = TopK(
             top_k=config.num_experts_per_tok,

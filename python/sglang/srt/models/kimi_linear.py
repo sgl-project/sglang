@@ -127,8 +127,6 @@ class KimiMoE(nn.Module):
             hidden_size=hidden_size,
             num_experts=num_experts,
             has_correction_bias=True,
-            fp32_compute=False,
-            prefix=f"{prefix}.gate",
         )
 
         self.experts = get_moe_impl_class(quant_config)(

@@ -491,7 +491,7 @@ class MiniMaxM3MoE(nn.Module):
         else:
             self.shared_experts = None
 
-        self.bf16_router_gemm = envs.SGLANG_OPT_USE_BF16_ROUTER_GEMM.get()
+        bf16_router_gemm = envs.SGLANG_OPT_USE_BF16_ROUTER_GEMM.get()
         # MegaMoE routes and stages its inputs in one launch wherever the layer
         # allows it, else runs the top-k kernel, its padding mask and the
         # pre-dispatch. None: allowed, pending the expert format, which is known
@@ -503,8 +503,7 @@ class MiniMaxM3MoE(nn.Module):
         self.gate = RouterGate(
             hidden_size=config.hidden_size,
             num_experts=config.num_local_experts,
-            fp32_compute=not self.bf16_router_gemm,
-            prefix=add_prefix("gate", prefix),
+            params_dtype=torch.bfloat16 if bf16_router_gemm else torch.float32,
         )
 
         self.layer_id = layer_id

@@ -422,8 +422,7 @@ class Glm4MoeSparseMoeBlock(nn.Module):
             hidden_size=config.hidden_size,
             num_experts=config.n_routed_experts,
             has_correction_bias=True,
-            fp32_compute=True,
-            prefix=add_prefix("gate", prefix),
+            params_dtype=torch.float32,
         )
 
         self.experts = get_moe_impl_class(quant_config)(

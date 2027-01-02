@@ -122,13 +122,12 @@ class Step3p5MoEMLP(nn.Module):
         self.layer_id = layer_id
 
         self.routed_scaling_factor = config.moe_router_scaling_factor
-        self.use_moe_router_bias = config.use_moe_router_bias
         self.router_bias = (
             nn.Parameter(
                 torch.zeros(config.moe_num_experts, dtype=torch.float32),
                 requires_grad=False,
             )
-            if self.use_moe_router_bias
+            if config.use_moe_router_bias
             else None
         )
 
@@ -171,8 +170,7 @@ class Step3p5MoEMLP(nn.Module):
         self.gate = RouterGate(
             hidden_size=config.hidden_size,
             num_experts=config.moe_num_experts,
-            fp32_compute=config.need_fp32_gate,
-            prefix=add_prefix("gate", prefix),
+            params_dtype=torch.float32 if config.need_fp32_gate else None,
         )
 
         if get_moe_a2a_backend().is_deepep():
@@ -835,7 +833,7 @@ class Step3p5ForCausalLM(nn.Module):
                 loaded_params.add(name)
                 break
             else:
-                if "moe" not in name or "router_bias" in name:
+                if "moe" not in name or "router_bias" in name or "gate." in name:
                     if name not in params_dict:
                         continue
                     param = params_dict[name]
@@ -845,15 +843,6 @@ class Step3p5ForCausalLM(nn.Module):
                     weight_loader(param, loaded_weight)
                     loaded_params.add(name)
                 else:
-                    if "gate." in name:
-                        if name not in params_dict:
-                            continue
-                        param = params_dict[name]
-                        weight_loader = param.weight_loader
-                        weight_loader(param, loaded_weight)
-                        loaded_params.add(name)
-                        continue
-
                     for mapping in expert_params_mapping:
                         param_name, weight_name, expert_id, shard_id = mapping
                         if not match_expert_and_shard_ids(name, weight_name):

@@ -515,7 +515,7 @@ def dsv4_mega_route_quant(
     record_ids: bool = False,
 ):
     """aiter ``topk_gating(..., renormalize=True, score_func="sqrtsoftplus")`` on bf16
-    logits [M, 384] (also widened to fp32), then the EPLB static map, padded rows set
+    logits [M, 384], then the EPLB static map, padded rows (>= num_token_non_padded) set
     to ``pad_id`` with zero weight, and with ``quantize`` the MXFP8 quant of
     ``hidden_states``. With ``gate_weight`` ([384, K] bf16, M <= 140) the logits are computed
     here as bf16(fixed-order sum of fp32 split-K partials) instead of read from
@@ -534,8 +534,7 @@ def dsv4_mega_route_quant(
         assert gate_weight.shape == (DSV4_NUM_ROUTED_EXPERTS, hidden_states.shape[1])
         num_tokens, device = hidden_states.shape[0], hidden_states.device
     else:
-        assert router_logits.dtype in (torch.bfloat16, torch.float32)
-        assert router_logits.stride(1) == 1
+        assert router_logits.dtype == torch.bfloat16 and router_logits.stride(1) == 1
         assert router_logits.shape[1] == DSV4_NUM_ROUTED_EXPERTS
         num_tokens, device = router_logits.shape[0], router_logits.device
     assert num_tokens > 0

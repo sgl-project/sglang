@@ -12,6 +12,10 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.gemm.router_gate_matvec import (
+    ROUTER_GATE_MATVEC_MAX_M,
+    router_gate_matvec,
+)
 from sglang.kernels.ops.quantization.fp8_kernel import (
     block_quant_fp8,
     is_fp8_fnuz,
@@ -60,7 +64,6 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe import (
-    RouterGate,
     get_moe_a2a_backend,
     get_moe_runner_backend,
 )
@@ -122,6 +125,7 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
 )
+from sglang.srt.models.bailing_moe import BailingMoEGate as BaseBailingMoEGate
 from sglang.srt.models.bailing_moe_common import (
     init_bailing_attention,
     init_bailing_gate,
@@ -922,6 +926,17 @@ class BailingMLP(nn.Module):
         return x
 
 
+class BailingMoEGate(BaseBailingMoEGate):
+    def _forward_2d(self, hidden_states):
+        if (
+            hidden_states.is_cuda
+            and 0 < hidden_states.shape[0] <= ROUTER_GATE_MATVEC_MAX_M
+            and self.weight.dtype in (torch.float32, torch.bfloat16)
+        ):
+            return router_gate_matvec(hidden_states, self.weight)
+        return super()._forward_2d(hidden_states)
+
+
 def _get_bailing_num_shared_experts(config: PretrainedConfig) -> int:
     shared_intermediate_size = getattr(
         config, "moe_shared_expert_intermediate_size", None
@@ -1018,28 +1033,21 @@ class BailingMoE(nn.Module):
         else:
             self.router_dtype = torch.bfloat16
 
-        init_bailing_gate(self, config, prefix, RouterGate)
+        init_bailing_gate(self, config, prefix, BailingMoEGate)
 
         self.image_gate = None
         self.audio_gate = None
         self.image_correction_bias = None
         self.audio_correction_bias = None
         if self.multi_gate:
-            has_expert_bias = self.gate.expert_bias is not None
-            self.image_gate = RouterGate(
-                hidden_size=config.hidden_size,
-                num_experts=config.num_experts,
+            self.image_gate = BailingMoEGate(
+                config=config,
                 params_dtype=self.router_dtype,
-                has_correction_bias=has_expert_bias,
-                correction_bias_name="expert_bias",
                 prefix=add_prefix("image_gate", prefix),
             )
-            self.audio_gate = RouterGate(
-                hidden_size=config.hidden_size,
-                num_experts=config.num_experts,
+            self.audio_gate = BailingMoEGate(
+                config=config,
                 params_dtype=self.router_dtype,
-                has_correction_bias=has_expert_bias,
-                correction_bias_name="expert_bias",
                 prefix=add_prefix("audio_gate", prefix),
             )
             self.image_correction_bias = (

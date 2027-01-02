@@ -73,10 +73,9 @@ class Ernie4Moe(nn.Module):
         self.gate = RouterGate(
             hidden_size=config.hidden_size,
             num_experts=config.moe_num_experts,
-            has_correction_bias=True,
-            correction_bias_shape=(1, config.moe_num_experts),
-            fp32_compute=False,
-            prefix=add_prefix("gate", prefix),
+        )
+        self.gate.e_score_correction_bias = nn.Parameter(
+            torch.empty((1, config.moe_num_experts), dtype=torch.float32)
         )
 
         correction_bias = self.gate.e_score_correction_bias

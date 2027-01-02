@@ -258,8 +258,6 @@ class Dots3MoE(nn.Module):
             hidden_size=config.hidden_size,
             num_experts=config.n_routed_experts,
             has_correction_bias=config.topk_method == "noaux_tc",
-            fp32_compute=False,
-            prefix=add_prefix("gate", prefix),
         )
 
         self.experts = get_moe_impl_class(quant_config)(

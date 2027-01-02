@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 
 
 class MegaRoute(msgspec.Struct, frozen=True):
-    # bf16/fp32 [M, 384]; int32 [M, topk] physical ids, padded rows = num_experts; fp32 [M, topk]
+    # bf16 [M, 384]; int32 [M, topk] physical ids, padded rows = num_experts; fp32 [M, topk]
     router_logits: torch.Tensor
     topk_ids: torch.Tensor
     topk_weights: torch.Tensor
@@ -231,17 +231,7 @@ def _topk_route(
     router_logits = None
     if not fused_gate:
         router_logits = moe.gate(hidden_states)
-        # RouterGate exposes the AITER gate's bf16 values in fp32. Keep genuine
-        # deterministic fp32 GEMM logits on the stock path as before.
-        if router_logits.stride(1) != 1 or router_logits.dtype not in (
-            torch.bfloat16,
-            torch.float32,
-        ):
-            return None
-        if (
-            router_logits.dtype == torch.float32
-            and get_exec().deterministic.enable_deterministic_inference
-        ):
+        if router_logits.dtype != torch.bfloat16 or router_logits.stride(1) != 1:
             return None
     record_ids = inputs.load_buffer is None and _record_ids_needed(
         inputs.num_token_non_padded

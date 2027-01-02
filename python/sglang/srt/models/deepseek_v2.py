@@ -44,6 +44,10 @@ from sglang.kernels.ops.activation.silu_and_mul_clamp import (
     silu_and_mul_contig_post_quant,
 )
 from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
+from sglang.kernels.ops.gemm.fused_a_gemm import (
+    fused_a_gemm_weight_eligible,
+    linear_with_fused_a_gemm,
+)
 from sglang.kernels.ops.quantization.fp8_kernel import (
     create_per_token_group_quant_fp8_output_scale,
 )
@@ -259,7 +263,7 @@ if _use_aiter_gfx95:
     )
 
 if _use_aiter:
-    pass
+    from sglang.srt.layers.rocm_linear_utils import aiter_dsv3_router_gemm
 
 if _is_hip:
     from sglang.srt.models.deepseek_common.amd import deepseek_v2_hip_act as _hip_act
@@ -279,13 +283,6 @@ if _is_npu:
         init_modelslim_mla_kv,
         prepare_dcp_extend_metadata_npu,
     )
-else:
-    pass
-
-from sglang.kernels.ops.gemm.fused_a_gemm import (
-    fused_a_gemm_weight_eligible,
-    linear_with_fused_a_gemm,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -616,34 +613,35 @@ class MoEGate(RouterGate):
         is_deepseek_v4: bool = False,
         vl_correction_bias: bool = False,
     ):
-        has_correction_bias = config.topk_method == "noaux_tc" and not is_hash_moe
-        correction_bias_dtype = torch.float32
-        # GLM-5.2's bias sits at an offset where its spread is only a few bf16 ULPs
-        # wide, so bf16 collapses it and reorders top-k routing. HF stores it fp32.
-        if (
-            has_correction_bias
-            and quant_config is not None
-            and not is_glm_moe_dsa(config)
-            and not routes_with_fp32_correction_bias(config)
-        ):
-            if _use_aiter and quant_config.get_name() in (
-                "fp8",
-                "compressed_tensors",
-                "quark",
-            ):
-                correction_bias_dtype = torch.bfloat16
         super().__init__(
             hidden_size=config.hidden_size,
             num_experts=config.n_routed_experts,
-            fp32_compute=bool(getattr(config, "router_fp32", False)),
-            has_correction_bias=has_correction_bias,
-            correction_bias_dtype=correction_bias_dtype,
-            zero_init_correction_bias=(
-                quant_config is not None and quant_config.get_name() == "expert_pack"
-            ),
-            prefix=prefix,
+            params_dtype=torch.float32
+            if getattr(config, "router_fp32", False)
+            else None,
         )
         self.is_deepseek_v4 = is_deepseek_v4
+        if config.topk_method == "noaux_tc" and not is_hash_moe:
+            correction_bias_dtype = torch.float32
+            # GLM-5.2's bias sits at an offset where its spread is only a few bf16 ULPs
+            # wide, so bf16 collapses it and reorders top-k routing. HF stores it fp32.
+            if (
+                quant_config is not None
+                and not is_glm_moe_dsa(config)
+                and not routes_with_fp32_correction_bias(config)
+            ):
+                if _use_aiter and quant_config.get_name() in (
+                    "fp8",
+                    "compressed_tensors",
+                    "quark",
+                ):
+                    correction_bias_dtype = torch.bfloat16
+            correction_bias = torch.empty(
+                (config.n_routed_experts), dtype=correction_bias_dtype
+            )
+            if quant_config is not None and quant_config.get_name() == "expert_pack":
+                correction_bias.zero_()
+            self.e_score_correction_bias = nn.Parameter(correction_bias)
         self.e_score_correction_bias_vl = None
         if vl_correction_bias:
             self.e_score_correction_bias_vl = nn.Parameter(
@@ -663,6 +661,13 @@ class MoEGate(RouterGate):
     ):
         if _is_cpu and _is_cpu_amx_available and self.weight.dtype == torch.float32:
             return linear_bf16_fp32(hidden_states, self.weight)
+        # DeepSeek's fused AITER route consumes BF16 logits directly.
+        if (
+            _use_aiter
+            and self.weight.dtype == torch.bfloat16
+            and not get_exec().deterministic.enable_deterministic_inference
+        ):
+            return aiter_dsv3_router_gemm(hidden_states, self.weight)
         return super().forward(hidden_states)
 
 

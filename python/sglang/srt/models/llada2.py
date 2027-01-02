@@ -544,13 +544,12 @@ class LLaDA2MoeSparseMoeBlock(nn.Module):
         self.gate = RouterGate(
             hidden_size=config.hidden_size,
             num_experts=config.num_experts,
-            fp32_compute=False,
             params_dtype=self.router_dtype,
-            has_correction_bias=bool(
-                getattr(config, "moe_router_enable_expert_bias", False)
-            ),
-            correction_bias_name="expert_bias",
-            prefix=add_prefix("gate", prefix),
+        )
+        self.gate.expert_bias = (
+            nn.Parameter(torch.empty(config.num_experts, dtype=torch.float32))
+            if getattr(config, "moe_router_enable_expert_bias", False)
+            else None
         )
         self.correction_bias = (
             self.gate.expert_bias.data if self.gate.expert_bias is not None else None

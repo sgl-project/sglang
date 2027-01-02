@@ -18,7 +18,6 @@ from unittest.mock import patch
 import torch
 
 import sglang.srt.layers.moe.topk as topk_mod
-from sglang.srt.layers.moe import router_gate as rg_mod
 from sglang.srt.layers.moe.topk import TopKConfig, select_experts
 from sglang.srt.models.deepseek_v2 import MoEGate
 from sglang.test.ci.ci_register import register_amd_ci
@@ -51,15 +50,9 @@ class TestMoEGateCorrectionBiasDtype(CustomTestCase):
             architectures=[arch],
         )
         quant_config = SimpleNamespace(get_name=lambda: "fp8")
-        # Force the aiter fp8 path (the branch that downcasts to bf16 for non-GLM);
-        # _is_cpu=False avoids the AMX PackWeightMethod branch so the test is
-        # deterministic across CPU and GPU CI runners.
         import sglang.srt.models.deepseek_v2 as dv2
 
-        with (
-            patch.object(dv2, "_use_aiter", True),
-            patch.object(rg_mod, "_is_cpu", False),
-        ):
+        with patch.object(dv2, "_use_aiter", True):
             return MoEGate(config=config, quant_config=quant_config)
 
     def test_glm_main_keeps_fp32(self):
@@ -82,10 +75,7 @@ def _build_gate_for(model_type, architectures, quant_name: str) -> MoEGate:
     quant_config = SimpleNamespace(get_name=lambda: quant_name)
     import sglang.srt.models.deepseek_v2 as dv2
 
-    with (
-        patch.object(dv2, "_use_aiter", True),
-        patch.object(rg_mod, "_is_cpu", False),
-    ):
+    with patch.object(dv2, "_use_aiter", True):
         return MoEGate(config=config, quant_config=quant_config)
 
 

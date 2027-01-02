@@ -279,8 +279,11 @@ class SarvamMoESparseMoeBlock(nn.Module):
         self.gate = RouterGate(
             hidden_size=config.hidden_size,
             num_experts=config.num_experts,
-            fp32_compute=False,
-            prefix=add_prefix("gate", prefix),
+            params_dtype={
+                "fp32": torch.float32,
+                "bf16": torch.bfloat16,
+                "bfloat16": torch.bfloat16,
+            }.get(config.router_dtype),
         )
 
         if (
