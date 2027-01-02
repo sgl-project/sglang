@@ -58,8 +58,13 @@ class RankMetadata:
             for i, key, prefix_key in new_keys_to_process:
                 if len(self.free_pages) > 0:
                     page_index = self.free_pages.pop()
-                else:
+                elif len(self.key_to_index) > 0:
                     page_index = self.key_to_index.popitem(last=False)[1]
+                else:
+                    # Every page is reserved by an unconfirmed write and there
+                    # is no cached key to evict; report no page for this key.
+                    results[i] = (False, -1)
+                    continue
 
                 results[i] = (False, page_index)
 
@@ -73,6 +78,12 @@ class RankMetadata:
         """Confirm write operations and release pages."""
         with self.lock:
             for key, page_index in written_keys_to_confirm:
+                previous_page = self.key_to_index.get(key)
+                if previous_page is not None and previous_page != page_index:
+                    # Concurrent writers reserved the same uncached key: return
+                    # the overwritten page instead of leaking it.
+                    if previous_page not in self.free_pages:
+                        self.free_pages.append(previous_page)
                 self.key_to_index[key] = page_index
                 self.key_to_index.move_to_end(key)
 
