@@ -965,16 +965,19 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
         group: GroupCoordinator,
         ring_group: ProcessGroup,
         kv_gather_group: ProcessGroup | None = None,
+        *,
+        ulysses_group: ProcessGroup | None = None,
     ) -> "SequenceParallelGroupCoordinator":
-        """Pure-Ulysses SP over ``group``'s ranks that reuses its communicators.
+        """SP view over ``group``'s ranks reusing existing communicators.
 
-        ``ring_group`` is this rank's single-rank group. The result owns no
-        process group: destroying ``group`` releases it, never destroy it itself.
+        Defaults to pure-Ulysses over ``group.device_group`` when
+        ``ulysses_group`` is omitted. The result owns no process group:
+        destroying its backing groups releases it; never destroy it itself.
         """
         sp_group = cls.__new__(cls)
         sp_group.__dict__.update(vars(group))
         sp_group._bind_sequence_groups(
-            group.device_group,
+            group.device_group if ulysses_group is None else ulysses_group,
             ring_group,
             kv_gather_group if kv_gather_group is not None else ring_group,
         )

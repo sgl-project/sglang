@@ -2474,6 +2474,19 @@ class ModelConfig:
                 resolve_row_fp8_quantization,
             )
 
+            # An unquantized draft/MTP checkpoint must not inherit the target's
+            # quantization. Keep an explicit one, including online modes.
+            if (
+                self.is_draft_model
+                and not self.is_draft_quantization_explicit
+                and self.quantization is not None
+            ):
+                logger.info(
+                    "Draft model has no quantization config in its checkpoint; "
+                    f"not inheriting '{self.quantization}' from the target."
+                )
+                self.quantization = None
+
             self.quantization = resolve_row_fp8_quantization(
                 self.hf_config,
                 self.quantization,

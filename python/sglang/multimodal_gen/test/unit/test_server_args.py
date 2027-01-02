@@ -2236,6 +2236,26 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         self.assertEqual(args.layerwise_offload_components, ["dit"])
         self.assertEqual(args.residency_mode("transformer"), LAYERWISE_OFFLOAD)
 
+    def test_server_no_warmup_and_realtime_keep_high_memory_residency_fallback(self):
+        """Auto calibration refines the model's threshold placement without
+        lowering startup defaults for server warmup, no-warmup, or realtime."""
+        for warmup_mode in ("server", "off"):
+            with self.subTest(model="cosmos3", warmup_mode=warmup_mode):
+                args = self._from_dict_with_pipeline_config(
+                    Cosmos3Config(),
+                    memory_gb=140,
+                    kwargs={"performance_mode": "auto", "warmup_mode": warmup_mode},
+                )
+                self.assertEqual(args.residency_mode("transformer"), RESIDENT)
+                self.assertEqual(args.residency_mode("vae"), RESIDENT)
+
+        realtime_args = self._from_dict_with_pipeline_config(
+            SanaWMRealtimeConfig(),
+            memory_gb=140,
+            kwargs={"performance_mode": "auto", "warmup_mode": "server"},
+        )
+        self.assertEqual(realtime_args.residency_mode("transformer"), RESIDENT)
+
     def test_cosmos3_resident_threshold_follows_checkpoint_size(self):
         def threshold(**kwargs):
             deployment = Cosmos3Config(**kwargs).get_model_deployment_config()
@@ -2335,6 +2355,77 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
 
         self.assertFalse(args.use_fsdp_inference)
         self.assertTrue(args.enable_cfg_parallel)
+
+    def test_orthogonal_fsdp_domain_defaults_and_validation(self):
+        # TP=2 x SP=2 and DP=2 x SP=2 each leave a 2-rank intra-replica non-TP domain.
+        for kwargs in (
+            {
+                "num_gpus": 4,
+                "tp_size": 2,
+                "sp_degree": 2,
+                "enable_cfg_parallel": False,
+                "use_fsdp_inference": True,
+            },
+            {
+                "num_gpus": 4,
+                "dp_size": 2,
+                "sp_degree": 2,
+                "enable_cfg_parallel": False,
+                "use_fsdp_inference": True,
+            },
+        ):
+            with self.subTest(valid=kwargs):
+                args = self._from_dict_with_pipeline_config(
+                    WanT2V480PConfig(), kwargs={"model_path": "/fake", **kwargs}
+                )
+                self.assertEqual(args.hsdp_shard_dim, 2)
+                self.assertFalse(args.dit_cpu_offload)
+
+        # HSDP split inside a 4-rank non-TP domain (TP=2 x SP=2 x CFG=2 on 8 GPUs).
+        hsdp = self._from_dict_with_pipeline_config(
+            WanT2V480PConfig(),
+            kwargs={
+                "model_path": "/fake",
+                "num_gpus": 8,
+                "tp_size": 2,
+                "sp_degree": 2,
+                "cfg_parallel_degree": 2,
+                "hsdp_replicate_dim": 2,
+                "use_fsdp_inference": True,
+            },
+        )
+        self.assertEqual(hsdp.hsdp_shard_dim, 2)
+
+        # Pure TP leaves no redundant same-(dp, pp, tp) ranks to FSDP-shard, and
+        # hsdp_shard_dim must never exceed sp_degree * cfg_parallel_degree.
+        for invalid in (
+            {
+                "num_gpus": 2,
+                "tp_size": 2,
+                "enable_cfg_parallel": False,
+                "use_fsdp_inference": True,
+            },
+            {
+                "num_gpus": 2,
+                "dp_size": 2,
+                "enable_cfg_parallel": False,
+                "hsdp_shard_dim": 2,
+                "use_fsdp_inference": True,
+            },
+            {
+                "num_gpus": 4,
+                "tp_size": 2,
+                "sp_degree": 2,
+                "enable_cfg_parallel": False,
+                "hsdp_shard_dim": 4,
+                "use_fsdp_inference": True,
+            },
+        ):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    self._from_dict_with_pipeline_config(
+                        WanT2V480PConfig(), kwargs={"model_path": "/fake", **invalid}
+                    )
 
     def test_cache_dit_allows_explicit_dit_layerwise_offload(self):
         with patch.dict(os.environ, {"SGLANG_CACHE_DIT_ENABLED": "true"}):
@@ -2645,18 +2736,40 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                     )
                 self.assertNotEqual(sized.residency_mode("text_encoder"), RESIDENT)
 
-    def test_auto_tier_skips_batching_shared_memory_and_unsized_checkpoints(self):
+    def test_auto_tier_skips_batching_and_unsized_and_sizes_shared_memory(self):
         unsized = self._zimage_turbo()
         self.assertEqual(unsized.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
         batching = self._zimage_turbo(
             checkpoint_sizes=self.ZIMAGE_TURBO_SIZES, batching_max_size=2
         )
         self.assertEqual(batching.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
-        with patch.object(
-            current_platform, "device_shares_host_memory", return_value=True
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch.object(
+                current_platform, "device_shares_host_memory", return_value=True
+            ),
         ):
-            shared = self._zimage_turbo(checkpoint_sizes=self.ZIMAGE_TURBO_SIZES)
-        self.assertEqual(shared.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
+            # 19.3 GiB Z-Image-Turbo needs 31.3 GiB on a shared pool (12 GiB floor).
+            with patch(
+                "sglang.multimodal_gen.runtime.server_args.auto_tune.physical_host_memory_available_bytes",
+                return_value=64 * 1024**3,
+            ):
+                shared_fits = self._zimage_turbo(
+                    memory_gb=128,
+                    available_memory_gb=64,
+                    checkpoint_sizes=self.ZIMAGE_TURBO_SIZES,
+                )
+            with patch(
+                "sglang.multimodal_gen.runtime.server_args.auto_tune.physical_host_memory_available_bytes",
+                return_value=28 * 1024**3,
+            ):
+                shared_tight = self._zimage_turbo(
+                    memory_gb=32,
+                    available_memory_gb=28,
+                    checkpoint_sizes=self.ZIMAGE_TURBO_SIZES,
+                )
+        self.assertEqual(shared_fits.residency_mode("text_encoder"), RESIDENT)
+        self.assertEqual(shared_tight.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
 
     _P2P_TOPOLOGY_TARGET = (
         "sglang.multimodal_gen.runtime.models.encoders.base.group_has_measured_topology"
@@ -5201,7 +5314,7 @@ class TestKVGatherDegree(unittest.TestCase):
 
 class TestFSDPMeshSafety(unittest.TestCase):
     def test_dp_defaults_hsdp_within_replicas(self):
-        """DP > 1 without explicit HSDP dims must keep FSDP inside each DP replica."""
+        """DP > 1 scopes orthogonal HSDP dims to each DP replica's non-TP domain."""
         args = _from_dict_without_model_resolution(
             {
                 "model_path": "/fake",
@@ -5211,11 +5324,70 @@ class TestFSDPMeshSafety(unittest.TestCase):
             }
         )
 
+        self.assertEqual(args.hsdp_replicate_dim, 1)
+        self.assertEqual(args.hsdp_shard_dim, 2)
+
+    def test_dp_with_explicit_hsdp_replicate_dim_requires_explicit_shard_dim(self):
+        """DP > 1 + explicit --hsdp-replicate-dim > 1 without --hsdp-shard-dim fails fast only when FSDP is enabled."""
+        with self.assertRaisesRegex(ValueError, "hsdp-shard-dim"):
+            _from_dict_without_model_resolution(
+                {
+                    "model_path": "/fake",
+                    "num_gpus": 4,
+                    "dp_size": 2,
+                    "hsdp_replicate_dim": 2,
+                    "use_fsdp_inference": True,
+                    "performance_mode": "manual",
+                }
+            )
+
+        # Disabled FSDP on the serve CLI must not reject legacy --hsdp-replicate-dim.
+        from sglang.multimodal_gen.runtime.entrypoints.cli.serve import (
+            add_multimodal_gen_serve_args,
+        )
+
+        disabled_args = _parse_server_args_cli(
+            [
+                "--model-path",
+                "/fake",
+                "--num-gpus",
+                "4",
+                "--dp-size",
+                "2",
+                "--sp-degree",
+                "2",
+                "--hsdp-replicate-dim",
+                "2",
+                "--performance-mode",
+                "manual",
+                "--use-fsdp-inference",
+                "false",
+            ],
+            add_args=add_multimodal_gen_serve_args,
+            prog=("sglang", "serve"),
+        )
+        self.assertFalse(disabled_args.use_fsdp_inference)
+        self.assertEqual(disabled_args.dp_size, 2)
+        self.assertEqual(disabled_args.sp_degree, 2)
+        self.assertEqual(disabled_args.hsdp_replicate_dim, 2)
+
+        # Passing both flags explicitly confirms intra-replica HSDP (2 x 2 inside each 4-GPU DP replica).
+        args = _from_dict_without_model_resolution(
+            {
+                "model_path": "/fake",
+                "num_gpus": 8,
+                "dp_size": 2,
+                "hsdp_replicate_dim": 2,
+                "hsdp_shard_dim": 2,
+                "use_fsdp_inference": True,
+                "performance_mode": "manual",
+            }
+        )
         self.assertEqual(args.hsdp_replicate_dim, 2)
         self.assertEqual(args.hsdp_shard_dim, 2)
 
     def test_fsdp_rejects_cross_dp_or_mismatched_hsdp_mesh(self):
-        """Enabled FSDP must reject HSDP meshes that cross DP replicas or mismatch num_gpus."""
+        """Enabled FSDP must reject HSDP meshes that cross DP replicas or mismatch domain size."""
         for overrides in (
             {"dp_size": 2, "hsdp_replicate_dim": 1, "hsdp_shard_dim": 4},
             {"dp_size": 1, "hsdp_replicate_dim": 2, "hsdp_shard_dim": 4},
@@ -5233,17 +5405,31 @@ class TestFSDPMeshSafety(unittest.TestCase):
                     )
 
     def test_fsdp_with_tp_raises_when_explicit_and_disables_when_auto(self):
-        """FSDP cannot combine with TP > 1; explicit fails, implicit auto-FSDP disables."""
+        """Pure TP (sp * cfg == 1) rejects explicit FSDP and disables auto-FSDP; TP x SP composes orthogonally."""
         with self.assertRaisesRegex(ValueError, "tp-size"):
             _from_dict_without_model_resolution(
                 {
                     "model_path": "/fake",
-                    "num_gpus": 4,
+                    "num_gpus": 2,
                     "tp_size": 2,
                     "use_fsdp_inference": True,
                     "performance_mode": "manual",
                 }
             )
+
+        # Orthogonal TP=2 x SP=2 has a 2-rank non-TP FSDP domain and succeeds.
+        tp_sp_args = _from_dict_without_model_resolution(
+            {
+                "model_path": "/fake",
+                "num_gpus": 4,
+                "tp_size": 2,
+                "use_fsdp_inference": True,
+                "performance_mode": "manual",
+            }
+        )
+        self.assertTrue(tp_sp_args.use_fsdp_inference)
+        self.assertEqual(tp_sp_args.hsdp_replicate_dim, 1)
+        self.assertEqual(tp_sp_args.hsdp_shard_dim, 2)
 
         with (
             patch.object(
@@ -5257,21 +5443,21 @@ class TestFSDPMeshSafety(unittest.TestCase):
             tp1_args = ServerArgs.from_dict(
                 {
                     "model_path": "Tongyi-MAI/Z-Image",
-                    "num_gpus": 4,
+                    "num_gpus": 2,
                     "tp_size": 1,
                     "performance_mode": "speed",
                 }
             )
-            tp2_args = ServerArgs.from_dict(
+            pure_tp2_args = ServerArgs.from_dict(
                 {
                     "model_path": "Tongyi-MAI/Z-Image",
-                    "num_gpus": 4,
+                    "num_gpus": 2,
                     "tp_size": 2,
                     "performance_mode": "speed",
                 }
             )
         self.assertTrue(tp1_args.use_fsdp_inference)
-        self.assertFalse(tp2_args.use_fsdp_inference)
+        self.assertFalse(pure_tp2_args.use_fsdp_inference)
 
 
 class TestFSDPShardConditions(unittest.TestCase):
@@ -5738,10 +5924,14 @@ class TestAutoResidencyOverlay(_CudaPlatformTestCase):
         self.assertEqual(args.residency_mode("vae"), RESIDENT)
         self.assertEqual(args.configured_residency_mode("vae"), COMPONENT_OFFLOAD)
 
+        args.set_auto_residency_mode("vae", SNAPSHOT_OFFLOAD)
+        self.assertEqual(args.residency_mode("vae"), SNAPSHOT_OFFLOAD)
+        self.assertEqual(args.configured_residency_mode("vae"), COMPONENT_OFFLOAD)
+
         args.clear_auto_residency_mode("vae")
         self.assertEqual(args.residency_mode("vae"), COMPONENT_OFFLOAD)
         with self.assertRaises(ValueError):
-            args.set_auto_residency_mode("vae", SNAPSHOT_OFFLOAD)
+            args.set_auto_residency_mode("vae", "invalid-mode")
 
     def test_loader_requirement_outranks_overlay_and_keeps_first_owner(self):
         args = self._args()

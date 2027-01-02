@@ -160,6 +160,41 @@ class TestShardedEviction(HiCacheFileLRUTestBase):
         scan.assert_not_called()
 
 
+class TestUnlinkFailure(HiCacheFileLRUTestBase):
+    def test_failed_unlink_does_not_block_other_victims(self):
+        b = self.make_backend(max_size="128", eviction_ratio=1.0)
+        self.assertTrue(b.set("blocked", _t(64, 1)))
+        self.assertTrue(b.set("victim", _t(64, 2)))
+        blocked_path = os.path.join(
+            b.file_path, f"{b._get_suffixed_key('blocked')}.bin"
+        )
+        real_remove = os.remove
+
+        def remove(path):
+            if path == blocked_path:
+                raise PermissionError(path)
+            real_remove(path)
+
+        with mock.patch("os.remove", side_effect=remove):
+            self.assertTrue(b.set("new", _t(64, 3)))
+        self.assertTrue(b.exists("blocked"))
+        self.assertFalse(b.exists("victim"))
+        self.assertTrue(torch.equal(b.get("new", _t(64)), _t(64, 3)))
+        self.assertEqual(b._evictor._total_bytes, 128)
+
+    def test_unlink_failures_are_bounded_and_keep_bytes_charged(self):
+        b = self.make_backend(max_size="128", eviction_ratio=1.0)
+        for i in range(16):
+            self.assertTrue(b.set(f"k{i}", _t(8)))
+        with mock.patch("os.remove", side_effect=PermissionError) as remove:
+            self.assertFalse(b.set("new", _t(8)))
+        self.assertLess(remove.call_count, 16)
+        self.assertEqual(b._evictor._total_bytes, 128)
+        # The next write evicts normally once unlink works again.
+        self.assertTrue(b.set("new", _t(8)))
+        self.assertEqual(b._evictor._total_bytes, 128)
+
+
 class TestCapBasedEviction(HiCacheFileLRUTestBase):
     def test_basic_lru_evicts_oldest(self):
         b = self.make_backend(max_size="300", eviction_ratio=1.0)

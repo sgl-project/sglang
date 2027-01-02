@@ -296,16 +296,12 @@ class ComponentResidencyManager:
             for stage in stages
         )
 
-    def components_with_mixed_use_dtypes(
+    def component_use_dtypes(
         self,
         stages: Sequence[ComponentResidencyStage] | None = None,
         server_args: ServerArgs | None = None,
-    ) -> set[str]:
-        """Components whose uses request more than one dtype.
-
-        Layerwise stores keep one fixed dtype while resident placement honors
-        each use's dtype, so switching such a component changes its numerics.
-        """
+    ) -> dict[str, set[torch.dtype | None]]:
+        """Distinct requested dtypes declared across each component's uses."""
         if stages is None:
             ordered_uses = self._ordered_uses
         else:
@@ -320,9 +316,23 @@ class ComponentResidencyManager:
             dtypes_by_component.setdefault(use.component_name, set()).add(
                 use.target_dtype
             )
+        return dtypes_by_component
+
+    def components_with_mixed_use_dtypes(
+        self,
+        stages: Sequence[ComponentResidencyStage] | None = None,
+        server_args: ServerArgs | None = None,
+    ) -> set[str]:
+        """Components whose uses request more than one dtype.
+
+        Layerwise stores keep one fixed dtype while resident placement honors
+        each use's dtype, so switching such a component changes its numerics.
+        """
         return {
             component_name
-            for component_name, dtypes in dtypes_by_component.items()
+            for component_name, dtypes in self.component_use_dtypes(
+                stages, server_args
+            ).items()
             if len(dtypes) > 1
         }
 

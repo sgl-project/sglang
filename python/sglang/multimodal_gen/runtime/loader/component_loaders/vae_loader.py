@@ -531,9 +531,9 @@ def _auto_mmap_vae(
         (WanT2V480PConfig, "vae", "AutoencoderKLWan"),
     ):
         return False
-    return torch.cuda.get_device_name(device) in (
-        "NVIDIA B200",
-        "NVIDIA B300 SXM6 AC",
+    return torch.version.hip is None and torch.cuda.get_device_capability(device) in (
+        (10, 0),
+        (10, 3),
     )
 
 
