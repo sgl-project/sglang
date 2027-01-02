@@ -75,7 +75,12 @@ class MultimodalRequestProcessor:
             return
 
         tokenized_reqs = [
-            sub_req for req in recv_reqs for sub_req in tokenized_requests(req)
+            sub_req
+            for req in recv_reqs
+            for sub_req in tokenized_requests(req)
+            if isinstance(
+                sub_req.mm_inputs, (MultimodalProcessorOutput, MultimodalInputs)
+            )
         ]
         if not tokenized_reqs:
             return
