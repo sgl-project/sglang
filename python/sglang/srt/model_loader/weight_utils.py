@@ -464,9 +464,9 @@ def get_quant_config(
 
 def get_quantization_config(quantization: str) -> Type[QuantizationConfig]:
     # lazy: the registry imports the kernels of every quantization method
-    from sglang.srt.layers.quantization import registry
+    from sglang.srt.layers import quantization as methods
 
-    return registry.get_quantization_config(quantization)
+    return methods.get_quantization_config(quantization)
 
 
 def _get_quant_config(

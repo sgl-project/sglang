@@ -132,13 +132,12 @@ _FRONTEND_MODULES = {
 
 def __getattr__(name: str):
     """Import the frontend language on first use, as a server does without it."""
-    if name not in __all__ and name not in ("lang", "utils"):
+    if name in ("lang", "utils"):
+        return _import_module(f"{__name__}.{name}")
+    if name not in __all__:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     module = _import_module(f"sglang.lang.{_FRONTEND_MODULES.get(name, 'api')}")
-    # sglang.lang.backend.runtime_endpoint works after a plain `import sglang`.
-    _import_module("sglang.lang.backend.runtime_endpoint")
-    if name in __all__:
-        globals()[name] = getattr(module, name)
+    globals()[name] = getattr(module, name)
     return globals()[name]
 
 

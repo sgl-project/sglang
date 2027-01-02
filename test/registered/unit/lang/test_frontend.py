@@ -7,6 +7,7 @@ import os
 import shutil
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -298,6 +299,16 @@ class TestPublicNames(CustomTestCase):
         names = {name: getattr(sgl, name) for name in sgl.__all__}
         # runtime_endpoint has another Runtime, the server behind this function.
         self.assertIs(names["Runtime"], api.Runtime)
+
+    def test_modules_resolve_after_the_import_of_one(self):
+        code = """
+import sglang as sgl
+from sglang.lang.chat_template import get_chat_template
+
+sgl.lang.interpreter.ProgramState
+sgl.lang.backend.runtime_endpoint.RuntimeEndpoint
+"""
+        subprocess.run([sys.executable, "-c", code], check=True)
 
 
 if __name__ == "__main__":

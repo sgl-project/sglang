@@ -30,6 +30,8 @@ _MODULE_OF = {
 
 
 def __getattr__(name: str):
+    if name in ("loader", "utils", "weight_utils"):
+        return importlib.import_module(f"{__name__}.{name}")
     if name not in _MODULE_OF:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     return getattr(importlib.import_module(f"{__name__}.{_MODULE_OF[name]}"), name)
@@ -41,10 +43,8 @@ def get_model(
     load_config: LoadConfig,
     device_config: DeviceConfig,
 ) -> nn.Module:
-    from sglang.srt.model_loader.loader import (
-        get_model_loader,
-        resolve_model_shared_experts,
-    )
+    from sglang.srt.model_loader import get_model_loader
+    from sglang.srt.model_loader.loader import resolve_model_shared_experts
     from sglang.srt.runtime_context import get_model as get_model_config
 
     # No runner selects this model's values: bind its layout for the build.
