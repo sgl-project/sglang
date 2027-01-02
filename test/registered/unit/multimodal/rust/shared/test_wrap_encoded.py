@@ -23,6 +23,8 @@ from sglang.srt.managers.req_types import (
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.rust_server.multimodal import (  # noqa: E402
     RustMmAudioSpec,
+    RustMmModelDirSpec,
+    RustMmNemotronSpec,
     RustMmProcessor,
     RustMmSpec,
 )
@@ -201,6 +203,94 @@ class TestWrapEncodedAudio(CustomTestCase):
         self.assertEqual(output.mrope_position_delta.item(), 0)
 
 
+class TestWrapEncodedNemotron(CustomTestCase):
+    """The drain views uint16 buffers as bfloat16 and builds the model kwargs
+    ``nano_nemotron_vl.py`` sets from the worker's per-item counts."""
+
+    SPEC = RustMmModelDirSpec(
+        feature_shm=False,
+        model_path="m",
+        revision=None,
+        token_ids=dict(im_token_id=18, im_start_id=19, im_end_id=20, video_token_id=18),
+        nemotron=RustMmNemotronSpec(
+            max_model_len=16384,
+            video_target_num_patches=0,
+            video_maintain_aspect_ratio=True,
+            video_pruning_rate=0.7,
+            desired_fps=2,
+            max_frames=128,
+            token_side_pixels=32,
+        ),
+    )
+    BITS = np.array([0x3F80, 0xBF80, 0x4000, 0x0000] * 3, dtype=np.uint16)
+
+    @staticmethod
+    def buffers(feature, modality, offsets, counts):
+        item = {
+            "modality": modality,
+            "hash": 5,
+            "identity": [5] * 32,
+            "offsets": offsets,
+            "model_specific_data": counts,
+        }
+        meta = {"items": [item], "token_ids": None, "mrope_delta": None}
+        return {
+            "input_ids": np.array([7, 19, 18, 18, 20, 19, 18, 20], dtype=np.int64),
+            "mm.feature.0": feature,
+            "mm.meta": np.frombuffer(msgspec.msgpack.encode(meta), dtype=np.uint8),
+        }
+
+    def test_images_are_dynamic_bfloat16_views(self):
+        from multiprocessing import shared_memory
+
+        import torch
+
+        segment = shared_memory.SharedMemory(create=True, size=self.BITS.nbytes)
+        segment.buf[:] = self.BITS.tobytes()
+        segment.close()
+        stub = FakeShmBuffer(segment.name, (1, 3, 2, 2))
+        stub.dtype = "uint16"
+        for buffer in (stub, self.BITS.reshape(1, 3, 2, 2)):
+            output = RustMmProcessor.wrap_encoded(
+                self.SPEC, self.buffers(buffer, "image", [[2, 3]], {})
+            )
+            (image,) = output.mm_items
+            feature = image.feature.materialize() if buffer is stub else image.feature
+            self.assertEqual(feature.dtype, torch.bfloat16)
+            self.assertEqual(feature.flatten()[:4].tolist(), [1.0, -1.0, 2.0, 0.0])
+            self.assertEqual(
+                image.model_specific_data, {"num_tokens": 2, "is_dynamic": True}
+            )
+            self.assertIsNone(output.mrope_positions)
+            self.assertEqual(output.im_start_id, 19)
+
+    def test_video_carries_frames_and_evs_kwargs(self):
+        """One item holds the request's videos. EVS (a pruning rate above 0) adds
+        each video's frame-group count with its 64x96 tile's 2x3 token grid."""
+        evs = {
+            "thw_grids": [(1, 2, 3), (1, 2, 3)],
+            "pre_chunked_input_ids": [7, 19, 18, 18, 20, 19, 18, 20],
+        }
+        for pruning_rate, kwargs in ((0.7, evs), (0.0, {})):
+            with self.subTest(pruning_rate=pruning_rate):
+                nemotron = msgspec.structs.replace(
+                    self.SPEC.nemotron, video_pruning_rate=pruning_rate
+                )
+                output = RustMmProcessor.wrap_encoded(
+                    msgspec.structs.replace(self.SPEC, nemotron=nemotron),
+                    self.buffers(
+                        np.zeros((3, 3, 64, 96), dtype=np.uint16),
+                        "video",
+                        [[2, 3], [6, 6]],
+                        {"frames_per_video": [2, 1], "frame_groups": [1, 1]},
+                    ),
+                )
+                self.assertEqual(
+                    output.mm_items[0].model_specific_data,
+                    {"frames_per_video": [2, 1], **kwargs},
+                )
+
+
 class FakeShmBuffer:
     """The Rust extension's ``ShmBuffer`` contract: it owns the unlink until
     ``release()`` hands it to the stubs, or ``discard()`` unlinks now."""
@@ -324,7 +414,7 @@ class TestWrapEncodedShm(TestWrapEncoded):
         wrapper neither releases nor discards; that is the drain loop's call."""
         features = np.arange(30, dtype=np.float32)
         meta = msgspec.msgpack.decode(self.meta().tobytes())
-        del meta["items"][1]["model_specific_data"]["image_grid_thw"]
+        del meta["items"][1]["model_specific_data"]
         buffers = {
             "mm.mrope": np.arange(30, dtype=np.int64).reshape(3, 10),
             "mm.meta": np.frombuffer(msgspec.msgpack.encode(meta), dtype=np.uint8),
@@ -408,7 +498,7 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
 
     def test_wrap_failure_rejects_request_and_discards_segments(self):
         meta = msgspec.msgpack.decode(self.meta().tobytes())
-        del meta["items"][1]["model_specific_data"]["image_grid_thw"]
+        del meta["items"][1]["model_specific_data"]
         header = self._header("r1")
         server, errors = self._server(
             header,

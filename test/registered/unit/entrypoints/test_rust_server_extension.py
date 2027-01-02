@@ -21,6 +21,9 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.io_struct import flatten_output_ids  # noqa: E402
 from sglang.srt.managers.req import Req  # noqa: E402
+from sglang.srt.multimodal.processors.base_processor import (  # noqa: E402
+    MultimodalSpecialTokens,
+)
 from sglang.srt.rust_server import server as server_module  # noqa: E402
 from sglang.srt.rust_server.server import RustServer  # noqa: E402
 
@@ -1430,6 +1433,47 @@ class TestRustServerExtension(CustomTestCase):
             self.assertEqual(instance._allowed_encoder_urls, {"http://e1:30000"})
             instance.server.start_mm_workers.assert_not_called()
             resolve_mm.assert_not_called()
+
+    def test_what_the_rust_spec_cannot_serve_launches_on_the_python_processor(self):
+        """A knob that the Rust spec refuses, or a placeholder token that the Python
+        processor declares for a medium the Rust pipeline lacks, must not fail the launch."""
+        serves_images = Mock(return_value=SimpleNamespace(modalities=["image"]))
+
+        def resolve(model_type, *, build=serves_images, **token_ids):
+            scheduler = SimpleNamespace(
+                server_args=sentinel.server_args,
+                processor=sentinel.processor,
+                model_config=SimpleNamespace(
+                    hf_config=SimpleNamespace(model_type=model_type)
+                ),
+                _mm_processor=SimpleNamespace(
+                    mm_tokens=MultimodalSpecialTokens(**token_ids)
+                ),
+            )
+            with (
+                patch.object(server_module, "RustMmProcessor") as processor,
+                patch.object(RustServer, "_build_mm_spec", build),
+            ):
+                processor.return_value.resolve_spec.return_value = sentinel.mm_spec
+                return RustServer._resolve_multimodal(scheduler)
+
+        refuses = Mock(side_effect=ValueError("do_normalize"))
+        with self.assertLogs(server_module.logger, level="WARNING") as log:
+            self.assertIsNone(resolve("qwen3_vl", build=refuses))
+        self.assertIn("do_normalize", log.output[0])
+        media = dict(image_token_id=1, video_token_id=2)
+        with self.assertLogs(server_module.logger, level="INFO") as log:
+            self.assertIsNone(resolve("qwen3_vl", **media, audio_token_id=3))
+        self.assertEqual(
+            log.output,
+            [
+                "INFO:sglang.srt.rust_server.server:rust server: the Rust MM "
+                "pipeline lacks audio, video input; the Rust MM workers run "
+                "SGLang's Python multimodal processor"
+            ],
+        )
+        # Qwen2/2.5-VL refuse video per request instead.
+        self.assertIs(resolve("qwen2_5_vl", **media), sentinel.mm_spec)
 
     def test_encoder_handoff_selects_the_receivers_encoder(self):
         from sglang.srt.multimodal.modality import Modality

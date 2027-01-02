@@ -39,7 +39,10 @@ mod tool_call;
 #[cfg(any(feature = "render", feature = "openai"))]
 pub use chat_protocol::{MEDIA_PART_TYPES, has_media_parts, is_media_part_type};
 #[cfg(feature = "render")]
-pub use chat_protocol::{normalize_tokenize_chat_options, parse_chat_input_ids, pydantic_bool};
+pub use chat_protocol::{
+    normalize_tokenize_chat_options, parse_chat_input_ids, pydantic_bool, pydantic_float,
+    pydantic_int,
+};
 #[cfg(all(feature = "render", feature = "openai"))]
 pub use deepseek_output::{
     DeepSeekDelta, DeepSeekFinish, DeepSeekOutput, DeepSeekOutputOptions, DeepSeekOutputParser,
@@ -48,8 +51,8 @@ pub use deepseek_output::{
 pub use error::ProcessorError;
 #[cfg(feature = "mm")]
 pub use mm::{
-    MmDecoded, MmOutput, MmOutputItem, MmProcessor, MmVideo, VideoConfig, VideoHints,
-    VideoSampling, frame_indices,
+    MmDecoded, MmOutput, MmOutputItem, MmProcessor, MmVideo, NemotronValues, NoText, SourceFrames,
+    VideoConfig, VideoHints, VideoPolicy, VideoSampling, frame_indices, spec_from_model_dir,
 };
 pub use model_files::{resolve_model_file, resolve_tokenizer_file};
 #[cfg(feature = "parser")]
@@ -66,9 +69,9 @@ pub use render::{
     ChatFormatter, ChatFormatterOptions, ChatForwardingScope, ChatPrepareOptions,
     DeepSeekTokenizer, EncodedPrompt, MediaKind, MediaPlaceholders, MediaPrompt, MediaRef,
     OneOrMany, PreparedChat, TemplateArgs, TemplateError, ThinkingTemplates, ValidatedChat,
-    ValidatedTokenizeChat, continues_final_message, extract_images, extract_videos,
-    has_image_parts, load_chat_formatter, requested_effort, requested_thinking,
-    select_chat_formatter,
+    ValidatedTokenizeChat, continues_final_message, extract_images, has_image_parts,
+    load_chat_formatter, requested_effort, requested_thinking, select_chat_formatter,
+    video_url_objects,
 };
 #[cfg(any(feature = "parser", feature = "openai"))]
 pub use think::{ReasoningOptions, continuation_in_reasoning, prompt_starts_in_reasoning};

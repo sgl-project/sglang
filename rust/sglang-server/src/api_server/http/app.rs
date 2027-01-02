@@ -118,7 +118,7 @@ fn vlm_warmup(
         None => chat_formatter
             .ok_or_else(|| "this model has no usable chat template".to_string())
             .and_then(|formatter| {
-                let request = serde_json::from_value(serde_json::json!({
+                let body = serde_json::json!({
                     "model": server_args.served_model_name,
                     "messages": [{
                         "role": "user",
@@ -127,13 +127,8 @@ fn vlm_warmup(
                             {"type": "text", "text": "Describe the image."},
                         ],
                     }],
-                }))
-                .map_err(|e| e.to_string())?;
-                openai::render_chat_prompt(
-                    formatter,
-                    &request,
-                    &server_args.default_chat_template_kwargs,
-                )
+                });
+                openai::render_warmup_chat(formatter, body, server_args)
             })
             .map(|rendered| VlmWarmupPrompt::Rendered(Box::new(rendered))),
     };
@@ -704,5 +699,21 @@ mod tests {
             warmup.await.unwrap();
             assert!(core.is_ready(), "{case}");
         }
+    }
+
+    /// An Inkling VLM warms up with the -101 that marks its image.
+    #[test]
+    fn inkling_vlm_warmup_renders_its_image() {
+        use super::openai::test_utils::inkling;
+        let mut server_args = ServerArgs {
+            vlm_warmup_image_base64: Some("UE5H".into()),
+            ..Default::default()
+        };
+        server_args.model_config.model_type = Some("inkling_mm_model".into());
+        let warmup = vlm_warmup(&server_args, Some(&inkling())).unwrap().unwrap();
+        let VlmWarmupPrompt::Rendered(chat) = warmup.prompt else {
+            panic!("the warmup message must render");
+        };
+        assert_eq!(chat.image_placeholder, Some(-101));
     }
 }

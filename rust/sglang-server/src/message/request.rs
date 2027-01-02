@@ -642,6 +642,7 @@ pub fn into_requests(
                 ext: None,
                 // Native `/generate` sets it from its header.
                 prefill_received_ts: None,
+                mm_feature_spans: Vec::new(),
                 dispatch_finish_time: DispatchFinishTime::default(),
                 unpushed: None,
             }
@@ -892,6 +893,9 @@ pub struct GenerateRequest {
     /// `x-override-pd-prefill-received-ts`, and the time to first token
     /// counts from it. Never sent to the scheduler.
     pub prefill_received_ts: Option<f64>,
+    /// Each feature run's inclusive span in `input_ids`, set with `mm_buffers`. The final
+    /// id check skips them: a family may keep an id outside the vocabulary there (Inkling's -101).
+    pub mm_feature_spans: Vec<(u32, u32)>,
     /// When the request was handed to the scheduler, set by the stage that
     /// pushes it.
     pub dispatch_finish_time: DispatchFinishTime,

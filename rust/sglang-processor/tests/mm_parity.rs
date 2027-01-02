@@ -22,7 +22,8 @@ use sglang_processor::dynamo_multimodal::video_decode::{
 };
 use sglang_processor::dynamo_multimodal::{MmError, content_hash_bytes};
 use sglang_processor::{
-    MmDecoded, MmOutput, MmProcessor, MmVideo, VideoHints, VideoSampling, frame_indices,
+    MmDecoded, MmOutput, MmOutputItem, MmProcessor, MmVideo, NemotronValues, NoText, SourceFrames,
+    VideoHints, VideoPolicy, VideoSampling, frame_indices, spec_from_model_dir,
 };
 use sha2::{Digest, Sha256};
 
@@ -126,10 +127,12 @@ fn check_video_case(case: &Value) -> Result<(), String> {
         .map(|bytes| MmVideo { bytes, hints })
         .collect();
     let images: Vec<&[u8]> = images.iter().map(Vec::as_slice).collect();
-    let processor = MmProcessor::from_spec(spec, sampling.clone()).map_err(|e| e.to_string())?;
+    let processor = MmProcessor::from_spec(spec, sampling.clone().map(VideoPolicy::Qwen))
+        .map_err(|e| e.to_string())?
+        .with_presize_filter(Resample::AtenF32Bilinear);
     let Some(expected) = case.get("expected") else {
         let empty = Timestamps(HashMap::new());
-        return match processor.process_media(&input_ids, &images, &media, &empty) {
+        return match processor.process_media(&input_ids, &images, &media, &[], &empty) {
             Ok(_) => Err(format!("SGLang rejects this case: {}", case["error"])),
             Err(_) => Ok(()),
         };
@@ -144,8 +147,8 @@ fn check_video_case(case: &Value) -> Result<(), String> {
         decoded.push(check_video_stages(bytes, &sampling, &hints, stages)?);
     }
     let text = Timestamps(serde_json::from_value(expected["timestamp_ids"].clone()).unwrap());
-    let output =
-        (processor.process_media(&input_ids, &images, &media, &text)).map_err(|e| e.to_string())?;
+    let output = (processor.process_media(&input_ids, &images, &media, &[], &text))
+        .map_err(|e| e.to_string())?;
     let actual = case_summary(&output);
     let from_decoded = (processor.process_decoded(&input_ids, decoded, &text))
         .map_err(|e| format!("process_decoded: {e}"))?;
@@ -268,7 +271,7 @@ fn items_follow_python_order_when_a_video_comes_first() {
     let case = video_case("image then video");
     let spec: ProcessorSpec = serde_json::from_value(case["spec"].clone()).unwrap();
     let sampling = serde_json::from_value(case["spec"]["video_sampling"].clone()).unwrap();
-    let processor = MmProcessor::from_spec(spec, sampling).unwrap();
+    let processor = MmProcessor::from_spec(spec, Some(VideoPolicy::Qwen(sampling))).unwrap();
     let image = fixture_bytes("images", &case["images"]).remove(0);
     let video = fixture_bytes("videos", &case["videos"]).remove(0);
     // `image then video`'s prompt is `[image block, video block, text..]`.
@@ -283,7 +286,7 @@ fn items_follow_python_order_when_a_video_comes_first() {
     let text =
         Timestamps(serde_json::from_value(case["expected"]["timestamp_ids"].clone()).unwrap());
     let output = processor
-        .process_media(&swapped, &[&image], &videos, &text)
+        .process_media(&swapped, &[&image], &videos, &[], &text)
         .unwrap();
     let modalities: Vec<Modality> = output.items.iter().map(|item| item.modality).collect();
     assert_eq!(modalities, [Modality::Image, Modality::Video]);
@@ -302,7 +305,9 @@ fn decoded_items_keep_the_callers_order() {
     let spec: ProcessorSpec = serde_json::from_value(case["spec"].clone()).unwrap();
     let sampling: VideoSampling =
         serde_json::from_value(case["spec"]["video_sampling"].clone()).unwrap();
-    let processor = MmProcessor::from_spec(spec, Some(sampling.clone())).unwrap();
+    let processor = MmProcessor::from_spec(spec, Some(VideoPolicy::Qwen(sampling.clone())))
+        .unwrap()
+        .with_presize_filter(Resample::AtenF32Bilinear);
     let image = fixture_bytes("images", &case["images"]).remove(0);
     let video = fixture_bytes("videos", &case["videos"]).remove(0);
     let ids: Vec<i32> = (case["input_ids"].as_array().unwrap().iter())
@@ -315,7 +320,7 @@ fn decoded_items_keep_the_callers_order() {
         hints: VideoHints::default(),
     }];
     let media = processor
-        .process_media(&ids, &[&image], &videos, &text)
+        .process_media(&ids, &[&image], &videos, &[], &text)
         .unwrap();
     let stages = &case["expected"]["video_stages"][0];
     let decoded = vec![
@@ -348,18 +353,8 @@ fn decoded_items_must_fill_the_placeholders() {
     let ids: Vec<i32> = (case["input_ids"].as_array().unwrap().iter())
         .map(|id| id.as_i64().unwrap() as i32)
         .collect();
-    let video = MmDecoded {
-        media: DecodedMedia::Video {
-            rgb: vec![0; 2 * 32 * 32 * 3],
-            height: 32,
-            width: 32,
-            frame_indices: vec![0, 1],
-            fps: 1.0,
-        },
-        hash: 0,
-    };
     let items = vec![
-        video,
+        black_video((32, 32), &[0, 1]),
         decode_image(&image).unwrap(),
         decode_image(&image).unwrap(),
     ];
@@ -372,6 +367,326 @@ fn decoded_items_must_fill_the_placeholders() {
         error,
         "prompt has 1 image, 1 video placeholder(s) but the request has 1 video, 2 image item(s)"
     );
+}
+
+struct Texts;
+
+impl TextEncoder for Texts {
+    fn encode(&self, _text: &str) -> sglang_processor::dynamo_multimodal::Result<Vec<i32>> {
+        Ok(vec![0])
+    }
+
+    fn decode(&self, _ids: &[i32]) -> sglang_processor::dynamo_multimodal::Result<String> {
+        Ok("hi<video>there<video>".into())
+    }
+}
+
+/// Values from Python's GLM processor: a request's videos share one token budget, so the
+/// family takes them in one call, and a request's `fps` lowers the processor's 2 fps.
+#[test]
+fn glm_videos_match_python() {
+    let dir = fixtures().join("glm-5.3-flash");
+    let run = |patch: Value, clips: Value, fps| {
+        let (spec, video) = spec_from_model_dir(&dir, None).unwrap();
+        let spec = spec.merge_patch(patch.as_object().unwrap()).unwrap();
+        let hints = VideoHints {
+            fps,
+            ..Default::default()
+        };
+        let clips = fixture_bytes("videos", &clips);
+        let videos: Vec<MmVideo> = (clips.iter())
+            .map(|bytes| MmVideo { bytes, hints })
+            .collect();
+        let ids = [154832, 154855, 154833].repeat(clips.len());
+        let processor = MmProcessor::from_spec(spec, video).unwrap();
+        case_summary(&(processor.process_media(&ids, &[], &videos, &[], &Texts)).unwrap())
+    };
+    let budget = json!({"video": {"max_image_tokens": 32}});
+    let clips = json!(["vp9_64x48_300f.webm", "vp9_64x48_30f.webm"]);
+    assert_eq!(
+        run(budget, clips, None)["grids"],
+        json!([[10, 2, 2], [1, 4, 6]])
+    );
+    let slow = run(json!({}), json!(["vp9_64x48_300f.webm"]), Some(1.0));
+    assert_eq!(slow["grids"], json!([[5, 4, 6]]));
+    assert_eq!(
+        slow["feature_sha256"],
+        json!(["546b0e288bfc3838e9e18acc3a53d03f9bd76ce4d906b8cbbfffd7eed6b815d2"])
+    );
+}
+
+/// SGLang's values at `--context-length 16384`.
+const NEMOTRON: NemotronValues = NemotronValues {
+    max_model_len: 16384,
+    video_target_num_patches: 1024,
+    video_maintain_aspect_ratio: true,
+    video_pruning_rate: 0.7,
+    desired_fps: 2.0,
+    max_frames: 128,
+};
+
+const NEMOTRON_DIR: &str = "nemotron-3.5-super-vl";
+
+fn checkpoint(name: &str, nemotron: Option<NemotronValues>) -> MmProcessor {
+    let (spec, video) = spec_from_model_dir(&fixtures().join(name), nemotron).unwrap();
+    MmProcessor::from_spec(spec, video).unwrap()
+}
+
+/// An item's int64 kwargs, each as `[name, shape, values]`.
+fn kwargs(item: &MmOutputItem) -> Vec<Value> {
+    (item.aux.iter())
+        .map(|(name, tensor)| match &tensor.data {
+            TensorData::I64(values) => json!([name, tensor.shape, values]),
+            _ => panic!("{name} is not int64"),
+        })
+        .collect()
+}
+
+fn black_video((height, width): (usize, usize), picked: &[u64]) -> MmDecoded {
+    MmDecoded {
+        media: DecodedMedia::Video {
+            rgb: vec![0; picked.len() * height * width * 3],
+            height,
+            width,
+            frame_indices: picked.to_vec(),
+            fps: 1.0,
+        },
+        hash: 0,
+    }
+}
+
+/// `nano_nemotron_vl.py` holds a request's videos in one item, and refuses videos whose
+/// frames resize to different sizes. Values from SGLang's processor.
+#[test]
+fn nemotron_merges_a_requests_videos_as_python() {
+    let wide = || black_video((90, 160), &[0, 19, 39, 59]);
+    let wide_b = black_video((90, 160), &[0, 19, 39]);
+    let portrait = || black_video((128, 96), &[0, 6, 12, 18, 24]);
+    let run = |target, videos| {
+        let values = NemotronValues {
+            video_target_num_patches: target,
+            ..NEMOTRON
+        };
+        let processor = checkpoint(NEMOTRON_DIR, Some(values));
+        let output = (processor.process_decoded(&[18, 18], videos, &Texts))
+            .map_err(|error| error.to_string())?;
+        let [item] = &output.items[..] else {
+            panic!("{} items", output.items.len());
+        };
+        let spans: Vec<u32> = (item.offsets.iter())
+            .map(|(start, end)| end - start + 1)
+            .collect();
+        Ok(json!([item.feature.shape, spans, kwargs(item)]))
+    };
+    assert_eq!(
+        run(1024, vec![wide(), wide_b]),
+        Ok(json!([
+            [7, 3, 384, 672],
+            [126, 126, 126, 126],
+            [
+                ["frames_per_video", [2], [4, 3]],
+                ["frame_groups", [2], [2, 2]]
+            ]
+        ]))
+    );
+    assert_eq!(
+        run(0, vec![wide(), portrait()]),
+        Ok(json!([
+            [9, 3, 224, 224],
+            [24, 25, 16, 16, 17],
+            [
+                ["frames_per_video", [2], [4, 5]],
+                ["frame_groups", [2], [2, 3]]
+            ]
+        ]))
+    );
+    // Python: "Videos in one request must resize to the same frame size".
+    assert_eq!(
+        run(1024, vec![wide(), portrait()]),
+        Err(
+            "nemotron_vl: tile_rule = native_round sizes every video by the first one; \
+             videos of different frame sizes are not supported"
+                .to_owned()
+        )
+    );
+}
+
+/// Values from Python's `get_video_target_size_and_feature_size`.
+#[test]
+fn nemotron_sizes_video_frames_as_python() {
+    let square = NemotronValues {
+        video_target_num_patches: 1000,
+        video_maintain_aspect_ratio: false,
+        ..NEMOTRON
+    };
+    for (values, height, width, want) in [
+        (NEMOTRON, 480, 720, [416, 608]),
+        (square, 480, 720, [480, 480]),
+    ] {
+        let processor = checkpoint(NEMOTRON_DIR, Some(values));
+        let clip = black_video((height, width), &[0]);
+        let output = (processor.process_decoded(&[18], vec![clip], &Texts)).unwrap();
+        assert_eq!(output.items[0].feature.shape[2..], want, "{height}x{width}");
+    }
+}
+
+/// `nano_nemotron_vl.py`'s text path: each of the request's videos takes the
+/// next `<video>` as the image token (18), and the text between encodes alone.
+#[test]
+fn nemotron_rewrites_one_video_placeholder_per_video() {
+    let processor = checkpoint(NEMOTRON_DIR, Some(NEMOTRON));
+    let rewrite = |videos| processor.rewrite_prompt(&[], videos, &Texts);
+    assert_eq!(rewrite(2).unwrap(), Some(vec![0, 18, 0, 18, 0]));
+    assert_eq!(
+        rewrite(1).unwrap_err().to_string(),
+        "Prompt has 2 video placeholders but 1 video inputs were provided"
+    );
+    assert!(rewrite(3).is_err());
+    assert_eq!(rewrite(0).unwrap(), None);
+}
+
+/// The server's values replace the checkpoint's, and a value the family refuses fails the spec.
+#[test]
+fn nemotron_server_values_replace_the_checkpoint_values() {
+    let resolve = |video_pruning_rate| {
+        let values = NemotronValues {
+            max_model_len: 8192,
+            video_pruning_rate,
+            desired_fps: 1.0,
+            max_frames: 64,
+            ..NEMOTRON
+        };
+        spec_from_model_dir(&fixtures().join(NEMOTRON_DIR), Some(values))
+    };
+    let (ProcessorSpec::NemotronVl(spec), policy) = resolve(0.0).unwrap() else {
+        panic!("a Nemotron spec");
+    };
+    let frames = SourceFrames::Nemotron {
+        fps: 1.0,
+        max_frames: 64,
+    };
+    assert_eq!(policy, Some(VideoPolicy::AtSource(frames)));
+    assert_eq!(spec.max_model_len, 8192);
+    assert_eq!(
+        resolve(1.0).unwrap_err().to_string(),
+        "nemotron_vl: pruning_rate must be in [0, 1)"
+    );
+}
+
+/// A PCM16 WAV whose header declares `frames` frames over one real frame.
+fn wav_declaring(channels: u32, rate: u32, frames: u32) -> Vec<u8> {
+    let frame = channels * 2;
+    let data = frames * frame;
+    let mut wav = [b"RIFF".as_slice(), &(36 + data).to_le_bytes(), b"WAVEfmt "].concat();
+    for field in [16, channels << 16 | 1, rate, rate * frame, 16 << 16 | frame] {
+        wav.extend(u32::to_le_bytes(field));
+    }
+    let sample = vec![0; frame as usize];
+    [wav.as_slice(), b"data", &data.to_le_bytes(), &sample].concat()
+}
+
+/// Input that Python serves and the Rust families do not is the request's fault. A header of
+/// 335544320 frames, `load_audio`'s `MAX_DECODED_BYTES` of float32, fails on its missing data.
+#[test]
+fn python_only_inputs_are_client_errors() {
+    let nemotron = checkpoint(NEMOTRON_DIR, Some(NEMOTRON));
+    let muse = checkpoint("muse-spark-open-816b-a42b-quark-mxfp4", None);
+    let image = fixture_bytes("images", &json!(["rgb_333x251.jpg"])).remove(0);
+    let mixed = vec![decode_image(&image).unwrap(), black_video((90, 160), &[0])];
+    let audio = |bytes: &[u8]| muse.process_media(&[200038], &[], &[], &[bytes], &NoText);
+    for (result, want) in [
+        (
+            nemotron.process_decoded(&[18, 18], mixed, &NoText),
+            "this family does not take mixed-modality prompts",
+        ),
+        (
+            muse.process(&[40, 3405, 42], &[&image]),
+            "muse_spark: the prompt has 0 media placeholder(s) but 1 media item(s)",
+        ),
+        (
+            audio(&wav_declaring(1, 16_000, 1)),
+            "muse_spark: audio must be resampled to 24000 Hz, not 16000 Hz",
+        ),
+        (
+            audio(&wav_declaring(3, 24_000, 1)),
+            "audio: only mono and stereo streams are supported",
+        ),
+        (
+            audio(b"OggS"),
+            "audio: only WAV and FLAC input is supported",
+        ),
+        (
+            audio(&wav_declaring(1, 24_000, 335_544_320)),
+            "audio: invalid packet",
+        ),
+        (
+            audio(&wav_declaring(1, 24_000, 335_544_321)),
+            "audio: declared frame limit exceeded",
+        ),
+    ] {
+        let Err(sglang_processor::ProcessorError::InvalidRequest(message)) = result else {
+            panic!("{want}: not a client error");
+        };
+        assert_eq!(message, want);
+    }
+}
+
+/// One image's items with Python's spans, feature shapes and kwargs: K2.5's EXIF-transposed
+/// grid under Qwen's name, DeepSeek's grid as two scalars, one Llama 4 item per feature run.
+#[test]
+fn items_bind_as_python_items() {
+    let deepseek = json!({
+        "family": "deepseek_v41", "image_token_id": 129264, "vision_patch_size": 14,
+        "vision_downsample_ratio": 3, "vision_min_pixels": 295936, "vision_max_n_token": 1024,
+    });
+    let kimi = json!({
+        "family": "kimi_k25", "image_token_id": 163605, "patch_size": 14, "merge_kernel_size": 2,
+        "in_patch_limit": 16384, "patch_limit_on_one_side": 512, "image_mean": [0.5, 0.5, 0.5],
+        "image_std": [0.5, 0.5, 0.5], "fixed_output_tokens": null,
+    });
+    let llama = json!({
+        "family": "llama4", "image_start_id": 200080, "image_end_id": 200081, "image_id": 200090,
+        "patch_id": 200092, "tile_x_separator_id": 200084, "tile_y_separator_id": 200085,
+        "tile_size": 336, "max_patches": 16, "tokens_per_tile": 144,
+        "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5],
+    });
+    let items = |spec: &Value, image: &str, ids: &[i32]| {
+        let spec = serde_json::from_value(spec.clone()).unwrap();
+        let image = fixture_bytes("images", &json!([image])).remove(0);
+        let output = (MmProcessor::from_spec(spec, None).unwrap())
+            .process(ids, &[&image])
+            .unwrap();
+        (output.items.iter())
+            .map(|item| json!([item.offsets, item.feature.shape, kwargs(item)]))
+            .collect::<Vec<Value>>()
+    };
+    let kimi_ids = [
+        13258, 25, 220, 163602, 4017, 163603, 163605, 163604, 48848, 13,
+    ];
+    assert_eq!(
+        items(&kimi, "exif_orientation6_64x48.jpg", &kimi_ids),
+        [json!([
+            [[6, 11]],
+            [24, 3, 14, 14],
+            [["image_grid_thw", [3], [1, 6, 4]]]
+        ])]
+    );
+    assert_eq!(
+        items(&deepseek, "rgba_80x60.png", &[18948, 28, 129264, 72188, 16]),
+        [json!([
+            [[2, 195]],
+            [1530, 3, 14, 14],
+            [["n_vit_h", [], [34]], ["n_vit_w", [], [45]]]
+        ])]
+    );
+    let llama_ids = [
+        200000, 200005, 1556, 200006, 368, 200090, 51212, 26, 200008, 200005, 140680, 200006, 368,
+    ];
+    let runs = [6, 151, 296, 441, 586, 731, 877];
+    let expected: Vec<Value> = (runs.iter())
+        .map(|&start| json!([[[start, start + 143]], [1, 3, 336, 336], []]))
+        .collect();
+    assert_eq!(items(&llama, "large_800x600.jpg", &llama_ids), expected);
 }
 
 /// Every field a video case compares, from one output.
@@ -409,7 +724,7 @@ fn summary(output: &MmOutput) -> Value {
     let grids: Vec<Value> = (output.items.iter())
         .map(|item| {
             let (_, grid) = (item.aux.iter())
-                .find(|(name, _)| name.ends_with("_grid_thw"))
+                .find(|(name, _)| *name == format!("{:?}_grid_thw", item.modality).to_lowercase())
                 .expect("missing a grid");
             let TensorData::I64(grid) = &grid.data else {
                 panic!("image_grid_thw is i64");

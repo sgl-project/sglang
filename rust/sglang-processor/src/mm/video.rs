@@ -4,6 +4,10 @@
 //! (`preprocess_video`), all from `multimodal/qwen_vl_media_processing.py`.
 
 use dynamo_multimodal::MmError;
+use dynamo_multimodal::image::resize::Resample;
+use dynamo_multimodal::models::muse_spark::MuseSparkVideoSpec;
+use dynamo_multimodal::video::VideoOptions;
+use dynamo_multimodal::video::sample::{FrameRule, GlmWalk, RequestFps, SparseClip, plan_frames};
 
 /// The keys of `--mm-process-config {"video": ...}` that `preprocess_video`
 /// reads; a request's hints replace some of them ([`VideoConfig::with_hints`]).
@@ -46,6 +50,69 @@ pub struct VideoSampling {
     pub min_pixels: f64,
     pub max_pixels: f64,
     pub total_pixels: f64,
+}
+
+/// How SGLang picks a video's frames ahead of the model's family processor.
+#[derive(Clone, Debug, PartialEq)]
+pub enum VideoPolicy {
+    /// `qwen_vl_media_processing.py`: `smart_nframes`, then the pre-resize.
+    Qwen(VideoSampling),
+    /// Frames picked and decoded at the source size, and resized after that.
+    AtSource(SourceFrames),
+}
+
+/// How a policy that decodes at the source size picks a video's frames.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SourceFrames {
+    /// `glm4v.py::glm_sample_frame_indices`. A request's hints lower `fps` and `max_frames`.
+    Glm { fps: f64, max_frames: u32 },
+    /// `nano_nemotron_vl.py::parse_video` at the processor's `desired_fps` and `max_frames`.
+    Nemotron { fps: f64, max_frames: u32 },
+    /// `muse_spark_omni.py::_video_frames`, from the checkpoint's `video_processor` values.
+    Muse(MuseSparkVideoSpec),
+}
+
+impl SourceFrames {
+    /// The frames kept under `hints`, from torchcodec's `len()` and `average_fps`.
+    pub(crate) fn select(
+        &self,
+        hints: &VideoHints,
+        total: u64,
+        average_fps: f64,
+    ) -> Result<Vec<u64>, MmError> {
+        match *self {
+            // `glm_processor_video_config` copies the HF processor's `max_frames`, so
+            // `glm_sample_frame_indices` runs, never HF's `sample_frames`.
+            Self::Glm { fps, max_frames } => {
+                let unread = (hints.num_frames.map(|_| "num_frames"))
+                    .or(hints.min_frames.map(|_| "min_frames"));
+                if let Some(hint) = unread {
+                    return Err(MmError::invalid_input(format!(
+                        "video input does not take the `{hint}` hint"
+                    )));
+                }
+                let walk = FrameRule::GlmWalk(GlmWalk {
+                    fps,
+                    max_frames,
+                    step_divisor: 1,
+                    sparse_clip: SparseClip::Walk,
+                });
+                // `_clamp_glm_video_request_config`: a hint only lowers the server's value.
+                let hints = VideoOptions {
+                    fps: hints.fps,
+                    max_frames: hints.max_frames.map(|n| n.try_into().unwrap_or(0)),
+                    num_frames: None,
+                };
+                let rule = walk.limit(&hints, RequestFps::AtMost)?; // codespell:ignore atmost
+                let duration = total as f64 / average_fps;
+                plan_frames(&rule, total, average_fps, Some(duration))
+            }
+            Self::Nemotron { fps, max_frames } => {
+                Ok(sample_video_frames(total, average_fps, fps, max_frames))
+            }
+            Self::Muse(ref spec) => spec.frame_indices(total, average_fps),
+        }
+    }
 }
 
 /// `MAX_RATIO` of SGLang's `smart_resize`.
@@ -161,6 +228,19 @@ pub fn frame_indices(total_frames: u64, num_frames: u64) -> Vec<u64> {
     indices
 }
 
+/// `media_io.py::sample_video_frames`: up to `max_frames` frames at
+/// `min(desired_fps, average_fps)`, at least one, spread by an int `np.linspace`.
+fn sample_video_frames(
+    total_frames: u64,
+    average_fps: f64,
+    desired_fps: f64,
+    max_frames: u32,
+) -> Vec<u64> {
+    let duration = total_frames as f64 / average_fps;
+    let num_frames = (duration * desired_fps.min(average_fps)).floor() as u64;
+    frame_indices(total_frames, num_frames.min(max_frames.into()).max(1))
+}
+
 /// SGLang's own `smart_resize` (not HF's): sides round to `factor` with a
 /// floor of `factor`, then shrink or grow toward the pixel bounds.
 fn smart_resize(
@@ -204,9 +284,45 @@ fn floor_by_factor(number: f64, factor: f64) -> f64 {
     (number / factor).floor() * factor
 }
 
+/// `preprocess_video`'s bilinear kernel under ATen's `compute_cpu_capability`: AVX2 and
+/// AVX-512 sum alike and round unlike DEFAULT, which `ATEN_CPU_CAPABILITY=default` forces.
+fn presize_filter(aten_cpu_capability: Option<&str>, avx2_fma: bool) -> Resample {
+    if avx2_fma && aten_cpu_capability != Some("default") {
+        Resample::AtenF32BilinearAvx2
+    } else {
+        Resample::AtenF32Bilinear
+    }
+}
+
+pub(crate) fn host_presize_filter() -> Resample {
+    #[cfg(target_arch = "x86_64")]
+    let avx2_fma =
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
+    #[cfg(not(target_arch = "x86_64"))]
+    let avx2_fma = false;
+    presize_filter(
+        std::env::var("ATEN_CPU_CAPABILITY").ok().as_deref(),
+        avx2_fma,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Values from torch 2.14.1's `torch.backends.cpu.get_cpu_capability()`
+    /// under each `ATEN_CPU_CAPABILITY`, on hosts with and without AVX2.
+    #[test]
+    fn presize_filter_follows_torch_dispatch() {
+        let cases = [
+            (None, true, Resample::AtenF32BilinearAvx2),
+            (Some("default"), true, Resample::AtenF32Bilinear),
+            (None, false, Resample::AtenF32Bilinear),
+        ];
+        for (env, avx2_fma, want) in cases {
+            assert_eq!(presize_filter(env, avx2_fma), want, "{env:?} {avx2_fma}");
+        }
+    }
 
     /// `qwen_vl_media_processing.py`'s constants with `VIDEO_MAX_PIXELS` unset.
     fn sampling() -> VideoSampling {
@@ -301,6 +417,65 @@ mod tests {
         // np.unique(np.linspace(0, 4, 9, dtype=np.int64))
         assert_eq!(frame_indices(5, 9), [0, 1, 2, 3, 4]);
         assert!(frame_indices(0, 2).is_empty());
+    }
+
+    /// Values from Python's `media_io.sample_video_frames(video, desired_fps=2, max_frames=128)`.
+    #[test]
+    fn sample_video_frames_matches_python() {
+        let sample = |total, fps| sample_video_frames(total, fps, 2.0, 128);
+        assert_eq!(
+            sample(180, 30.0),
+            [0, 16, 32, 48, 65, 81, 97, 113, 130, 146, 162, 179]
+        );
+        assert_eq!(sample(25, 23.976), [0, 24]);
+        assert_eq!(sample(7, 0.0), [0]);
+        assert_eq!(sample(3000, 10.0).len(), 128);
+    }
+
+    /// Values from Python's `_clamp_glm_video_request_config`, then
+    /// `glm_sample_frame_indices`, for a 300-frame clip at 30 fps.
+    #[test]
+    fn hints_only_lower_the_sampling_as_in_python() {
+        let pick = |hints, max_frames| {
+            let glm = SourceFrames::Glm {
+                fps: 2.0,
+                max_frames,
+            };
+            glm.select(&hints, 300, 30.0)
+        };
+        let lower = |fps, max_frames| VideoHints {
+            fps,
+            max_frames,
+            ..Default::default()
+        };
+        let every = |step| (0..300).step_by(step).collect::<Vec<u64>>();
+        for (fps, hint, max_frames, want) in [
+            (Some(4.0), None, 2048, every(15)),
+            (Some(1.0), Some(4), 2048, vec![0, 99, 199, 299]),
+            (None, Some(16), 8, vec![0, 42, 85, 128, 170, 213, 256, 299]),
+        ] {
+            assert_eq!(
+                pick(lower(fps, hint), max_frames).unwrap(),
+                want,
+                "{fps:?} {hint:?}"
+            );
+        }
+        for (fps, hint) in [(Some(0.0), None), (Some(f64::NAN), None), (None, Some(0))] {
+            assert!(pick(lower(fps, hint), 2048).is_err(), "{fps:?} {hint:?}");
+        }
+        for (name, num_frames, min_frames) in
+            [("num_frames", Some(6), None), ("min_frames", None, Some(2))]
+        {
+            let hints = VideoHints {
+                num_frames,
+                min_frames,
+                ..Default::default()
+            };
+            assert_eq!(
+                pick(hints, 8).unwrap_err().to_string(),
+                format!("video input does not take the `{name}` hint")
+            );
+        }
     }
 
     /// Values from Python's `preprocess_video` sizing.

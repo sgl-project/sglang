@@ -12,9 +12,9 @@ use futures::future::BoxFuture;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use sglang_mm::pipeline::{Tensor, TensorData};
-use sglang_processor::MmOutput;
 use sglang_processor::dynamo_multimodal::audio::decode::DecodeLimits as AudioDecodeLimits;
 use sglang_processor::dynamo_multimodal::processor::{self as dynamo, PositionOutput};
+use sglang_processor::{MmOutput, SourceFrames, VideoPolicy};
 
 use super::encoded::{MRope, MmEncodedEntry, MmEncodedItem, MmMeta, MmMetaValue, MmModality};
 use crate::message::buffers::{Buffer, BufferData, BufferStore, ExternalBuffer};
@@ -306,9 +306,11 @@ pub type OffloadFuture = BoxFuture<'static, Result<Box<dyn Any + Send>, MediaErr
 struct BuiltinMmProcessor {
     pipeline: sglang_processor::MmProcessor,
     audio: Option<AudioInput>,
-    /// Encodes a video's timestamp text; `None` (no video spec, or no tokenizer as under
-    /// `skip_tokenizer_init`) refuses video.
-    text: Option<TimestampText>,
+    /// Encodes the text an expansion inserts, such as a video's timestamps; `None`
+    /// (no tokenizer, as under `skip_tokenizer_init`) refuses video.
+    text: Option<ExpansionText>,
+    /// `kimi_common.py` takes an image's identity from its processor, never from a caller.
+    refuses_caller_hashes: bool,
 }
 
 /// Admission data for a single audio item with a start/pad/end placeholder.
@@ -331,14 +333,23 @@ impl AudioInput {
     }
 }
 
-/// The server's tokenizer as `Qwen3VLProcessor` uses it for timestamps:
-/// `tokenizer.encode(text, add_special_tokens=False)`.
-struct TimestampText(Arc<sglang_processor::DynamoTokenizer>);
+/// The server's tokenizer as the Python processors encode the text an expansion
+/// inserts: `tokenizer.encode(text, add_special_tokens=False)`.
+struct ExpansionText(Arc<sglang_processor::DynamoTokenizer>);
 
-impl dynamo::TextEncoder for TimestampText {
+impl dynamo::TextEncoder for ExpansionText {
     fn encode(&self, text: &str) -> sglang_processor::dynamo_multimodal::Result<Vec<i32>> {
         use sglang_processor::TextTokenizer;
         (self.0.encode(text, false))
+            .map_err(|e| sglang_processor::dynamo_multimodal::MmError::internal(e.to_string()))
+    }
+
+    /// `tokenizer.decode(ids, skip_special_tokens=False)`, as `nano_nemotron_vl.py`
+    /// reads a prompt of ids before its text path.
+    fn decode(&self, ids: &[i32]) -> sglang_processor::dynamo_multimodal::Result<String> {
+        let ids: Vec<u32> = ids.iter().map(|&id| id as u32).collect();
+        (self.0.tokenizer().decode(&ids, false))
+            .map(String::from)
             .map_err(|e| sglang_processor::dynamo_multimodal::MmError::internal(e.to_string()))
     }
 }
@@ -351,6 +362,9 @@ impl MmProcessor for BuiltinMmProcessor {
     }
 
     fn check_media(&self, mm: &MmData) -> Result<(), String> {
+        if self.refuses_caller_hashes && !mm.mm_hashes.is_empty() {
+            return Err("Caller-supplied mm_hashes are not supported for Kimi.".into());
+        }
         if self.audio.is_some() {
             if mm.audio_data.len() != 1 || !mm.image_data.is_empty() || !mm.video_data.is_empty() {
                 return Err(
@@ -364,24 +378,51 @@ impl MmProcessor for BuiltinMmProcessor {
             }
             return Ok(());
         }
-        if !mm.audio_data.is_empty() {
+        if !mm.audio_data.is_empty() && !self.pipeline.takes_audio() {
             return Err("unsupported modality: audio input".into());
         }
+        // Python's `load_audio` refuses an audio object.
+        if (mm.audio_data.iter()).any(|item| matches!(item, MmItem::Ref { .. })) {
+            return Err("unsupported audio input type: an audio object".into());
+        }
+        let video_policy = self.pipeline.video_policy();
+        // GLM's budgets are ignored: dynamo-multimodal has no per-request budget. The
+        // object-refusing processors hand a video to `load_video`, which takes no object.
+        let (takes_budgets, refuses_objects) = match video_policy {
+            Some(VideoPolicy::AtSource(SourceFrames::Glm { .. })) => (true, false),
+            Some(VideoPolicy::AtSource(SourceFrames::Nemotron { .. } | SourceFrames::Muse(_))) => {
+                (false, true)
+            }
+            Some(VideoPolicy::Qwen(_)) | None => (false, false),
+        };
         for item in &mm.video_data {
             let MmItem::Ref { hints, .. } = item else {
                 continue;
             };
-            let ignored = (hints.detail.is_some().then_some("detail"))
-                .or(hints
-                    .max_tokens_per_frame
-                    .is_some()
-                    .then_some("max_tokens_per_frame"))
-                .or(hints.unread.first().copied());
-            if let Some(field) = ignored {
-                return Err(format!("video input does not take the `{field}` hint"));
+            if refuses_objects {
+                return Err("unsupported video input type: a video object".into());
+            }
+            let refused = |field| Err(format!("video input does not take the `{field}` hint"));
+            if hints.detail.is_some() {
+                return refused("detail");
+            }
+            for (field, budget) in [
+                ("max_tokens_per_frame", hints.max_tokens_per_frame),
+                ("max_image_tokens", hints.max_image_tokens),
+            ] {
+                match budget {
+                    Some(_) if !takes_budgets => return refused(field),
+                    Some(budget) if budget < 1 => {
+                        return Err(format!("video {field} must be at least 1"));
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(field) = hints.unread.first() {
+                return refused(field);
             }
         }
-        if !mm.video_data.is_empty() && self.text.is_none() {
+        if !mm.video_data.is_empty() && (self.text.is_none() || video_policy.is_none()) {
             return Err("unsupported modality: this server takes no video input".into());
         }
         Ok(())
@@ -415,12 +456,7 @@ impl MmProcessor for BuiltinMmProcessor {
             let output = self
                 .pipeline
                 .process_audio(&input_ids, &media.audios[0], &audio.limits)
-                .map_err(|error| match error {
-                    sglang_processor::ProcessorError::Internal(message) => {
-                        MediaError::Server(message)
-                    }
-                    other => MediaError::Client(other.to_string()),
-                })?;
+                .map_err(media_error)?;
             return encode_output(output).map_err(MediaError::Server);
         }
         let images: Vec<&[u8]> = media.images.iter().map(|image| image.as_ref()).collect();
@@ -436,13 +472,20 @@ impl MmProcessor for BuiltinMmProcessor {
                 },
             })
             .collect();
-        // The pipeline fails on the request's media and prompt layout.
-        let output = match &self.text {
-            Some(text) => (self.pipeline).process_media(&input_ids, &images, &videos, text),
-            None => (self.pipeline).process(&input_ids, &images),
-        }
-        .map_err(|error| MediaError::Client(error.to_string()))?;
+        let audios: Vec<&[u8]> = media.audios.iter().map(|audio| audio.as_ref()).collect();
+        let no_text: &dyn dynamo::TextEncoder = &sglang_processor::NoText;
+        let text = self.text.as_ref().map_or(no_text, |text| text);
+        let output = (self.pipeline)
+            .process_media(&input_ids, &images, &videos, &audios, text)
+            .map_err(media_error)?;
         encode_output(output).map_err(MediaError::Server)
+    }
+}
+
+fn media_error(error: sglang_processor::ProcessorError) -> MediaError {
+    match error {
+        sglang_processor::ProcessorError::Internal(message) => MediaError::Server(message),
+        other => MediaError::Client(other.to_string()),
     }
 }
 
@@ -507,6 +550,7 @@ fn tensor(tensor: dynamo::Tensor) -> Result<Tensor, String> {
     let data = match tensor.data {
         dynamo::TensorData::F32(values) => TensorData::F32(values),
         dynamo::TensorData::I64(values) => TensorData::I64(values),
+        dynamo::TensorData::Bf16(values) => TensorData::Bf16(values),
         _ => return Err("mm: unsupported tensor dtype from dynamo-multimodal".into()),
     };
     Ok(Tensor {
@@ -563,14 +607,15 @@ impl MmContext {
             }),
             (Some(_), _) => return Err("audio limits require an audio processor".into()),
         };
-        let takes_video = spec.video.is_some();
+        let refuses_caller_hashes = matches!(spec.pipeline, ProcessorSpec::KimiK25(_));
         let pipeline = sglang_processor::MmProcessor::from_spec(spec.pipeline, spec.video)
             .map_err(|e| e.to_string())?;
         Ok(Self {
             processor: Arc::new(BuiltinMmProcessor {
                 pipeline,
                 audio,
-                text: tokenizer.filter(|_| takes_video).map(TimestampText),
+                text: tokenizer.map(ExpansionText),
+                refuses_caller_hashes,
             }),
             feature_shm: spec.feature_shm,
             limits: None,
@@ -858,6 +903,10 @@ fn complete(
     req: &mut Request,
     processed: Result<Processed, Error>,
 ) {
+    let spans = (processed.iter())
+        .flat_map(|processed| &processed.result.items)
+        .flat_map(|item| item.offsets.iter().copied())
+        .collect();
     let outcome =
         processed.and_then(|processed| guarded(panics, pool, || processed.into_buffers(ctx)));
     let event = match (outcome, req.kind.generate_mut()) {
@@ -865,6 +914,7 @@ fn complete(
             tracing::debug!(rid = %req.rid, tokens = input_ids.len(), "mm: processed");
             g.input_ids = Some(input_ids);
             g.mm_buffers = buffers;
+            g.mm_feature_spans = spans;
             Event::EncodeDone
         }
         // Only a generate request gets processed.
@@ -888,7 +938,7 @@ pub struct MmWiring {
     pub tm_tx: flume::Sender<TmEvent>,
     /// Intake's limits, for the pool's [`MmContext::with_limits`].
     pub limits: Limits,
-    /// The server's tokenizer, for the built-in pipeline's video timestamps.
+    /// The server's tokenizer, for the text the built-in pipeline's expansions insert.
     pub tokenizer: Option<Arc<sglang_processor::DynamoTokenizer>>,
     /// The API runtime, which runs a processor's offload futures.
     pub runtime: tokio::runtime::Handle,
@@ -1447,14 +1497,16 @@ mod tests {
         assert!(err.contains("no metadata form"), "{err}");
     }
 
-    /// A video item keeps its modality and one span per temporal patch.
+    /// A video item keeps its modality and one span per temporal patch, and a bfloat16
+    /// feature rides as its bits (numpy uint16).
     #[test]
-    fn video_output_keeps_modality_and_spans() {
+    fn video_output_keeps_modality_spans_and_bf16_bits() {
+        let bits = vec![0x3F80, 0x7F81];
         let output = MmOutput {
             input_ids: vec![9; 8],
             items: vec![MmOutputItem {
                 modality: dynamo::Modality::Video,
-                feature: dynamo_tensor(vec![2, 1], dynamo::TensorData::F32(vec![0.0; 2])),
+                feature: dynamo_tensor(vec![2, 1], dynamo::TensorData::Bf16(bits.clone())),
                 aux: vec![(
                     "video_grid_thw".into(),
                     dynamo_tensor(vec![3], dynamo::TensorData::I64(vec![2, 1, 1])),
@@ -1464,67 +1516,169 @@ mod tests {
             }],
             positions: PositionOutput::Rope1D,
         };
-        let item = &encode_output(output).unwrap().result.items[0];
+        let item = encode_output(output).unwrap().result.items.remove(0);
         assert_eq!(item.modality, MmModality::Video);
         assert_eq!(item.offsets, [(2, 2), (5, 5)]);
+        let buffer = place_features(vec![item.feature], false, |_| unreachable!()).remove(0);
+        assert!(matches!(buffer.store, BufferStore::Inline(BufferData::U16(got)) if got == bits));
     }
 
-    /// Video is refused before any fetch when the pipeline cannot honor it: a
-    /// `MediaRef` hint it does not read, or no video on this spec or server.
+    /// The family's prompt rewrite splits the decoded prompt at `<video>`, so decode
+    /// keeps special tokens, as `nano_nemotron_vl.py` does.
     #[test]
-    fn builtin_check_media_refuses_unhonored_video() {
-        use sglang_processor::dynamo_multimodal::models::qwen_vl::{QwenVlSpec, Resampler};
-        use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
-        let spec = MmSpec {
+    fn decode_keeps_special_tokens() {
+        let text = ExpansionText(tokenizer());
+        assert_eq!(
+            dynamo::TextEncoder::decode(&text, &[0, 3, 1]).unwrap(),
+            "a<eot>b"
+        );
+    }
+
+    fn tokenizer() -> Arc<sglang_processor::DynamoTokenizer> {
+        let words = sglang_processor::dynamo_tokenizers::Tokenizer::from_file(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/special_token_tokenizer.json"
+        ))
+        .unwrap();
+        Arc::new(sglang_processor::DynamoTokenizer::new(words.clone(), words))
+    }
+
+    /// The spec of a `mm_parity` fixture checkpoint.
+    fn checkpoint(name: &str) -> MmSpec {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../sglang-processor/tests/fixtures/mm_parity")
+            .join(name);
+        let (pipeline, video) = sglang_processor::spec_from_model_dir(&dir, None).unwrap();
+        MmSpec {
             feature_shm: false,
-            pipeline: ProcessorSpec::QwenVl(QwenVlSpec {
-                image_token_id: 1,
-                patch_size: 2,
-                merge_size: 2,
-                temporal_patch_size: 2,
-                min_pixels: 4,
-                max_pixels: 1 << 20,
-                image_mean: [0.5; 3],
-                image_std: [0.5; 3],
-                resample: Resampler::AtenU8,
-                video: None,
-            }),
-            video: None,
+            pipeline,
+            video,
             audio: None,
-        };
-        let ctx = MmContext::new(spec, None).unwrap();
-        let video = |hints| MmData {
+        }
+    }
+
+    fn video(hints: MediaHints) -> MmData {
+        MmData {
             video_data: vec![MmItem::Ref {
                 url: "v".into(),
                 hints,
             }],
             ..Default::default()
+        }
+    }
+
+    /// What `glm4v.py`, `kimi_common.py`, `load_video` and `load_audio` take and refuse;
+    /// Rust takes GLM's token budgets and ignores them.
+    #[test]
+    fn check_media_refuses_what_python_refuses() {
+        let glm = checkpoint("glm-5.3-flash");
+        let muse = checkpoint("muse-spark-open-816b-a42b-quark-mxfp4");
+        assert_eq!(muse.modalities(), ["image", "video", "audio"]);
+        let kimi = serde_json::json!({
+            "family": "kimi_k25", "image_token_id": 1, "patch_size": 14, "merge_kernel_size": 2,
+            "in_patch_limit": 16384, "patch_limit_on_one_side": 512,
+            "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5],
+        });
+        let kimi = MmSpec {
+            pipeline: serde_json::from_value(kimi).unwrap(),
+            video: None,
+            ..checkpoint("glm-5.3-flash")
         };
-        let unread = crate::message::multimodal::MediaHints {
+        let [glm, kimi, muse] =
+            [glm, kimi, muse].map(|spec| MmContext::new(spec, Some(tokenizer())).unwrap());
+        let budgets = |max_tokens_per_frame, max_image_tokens| {
+            video(MediaHints {
+                max_tokens_per_frame,
+                max_image_tokens,
+                ..Default::default()
+            })
+        };
+        let source = || vec![MmItem::Source("s".into())];
+        let object = || video(MediaHints::default());
+        let with_image = |audio_data| MmData {
+            image_data: source(),
+            audio_data,
+            ..Default::default()
+        };
+        let hashed = MmData {
+            mm_hashes: vec!["2a".into()],
+            ..with_image(vec![])
+        };
+        let media = MmData {
+            video_data: source(),
+            ..with_image(source())
+        };
+        let unread = MediaHints {
             unread: vec!["max_pixels"],
             ..Default::default()
         };
-        let error = ctx.processor.check_media(&video(unread)).unwrap_err();
-        assert!(error.contains("`max_pixels`"), "{error}");
-        let per_frame_cap = crate::message::multimodal::MediaHints {
-            max_tokens_per_frame: Some(64),
+        for (family, mm, error) in [
+            (&glm, budgets(Some(64), Some(64)), ""),
+            (
+                &glm,
+                budgets(None, Some(0)),
+                "video max_image_tokens must be at least 1",
+            ),
+            (
+                &kimi,
+                hashed,
+                "Caller-supplied mm_hashes are not supported for Kimi.",
+            ),
+            (&kimi, with_image(vec![]), ""),
+            (
+                &kimi,
+                video(unread),
+                "video input does not take the `max_pixels` hint",
+            ),
+            (
+                &kimi,
+                budgets(Some(64), None),
+                "video input does not take the `max_tokens_per_frame` hint",
+            ),
+            (
+                &kimi,
+                object(),
+                "unsupported modality: this server takes no video input",
+            ),
+            (&muse, media, ""),
+            (
+                &muse,
+                object(),
+                "unsupported video input type: a video object",
+            ),
+            (
+                &glm,
+                with_image(source()),
+                "unsupported modality: audio input",
+            ),
+            (
+                &muse,
+                with_image(object().video_data),
+                "unsupported audio input type: an audio object",
+            ),
+        ] {
+            let refused = family.processor.check_media(&mm).err();
+            assert_eq!(refused.unwrap_or_default(), error);
+        }
+    }
+
+    /// One `<|audio|>` run per WAV.
+    #[test]
+    fn muse_spark_omni_expands_audio() {
+        let spec = checkpoint("muse-spark-open-816b-a42b-quark-mxfp4");
+        let muse = MmContext::new(spec, Some(tokenizer())).unwrap();
+        let audio = MmData {
+            audio_data: vec![silent_wav(24_000, 4801)],
             ..Default::default()
         };
-        let error = ctx
-            .processor
-            .check_media(&video(per_frame_cap))
-            .unwrap_err();
-        assert!(error.contains("`max_tokens_per_frame`"), "{error}");
-        let error = ctx
-            .processor
-            .check_media(&video(Default::default()))
-            .unwrap_err();
-        assert!(error.contains("takes no video"), "{error}");
-        let images = MmData {
-            image_data: vec![MmItem::Source("i".into())],
-            ..Default::default()
-        };
-        assert!(ctx.processor.check_media(&images).is_ok());
+        let output = muse.processor.process(vec![9, 200038, 13], audio).unwrap();
+        assert_eq!(
+            output.input_ids,
+            [9, 201463, 200038, 200038, 200038, 201464, 13]
+        );
+        let item = &output.result.items[0];
+        assert_eq!(item.modality, MmModality::Audio);
+        assert_eq!(item.offsets, [(2, 4)]);
     }
 
     /// The built-in Qwen shape: two items with grids, spans and M-RoPE.
@@ -1963,11 +2117,9 @@ mod tests {
         context: None,
     };
 
-    #[test]
-    fn native_audio_expansion_and_positions_reach_worker_buffers() {
+    /// A silent mono PCM16 WAV as a data URL.
+    fn silent_wav(rate: u32, samples: u32) -> MmItem {
         use base64::Engine;
-        let ctx = MmContext::new(MmSpec::qwen3_asr(2, 1, 3, 1 << 20, 480_000), None).unwrap();
-        let samples = 16_001u32;
         let bytes = 2 * samples;
         let mut wav = b"RIFF".to_vec();
         wav.extend((36 + bytes).to_le_bytes());
@@ -1975,17 +2127,23 @@ mod tests {
         wav.extend(16u32.to_le_bytes());
         wav.extend(1u16.to_le_bytes()); // PCM
         wav.extend(1u16.to_le_bytes()); // mono
-        wav.extend(16_000u32.to_le_bytes());
-        wav.extend(32_000u32.to_le_bytes());
+        wav.extend(rate.to_le_bytes());
+        wav.extend((2 * rate).to_le_bytes());
         wav.extend(2u16.to_le_bytes()); // block alignment
         wav.extend(16u16.to_le_bytes());
         wav.extend(b"data");
         wav.extend(bytes.to_le_bytes());
         wav.resize(wav.len() + bytes as usize, 0);
-        let wav = MmItem::Source(format!(
+        MmItem::Source(format!(
             "data:audio/wav;base64,{}",
             base64::engine::general_purpose::STANDARD.encode(wav),
-        ));
+        ))
+    }
+
+    #[test]
+    fn native_audio_expansion_and_positions_reach_worker_buffers() {
+        let ctx = MmContext::new(MmSpec::qwen3_asr(2, 1, 3, 1 << 20, 480_000), None).unwrap();
+        let wav = silent_wav(16_000, 16_001);
         assert!(
             ctx.processor
                 .check_media(&MmData {
@@ -2305,6 +2463,7 @@ mod tests {
         assert_eq!(g.input_ids.as_deref(), Some(&[1, 2][..]));
         assert!(find(&g.mm_buffers, "mm.feature.0").is_some());
         assert!(find(&g.mm_buffers, "mm.meta").is_some());
+        assert_eq!(g.mm_feature_spans, [(1, 1)]);
 
         // The processor's own failure and a malformed result (span past the
         // prompt) fail the request in place as the server's fault; a refusal,

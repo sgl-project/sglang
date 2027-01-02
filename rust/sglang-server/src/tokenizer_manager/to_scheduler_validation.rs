@@ -132,8 +132,10 @@ pub(super) fn validate(req: &mut Request, limits: &Limits) -> Result<(), Error> 
 /// this after placeholder expansion; all other requests also run it at intake.
 pub(super) fn validate_input_ids(g: &GenerateRequest, vocab_size: u64) -> Result<(), Error> {
     if let Some(ids) = &g.input_ids {
-        for &id in ids {
-            if id < 0 || id as u64 >= vocab_size {
+        let is_feature =
+            |i: u32| (g.mm_feature_spans.iter()).any(|&(start, end)| (start..=end).contains(&i));
+        for (&id, i) in ids.iter().zip(0..) {
+            if (id < 0 || id as u64 >= vocab_size) && !is_feature(i) {
                 return Err(Error::Validation(format!(
                     "input_ids contains out-of-vocabulary token id {id}; \
                      valid range is [0, {vocab_size})"

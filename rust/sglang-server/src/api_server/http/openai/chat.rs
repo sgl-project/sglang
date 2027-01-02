@@ -29,15 +29,15 @@ use sglang_processor::openai::ChatModel;
 use sglang_processor::{
     DeepSeekDelta, DeepSeekFinish, DeepSeekOutputOptions, DeepSeekOutputParser, DeepSeekStopMatch,
     ReasoningOptions, ReasoningStreamSplitter, ToolCallOptions, ValidatedChat, dynamo_tool_choice,
-    parse_chat_input_ids, prompt_starts_in_reasoning, split_reasoning, tool_call_id,
-    tool_call_stream,
+    parse_chat_input_ids, prompt_starts_in_reasoning, pydantic_float, pydantic_int,
+    split_reasoning, tool_call_id, tool_call_stream,
 };
 
 use super::super::auth::DeclaredRoute;
 use super::completions::completion_usage;
 use super::lowered;
 use super::pd_routing::{HintRoute, PDRoutingFields};
-use super::template::{RenderedChat, render_chat, render_validated_chat};
+use super::template::{RenderedChat, render_chat, render_multimodal_chat, render_validated_chat};
 use super::tools::{apply_tool_constraint, chat_delta, chat_finish_reason, parse_chat_tool_calls};
 use super::{
     AppState, ChatFormatter, ChatTemplateKwargs, batch_n_error, collect_output,
@@ -49,7 +49,7 @@ use crate::api_server::handlers::CoreCall;
 use crate::message::config::{DefaultSamplingParams, ServerArgs};
 use crate::message::finish_reason::{FinishKind, FinishReason, Matched};
 use crate::message::ids::Rid;
-use crate::message::multimodal::MmItem;
+use crate::message::multimodal::{MediaHints, MmItem};
 use crate::message::request::{GenerateRequest, MmData, max_batch_reqs_per_http_req};
 use crate::message::response::ChunkExtras;
 use crate::message::sampling::SamplingParams;
@@ -530,7 +530,7 @@ async fn chat_completions(
         return openai_error(StatusCode::BAD_REQUEST, message, false);
     }
     let multimodal = state.server_args.model_config.is_multimodal;
-    let (images, videos) = match if input_ids.is_some() {
+    let (mut images, mut videos) = match if input_ids.is_some() {
         if !multimodal && contains_media(messages) {
             Err("image, audio, video, and file message content is not supported".into())
         } else {
@@ -543,6 +543,14 @@ async fn chat_completions(
         Ok(media) => media,
         Err(message) => return openai_error(StatusCode::BAD_REQUEST, message, false),
     };
+    // Python hands a chat video's hints to the processor, and only GLM's reads them.
+    if state.server_args.model_config.model_type.as_deref() != Some("glm5_next") {
+        for video in &mut videos {
+            if let MmItem::Ref { url, .. } = video {
+                *video = MmItem::Source(std::mem::take(url));
+            }
+        }
+    }
     let batch_cap = max_batch_reqs_per_http_req();
     let batch_n = u64::from(request.n.unwrap_or(1));
     if let Some(message) = batch_n_error(batch_n, batch_cap) {
@@ -635,8 +643,19 @@ async fn chat_completions(
                 false,
             );
         };
-        let defaults = &state.server_args.default_chat_template_kwargs;
-        let prepared = render_validated_chat(formatter, &history, defaults, render_declined);
+        let prepared = if images.is_empty() {
+            let defaults = &state.server_args.default_chat_template_kwargs;
+            render_validated_chat(formatter, &history, defaults, render_declined)
+        } else {
+            render_multimodal_chat(formatter, &history, &state.server_args, render_declined).map(
+                |(rendered, sources)| {
+                    if let Some(sources) = sources {
+                        images = sources.into_iter().map(MmItem::Source).collect();
+                    }
+                    rendered
+                },
+            )
+        };
         match prepared {
             Ok(prompt) => Some(prompt),
             Err(error) => {
@@ -920,10 +939,32 @@ fn chat_media(messages: &Value, is_multimodal: bool) -> Result<(Vec<MmItem>, Vec
     if contains_audio_or_file(messages) {
         return Err("audio and file message content is not supported".into());
     }
-    let source = |urls: Vec<String>| urls.into_iter().map(MmItem::Source).collect();
     let images = sglang_processor::extract_images(messages)?;
-    let videos = sglang_processor::extract_videos(messages)?;
-    Ok((source(images), source(videos)))
+    let videos = (sglang_processor::video_url_objects(messages))
+        .map(chat_video)
+        .collect::<Result<_, _>>()?;
+    Ok((images.into_iter().map(MmItem::Source).collect(), videos))
+}
+
+/// A chat video with the `GLM_MEDIA_CONFIG_KEYS` its `video_url` sets, as Python copies them
+/// into `preprocess_kwargs`; `ValidatedChat` has checked the numbers.
+fn chat_video(video_url: &Value) -> Result<MmItem, String> {
+    let url = (video_url["url"].as_str())
+        .ok_or("video content part has no video_url url")?
+        .to_owned();
+    let int = |key| pydantic_int(&video_url[key]);
+    let hints = MediaHints {
+        fps: pydantic_float(&video_url["fps"]),
+        max_frames: int("max_frames"),
+        max_tokens_per_frame: int("max_tokens_per_frame"),
+        max_image_tokens: int("max_image_tokens"),
+        ..Default::default()
+    };
+    Ok(if hints == MediaHints::default() {
+        MmItem::Source(url)
+    } else {
+        MmItem::Ref { url, hints }
+    })
 }
 
 /// Merge the template's stops into `request` and render its prompt from the
@@ -1743,15 +1784,17 @@ mod tests {
 
     use super::super::ChatFormatter;
     use super::super::test_utils::{
-        GEMMA4_MARKED, GEMMA4_STRIPPED, answering_app_state_with, answering_app_state_with_item,
-        answering_app_state_with_request, body_json, chat_submitted, chunk, gemma4_marker_state,
-        gemma4_tool_reply_state, post_json, sse_frames, with_cached_tokens,
+        GEMMA4_MARKED, GEMMA4_STRIPPED, Lengths, answering_app_state_with,
+        answering_app_state_with_item, answering_app_state_with_request, body_json, chat_submitted,
+        checkpoint_formatter, chunk, gemma4_marker_state, gemma4_tool_reply_state, inkling,
+        post_json, sse_frames, with_cached_tokens,
     };
     use super::{
-        OutputParsing, SamplingDefaults, chat_event_stream, chat_logprobs, chat_media,
-        chat_sampling_params, merge_template_stops, unary_chat,
+        OutputParsing, RenderedChat, SamplingDefaults, chat_event_stream, chat_logprobs,
+        chat_media, chat_sampling_params, merge_template_stops, unary_chat,
     };
     use crate::message::config::{DefaultSamplingParams, ServerArgs};
+    use crate::message::multimodal::{MediaHints, MmItem};
     use crate::message::request::{Request, RequestKind};
     use crate::message::response::{ChunkEvent, ChunkExtras, ResponseItem};
     use axum::http::StatusCode;
@@ -1773,7 +1816,6 @@ mod tests {
     /// parts, or any media for a text-only model, are refused.
     #[test]
     fn chat_media_follow_python_and_refuse_other_media() {
-        let image = |url: &str| serde_json::json!({"type": "image_url", "image_url": {"url": url}});
         let video = |url: &str| serde_json::json!({"type": "video_url", "video_url": {"url": url}});
         let messages = serde_json::json!([
             {"role": "user", "content": [image("a"), video("v1"), {"type": "text", "text": "x"}]},
@@ -3211,6 +3253,124 @@ mod tests {
             if *also_stream {
                 run_reasoning_case(case, true).await;
             }
+        }
+    }
+
+    const A: &str = "data:image/png;base64,QQ==";
+    const B: &str = "data:image/png;base64,Qg==";
+
+    fn image(url: &str) -> serde_json::Value {
+        serde_json::json!({"type": "image_url", "image_url": {"url": url}})
+    }
+
+    fn look_and() -> serde_json::Value {
+        serde_json::json!([
+            {"type": "text", "text": "look"},
+            image(A),
+            {"type": "text", "text": "and"},
+            image(B),
+        ])
+    }
+
+    /// Post `content` as a user message to a multimodal server of `model_type`:
+    /// the images, videos and prompt the MM worker gets.
+    async fn media_chat(
+        formatter: ChatFormatter,
+        model_type: Option<&str>,
+        content: serde_json::Value,
+    ) -> (Vec<MmItem>, Vec<MmItem>, RenderedChat) {
+        let mut args = ServerArgs {
+            served_model_name: "model".into(),
+            ..Default::default()
+        };
+        args.model_config.is_multimodal = true;
+        args.model_config.model_type = model_type.map(Into::into);
+        let (tx, rx) = flume::unbounded();
+        let answer = move |request: &Request| {
+            let RequestKind::Generate(generate) = &request.kind else {
+                panic!("expected generation");
+            };
+            let mm = generate.mm.as_ref().expect("the chat's media");
+            let chat = generate.chat_prompt.as_deref().unwrap().clone();
+            tx.send((mm.image_data.clone(), mm.video_data.clone(), chat))
+                .unwrap();
+            chunk(request.rid.as_str(), "ok", true)
+        };
+        let state = answering_app_state_with_request(Arc::new(args), formatter, None, answer);
+        let body = serde_json::json!({
+            "model": "model",
+            "messages": [{"role": "user", "content": content}],
+        });
+        let app = super::super::routes().with_state(state);
+        let response = post_json(app, "/v1/chat/completions", body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        rx.try_recv().expect("the request reached the MM worker")
+    }
+
+    /// A DeepSeek-V4.1 image chat on a multimodal server renders through recipe, as Python's
+    /// does: one image token per image for the MM worker to expand, in recipe's image order.
+    #[tokio::test]
+    async fn deepseek_image_chat_reaches_the_mm_worker_on_a_multimodal_server() {
+        let Some((formatter, tokenizer)) = deepseek_v41() else {
+            return;
+        };
+        let (images, _, chat) = media_chat(formatter, None, look_and()).await;
+        assert_eq!(images, [A, B].map(|url| MmItem::Source(url.into())));
+        let prompt = "<｜begin▁of▁sentence｜><｜User｜>look\n\n<｜deepseek_image｜>\n\nand\n\n\
+            <｜deepseek_image｜><｜Assistant｜></think>";
+        assert_eq!(chat.prompt.as_str(), prompt);
+        let ids = tokenizer.encode(prompt).unwrap();
+        assert_eq!(chat.ids.as_deref(), Some(ids.token_ids()));
+    }
+
+    /// An Inkling image chat renders as Python's `render_inkling_messages`, with the -101
+    /// after each image's `<|content_image|>` and none after a user's literal one.
+    #[tokio::test]
+    async fn inkling_image_chat_places_a_placeholder_after_each_image() {
+        let mut content = look_and();
+        content[0]["text"] = "look<|content_image|>".into();
+        let (images, _, chat) = media_chat(inkling(), Some("inkling_mm_model"), content).await;
+        assert_eq!(images, [A, B].map(|url| MmItem::Source(url.into())));
+        let pieces = [
+            "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>\
+             <|message_user|><|content_text|>look<|content_image|><|end_message|>\
+             <|message_user|><|content_image|>",
+            "<|end_message|><|message_user|><|content_text|>and<|end_message|>\
+             <|message_user|><|content_image|>",
+            "<|end_message|>",
+        ];
+        assert_eq!(chat.prompt.as_str(), pieces.concat());
+        let [first, second, last] = pieces.map(|piece| piece.len() as i32);
+        assert_eq!(
+            chat.encode(&Lengths).unwrap(),
+            [first, -101, second, -101, last]
+        );
+    }
+
+    /// Python keeps only a `video_url`'s `GLM_MEDIA_CONFIG_KEYS`, as its request model coerced
+    /// them, in `preprocess_kwargs`. Only GLM's processor reads them.
+    #[tokio::test]
+    async fn chat_video_carries_glm_keys_as_preprocess_hints() {
+        const V: &str = "data:video/mp4;base64,QQ==";
+        let content = serde_json::json!([{"type": "video_url", "video_url": {
+            "url": V, "fps": "1", "max_frames": 4.0, "max_image_tokens": 64, "num_frames": 3,
+            "file": {},
+        }}]);
+        let hints = MediaHints {
+            fps: Some(1.0),
+            max_frames: Some(4),
+            max_image_tokens: Some(64),
+            ..Default::default()
+        };
+        let url = V.to_owned();
+        for (model_type, want) in [
+            ("glm5_next", MmItem::Ref { url, hints }),
+            ("muse_spark", MmItem::Source(V.into())),
+        ] {
+            let formatter =
+                checkpoint_formatter(&serde_json::json!({}), "{{ messages[0].content }}");
+            let (_, videos, _) = media_chat(formatter, Some(model_type), content.clone()).await;
+            assert_eq!(videos, [want], "{model_type}");
         }
     }
 }

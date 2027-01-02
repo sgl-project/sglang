@@ -1,31 +1,51 @@
 //! Multimodal preprocessing over `dynamo-multimodal`.
 
+mod nemotron;
+mod spec;
 mod video;
 
-use dynamo_multimodal::audio::decode::{DecodeLimits as AudioDecodeLimits, decode_wav_pcm16};
-use dynamo_multimodal::image::decode::{DecodeLimits, decode_rgb};
+use dynamo_multimodal::audio::decode::{
+    self as audio, DecodeLimits as AudioDecodeLimits, decode_wav_pcm16,
+};
+use dynamo_multimodal::image::decode::{DecodeLimits, decode_rgb_exif_transposed};
 use dynamo_multimodal::image::resize::Resample;
+use dynamo_multimodal::models::nemotron_vl::NemotronVlSpec;
 use dynamo_multimodal::processor::{
-    DecodedMedia, MmFamilyProcessor, Modality, NamedTensors, PositionOutput, ProcessedItem, Tensor,
+    DecodedMedia, MmFamilyProcessor, Modality, NamedTensors, PositionOutput, Tensor, TensorData,
     TextEncoder,
 };
 use dynamo_multimodal::registry::{ProcessorSpec, build_processor};
-use dynamo_multimodal::video_decode::{FrameResize, RgbConversion, Video, VideoDecodeLimits};
+use dynamo_multimodal::video_decode::{Fit, FrameResize, RgbConversion, Video, VideoDecodeLimits};
 use dynamo_multimodal::{MmError, content_hash_bytes, token_layout};
 
-pub use video::{VideoConfig, VideoHints, VideoSampling, frame_indices};
+pub use spec::{NemotronValues, spec_from_model_dir};
+pub use video::{SourceFrames, VideoConfig, VideoHints, VideoPolicy, VideoSampling, frame_indices};
+
+use std::f32::consts::FRAC_1_SQRT_2;
 
 use crate::ProcessorError;
 
 /// PIL raises `DecompressionBombError` above twice its default `MAX_IMAGE_PIXELS`.
 const PIL_DECOMPRESSION_BOMB_PIXELS: usize = 2 * 89_478_485;
 
+/// `MAX_REQUEST_BYTES` and `MAX_DECODED_BYTES` of `multimodal/media_budget.py`.
+const MAX_REQUEST_BYTES: usize = 1280 << 20;
+const MAX_DECODED_BYTES: usize = 1280 << 20;
+
 /// One model's media pipeline, resolved once at boot and shared by every request.
 pub struct MmProcessor {
     family: Box<dyn MmFamilyProcessor>,
     limits: DecodeLimits,
+    /// One SGLang item per feature run, as Python's Llama 4 items.
+    split_runs: bool,
+    /// Set for Nemotron, which holds a request's videos in one SGLang item.
+    nemotron: Option<NemotronVlSpec>,
+    /// `apply_exif_orientation`: decode as `exif_transpose(...).convert("RGB")`, where
+    /// GLM and Inkling decode as their own processors do.
+    exif_transpose: bool,
     /// SGLang's frame sampling; `None` refuses video.
-    video: Option<VideoSampling>,
+    video: Option<VideoPolicy>,
+    presize_filter: Resample,
 }
 
 /// One video of a request: its encoded bytes and `MediaRef` hints.
@@ -47,8 +67,8 @@ pub struct MmDecoded {
 pub struct MmOutput {
     /// The prompt with each placeholder expanded to its item's feature tokens.
     pub input_ids: Vec<i32>,
-    /// One per item, in the caller's order. `process_media` gives the images in
-    /// prompt order, then the videos in prompt order, as Python collects its `mm_items`.
+    /// One per item, or per feature run where SGLang splits an item, in the caller's order:
+    /// images, then videos, then audios, each in prompt order, as Python collects `mm_items`.
     pub items: Vec<MmOutputItem>,
     pub positions: PositionOutput,
 }
@@ -66,26 +86,79 @@ pub struct MmOutputItem {
 }
 
 impl MmProcessor {
-    /// The pipeline for a spec SGLang resolved from the model's HF processor
-    /// (`rust_server/multimodal.py::RustMmProcessor.resolve_spec`).
+    /// The pipeline for a spec from the model's HF processor (Python's
+    /// `RustMmProcessor.resolve_spec`) or its checkpoint directory ([`spec_from_model_dir`]).
     pub fn from_spec(
         spec: ProcessorSpec,
-        video: Option<VideoSampling>,
+        video: Option<VideoPolicy>,
     ) -> Result<Self, ProcessorError> {
         let limits = DecodeLimits {
             max_pixels: Some(PIL_DECOMPRESSION_BOMB_PIXELS),
             ..DecodeLimits::default()
         };
         Ok(Self {
+            split_runs: matches!(spec, ProcessorSpec::Llama4(_)),
+            nemotron: match &spec {
+                ProcessorSpec::NemotronVl(spec) => Some(spec.clone()),
+                _ => None,
+            },
+            exif_transpose: !matches!(
+                spec,
+                ProcessorSpec::Glm5NextImage(_) | ProcessorSpec::Inkling(_)
+            ),
             family: build_processor(spec).map_err(mm_error)?,
             limits,
+            presize_filter: video::host_presize_filter(),
             video,
         })
     }
 
+    /// Pre-resize video frames with `filter` instead of the host's kernel, to
+    /// replay a reference recorded under another torch CPU dispatch.
+    pub fn with_presize_filter(mut self, filter: Resample) -> Self {
+        self.presize_filter = filter;
+        self
+    }
+
+    /// The prompt ids to expand, when the family rewrites the prompt text before
+    /// it splices media (Nemotron's `<video>`); `None` keeps `input_ids`.
+    pub fn rewrite_prompt(
+        &self,
+        input_ids: &[i32],
+        videos: usize,
+        text: &dyn TextEncoder,
+    ) -> Result<Option<Vec<i32>>, ProcessorError> {
+        // The family keeps a spare `<video>` as text and gives a video a spare `<image>`;
+        // `load_mm_data` refuses both.
+        if let Some(video) = self.nemotron.as_ref().and_then(|spec| spec.video.as_ref())
+            && videos > 0
+        {
+            let prompt = text.decode(input_ids).map_err(mm_error)?;
+            let placeholders = prompt.matches(&video.placeholder).count();
+            if placeholders != videos {
+                return Err(format!(
+                    "Prompt has {placeholders} video placeholders but {videos} video inputs \
+                     were provided"
+                )
+                .into());
+            }
+        }
+        (self.family)
+            .rewrite_prompt(input_ids, &vec![Modality::Video; videos], text)
+            .map_err(mm_error)
+    }
+
     /// Expand an images-only prompt; see [`Self::process_media`].
     pub fn process(&self, input_ids: &[i32], images: &[&[u8]]) -> Result<MmOutput, ProcessorError> {
-        self.process_media(input_ids, images, &[], &NoText)
+        self.process_media(input_ids, images, &[], &[], &NoText)
+    }
+
+    pub fn video_policy(&self) -> Option<&VideoPolicy> {
+        self.video.as_ref()
+    }
+
+    pub fn takes_audio(&self) -> bool {
+        self.family.capabilities().supports(Modality::Audio)
     }
 
     /// Process one PCM16 WAV through the selected shared audio family.
@@ -96,14 +169,11 @@ impl MmProcessor {
         limits: &AudioDecodeLimits,
     ) -> Result<MmOutput, ProcessorError> {
         let decoded = decode_wav_pcm16(bytes, limits).map_err(mm_error)?;
-        self.expand(
-            input_ids,
-            std::iter::once(Ok(MmDecoded {
-                media: decoded,
-                hash: content_hash_bytes(bytes),
-            })),
-            &NoText,
-        )
+        let item = MmDecoded {
+            media: decoded,
+            hash: content_hash_bytes(bytes),
+        };
+        self.process_decoded(input_ids, vec![item], &NoText)
     }
 
     /// Expand a prompt and preprocess its media, as Python's `process_mm_data_async`
@@ -113,51 +183,46 @@ impl MmProcessor {
         input_ids: &[i32],
         images: &[&[u8]],
         videos: &[MmVideo<'_>],
+        audios: &[&[u8]],
         text: &dyn TextEncoder,
     ) -> Result<MmOutput, ProcessorError> {
+        let rewritten = self.rewrite_prompt(input_ids, videos.len(), text)?;
         let decoded = (images.iter().map(|bytes| self.decode_image(bytes)))
-            .chain(videos.iter().map(|video| self.decode_video(video)));
-        self.expand(input_ids, decoded, text)
+            .chain(videos.iter().map(|video| self.decode_video(video)))
+            .chain(audios.iter().map(|bytes| decode_audio(bytes)))
+            .collect::<Result<_, _>>()?;
+        self.process_decoded(rewritten.as_deref().unwrap_or(input_ids), decoded, text)
     }
 
-    /// Expand a prompt for media decoded elsewhere. The n-th placeholder of a
-    /// modality takes that modality's n-th item. Video frames are used as given:
-    /// SGLang's frame sampling and pre-resize run only in [`Self::process_media`].
+    /// [`Self::process_media`] for decoded media, without its prompt rewrite, frame sampling
+    /// and pre-resize. The n-th placeholder of a modality takes that modality's n-th item.
     pub fn process_decoded(
         &self,
         input_ids: &[i32],
         items: Vec<MmDecoded>,
         text: &dyn TextEncoder,
     ) -> Result<MmOutput, ProcessorError> {
-        self.expand(input_ids, items.into_iter().map(Ok), text)
-    }
-
-    /// Every request's path after decode, whatever its modalities and sources.
-    /// Each item is processed as it arrives, so one decoded item is held at a time.
-    fn expand(
-        &self,
-        input_ids: &[i32],
-        items: impl Iterator<Item = Result<MmDecoded, ProcessorError>>,
-        text: &dyn TextEncoder,
-    ) -> Result<MmOutput, ProcessorError> {
-        let items: Vec<(ProcessedItem, u64)> = items
-            .map(|item| {
-                let item = item?;
-                let processed = self.family.process_item(&item.media).map_err(mm_error)?;
-                Ok((processed, item.hash))
-            })
-            .collect::<Result<_, ProcessorError>>()?;
         if items.is_empty() {
             return Err("multimodal request without media".into());
         }
-        let modalities: Vec<Modality> = items.iter().map(|(item, _)| item.modality).collect();
+        let modalities: Vec<Modality> = items.iter().map(|item| item.media.modality()).collect();
         let order = self.prompt_order(input_ids, &modalities)?;
-        let mut slots: Vec<Option<(ProcessedItem, u64)>> = items.into_iter().map(Some).collect();
-        let prompt_items: Vec<(ProcessedItem, u64)> = order
+        let mut slots: Vec<Option<MmDecoded>> = items.into_iter().map(Some).collect();
+        let (mut media, hashes): (Vec<DecodedMedia>, Vec<u64>) = order
             .iter()
-            .map(|&i| slots[i].take().expect("a permutation"))
-            .collect();
-        let (processed, hashes): (Vec<ProcessedItem>, Vec<u64>) = prompt_items.into_iter().unzip();
+            .map(|&i| {
+                let item = slots[i].take().expect("a permutation");
+                (item.media, item.hash)
+            })
+            .unzip();
+        let nemotron_videos = (self.nemotron.as_ref()).filter(|_| modalities[0] == Modality::Video);
+        let processed = match nemotron_videos {
+            Some(spec) => nemotron::size_videos(spec.clone(), &mut media)
+                .and_then(|family| family.process_items(input_ids, &media)),
+            None => self.family.process_items(input_ids, &media),
+        }
+        .map_err(mm_error)?;
+        drop(media);
 
         let layout = (self.family)
             .layout_with_text(input_ids, &processed, text)
@@ -178,12 +243,16 @@ impl MmProcessor {
             .map_err(mm_error)?;
 
         let mut outputs: Vec<Option<MmOutputItem>> = (0..order.len()).map(|_| None).collect();
-        for (((item, hash), ranges), &slot) in processed
+        for (((mut item, hash), ranges), &slot) in processed
             .into_iter()
             .zip(hashes)
             .zip(expanded.feature_ranges)
             .zip(&order)
         {
+            // SGLang names K2.5's grid like every other family's.
+            if let Some((name, _)) = item.aux.iter_mut().find(|(name, _)| name == "grid_thws") {
+                *name = "image_grid_thw".into();
+            }
             outputs[slot] = Some(MmOutputItem {
                 modality: item.modality,
                 feature: item.feature,
@@ -192,34 +261,57 @@ impl MmProcessor {
                 hash,
             });
         }
+        let mut items: Vec<MmOutputItem> = (outputs.into_iter())
+            .map(|item| item.expect("every slot filled"))
+            .collect();
+        if self.split_runs {
+            items = items.into_iter().flat_map(split_runs).collect();
+        }
+        if nemotron_videos.is_some() {
+            items = merge_videos(items).into_iter().collect();
+        }
         Ok(MmOutput {
             input_ids: expanded.input_ids,
-            items: outputs
-                .into_iter()
-                .map(|item| item.expect("every slot filled"))
-                .collect(),
+            items,
             positions,
         })
     }
 
-    /// Python's Qwen path decodes with PIL and only `convert("RGB")`s: no EXIF transpose.
     fn decode_image(&self, bytes: &[u8]) -> Result<MmDecoded, ProcessorError> {
-        let (rgb, height, width) = decode_rgb(bytes, &self.limits).map_err(mm_error)?;
+        let media = if self.exif_transpose {
+            decode_rgb_exif_transposed(bytes, &self.limits)
+                .map(|(rgb, height, width)| DecodedMedia::Image { rgb, height, width })
+        } else {
+            self.family.decode_image(bytes, &self.limits)
+        };
         Ok(MmDecoded {
-            media: DecodedMedia::Image { rgb, height, width },
+            media: media.map_err(mm_error)?,
             hash: content_hash_bytes(bytes),
         })
     }
 
-    /// The frames `QwenVLImageProcessor._process_mm_data_uncached` hands HF for one video.
+    /// The frames SGLang's processor for the family picks from one video.
     fn decode_video(&self, video: &MmVideo<'_>) -> Result<MmDecoded, ProcessorError> {
-        let Some(sampling) = &self.video else {
-            return Err("this model takes no video input".into());
-        };
-        let config = sampling.config.with_hints(&video.hints).map_err(mm_error)?;
+        let policy = (self.video.as_ref()).ok_or("this model takes no video input")?;
         let mut limits = VideoDecodeLimits::default();
+        // Python bounds an encoded video only by the request's `MAX_REQUEST_BYTES`.
+        limits.max_input_bytes = MAX_REQUEST_BYTES;
         let source = Video::open(&video.bytes, &limits).map_err(mm_error)?;
         let info = source.info();
+        let sampling = match policy {
+            VideoPolicy::Qwen(sampling) => sampling,
+            VideoPolicy::AtSource(frames) => {
+                let indices = (frames.select(&video.hints, info.frame_count, info.average_fps))
+                    .map_err(mm_error)?;
+                limits.max_output_bytes = match frames {
+                    // `muse_spark_omni.py` reads, and checks, one frame at a time.
+                    SourceFrames::Muse(_) => MAX_DECODED_BYTES.saturating_mul(indices.len()),
+                    _ => MAX_DECODED_BYTES,
+                };
+                return decode_frames(source, video.bytes, indices, None, &limits);
+            }
+        };
+        let config = sampling.config.with_hints(&video.hints).map_err(mm_error)?;
         // torchcodec's `len()` and `average_fps`, which Python samples from.
         let plan = |config: &VideoConfig| -> Result<(Vec<u64>, usize, usize), MmError> {
             let num_frames = sampling.num_frames(config, info.frame_count, info.average_fps)?;
@@ -239,7 +331,7 @@ impl MmProcessor {
         let presize = FrameResize {
             width: side(width)?,
             height: side(height)?,
-            filter: Resample::AtenF32Bilinear,
+            filter: self.presize_filter,
         };
         // Python decodes every frame the server's config plans, with a per-frame pixel floor;
         // that plan sets the output budget, so a request's hints cannot raise it.
@@ -247,26 +339,7 @@ impl MmProcessor {
             limits.max_output_bytes =
                 (frames.len().saturating_mul(height * width * 3)).max(limits.max_output_bytes);
         }
-        // torchcodec converts with swscale's x86 SIMD path, except at odd
-        // heights, where swscale's generic path (not reproduced) runs.
-        let rgb = match info.height % 2 {
-            0 => RgbConversion::Swscale,
-            _ => RgbConversion::Float,
-        };
-        let frames = source
-            .decode_with(&indices, Some(&presize), &limits, rgb)
-            .map_err(mm_error)?;
-        let (height, width) = (frames.height(), frames.width());
-        Ok(MmDecoded {
-            media: DecodedMedia::Video {
-                rgb: frames.into_rgb(),
-                height,
-                width,
-                frame_indices: indices,
-                fps: info.average_fps,
-            },
-            hash: content_hash_bytes(video.bytes),
-        })
+        decode_frames(source, video.bytes, indices, Some(&presize), &limits)
     }
 
     /// Indices into the request's items (`modalities`, in the caller's order) in
@@ -307,6 +380,123 @@ impl MmProcessor {
     }
 }
 
+fn decode_frames(
+    source: Video,
+    bytes: &[u8],
+    indices: Vec<u64>,
+    presize: Option<&dyn Fit>,
+    limits: &VideoDecodeLimits,
+) -> Result<MmDecoded, ProcessorError> {
+    let info = source.info();
+    // torchcodec converts with swscale's x86 SIMD path, except at odd heights,
+    // where swscale's generic path (not reproduced) runs.
+    let conversion = match info.height % 2 {
+        0 => RgbConversion::Swscale,
+        _ => RgbConversion::Float,
+    };
+    let frames = source
+        .decode_with(&indices, presize, limits, conversion)
+        .map_err(mm_error)?;
+    let (height, width) = (frames.height(), frames.width());
+    Ok(MmDecoded {
+        media: DecodedMedia::Video {
+            rgb: frames.into_rgb(),
+            height,
+            width,
+            frame_indices: indices,
+            fps: info.average_fps,
+        },
+        hash: content_hash_bytes(bytes),
+    })
+}
+
+/// The waveform SGLang's `load_audio` hands the processor: torchcodec decodes the
+/// audio at its own rate, and a stereo one to mono through FFmpeg's default rematrix.
+fn decode_audio(bytes: &[u8]) -> Result<MmDecoded, ProcessorError> {
+    // `load_audio` refuses a mono float32 output over `MAX_DECODED_BYTES`.
+    let limits = AudioDecodeLimits {
+        max_bytes: MAX_REQUEST_BYTES,
+        max_frames: MAX_DECODED_BYTES / 4,
+    };
+    // Python decodes other containers through FFmpeg; only WAV and FLAC have parity fixtures.
+    let wav = bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE".as_slice());
+    if !wav && !bytes.starts_with(b"fLaC") {
+        return Err("audio: only WAV and FLAC input is supported".into());
+    }
+    let mut media = audio::decode(bytes, &limits).map_err(mm_error)?;
+    // The decoder refuses more than two channels. FFmpeg leaves a float output's
+    // matrix unnormalized: each channel at 1/sqrt(2).
+    if let DecodedMedia::Audio {
+        samples, channels, ..
+    } = &mut media
+        && *channels == 2
+    {
+        *samples = (samples.chunks_exact(2))
+            .map(|pair| pair[0] * FRAC_1_SQRT_2 + pair[1] * FRAC_1_SQRT_2)
+            .collect();
+        *channels = 1;
+    }
+    Ok(MmDecoded {
+        media,
+        hash: content_hash_bytes(bytes),
+    })
+}
+
+/// One item per feature run, each with its row of the feature, as
+/// `get_new_expanded_mm_items` splits it; a run's hash derives from the item's.
+fn split_runs(item: MmOutputItem) -> Vec<MmOutputItem> {
+    let TensorData::Bf16(values) = &item.feature.data else {
+        unreachable!("Llama 4's features are bfloat16");
+    };
+    let mut shape = item.feature.shape;
+    shape[0] = 1;
+    (values.chunks_exact(values.len() / item.offsets.len()))
+        .zip(&item.offsets)
+        .zip(0u64..)
+        .map(|((row, &offset), run)| MmOutputItem {
+            modality: item.modality,
+            feature: Tensor {
+                shape: shape.clone(),
+                data: TensorData::Bf16(row.to_vec()),
+            },
+            aux: NamedTensors::new(),
+            offsets: vec![offset],
+            hash: content_hash_bytes(&[item.hash.to_le_bytes(), run.to_le_bytes()].concat()),
+        })
+        .collect()
+}
+
+/// A request's videos as one item, as Python's Nemotron item holds them: the features
+/// joined frame-wise, with each video's frame and group counts.
+fn merge_videos(videos: Vec<MmOutputItem>) -> Option<MmOutputItem> {
+    let hashes: Vec<u8> = (videos.iter())
+        .flat_map(|video| video.hash.to_le_bytes())
+        .collect();
+    let counts = |count: fn(&MmOutputItem) -> usize| Tensor {
+        shape: vec![videos.len()],
+        data: TensorData::I64(videos.iter().map(|video| count(video) as i64).collect()),
+    };
+    let aux = vec![
+        (
+            "frames_per_video".into(),
+            counts(|video| video.feature.shape[0]),
+        ),
+        ("frame_groups".into(), counts(|video| video.offsets.len())),
+    ];
+    let mut merged = videos.into_iter().reduce(|mut merged, video| {
+        merged.feature.shape[0] += video.feature.shape[0];
+        match (&mut merged.feature.data, video.feature.data) {
+            (TensorData::Bf16(values), TensorData::Bf16(next)) => values.extend(next),
+            _ => unreachable!("Nemotron's features are bfloat16"),
+        }
+        merged.offsets.extend(video.offsets);
+        merged
+    })?;
+    merged.aux = aux;
+    merged.hash = content_hash_bytes(&hashes);
+    Some(merged)
+}
+
 /// Counts per modality, as `1 image, 2 video`.
 fn tally(modalities: &[Modality]) -> String {
     let mut counts: Vec<(Modality, usize)> = Vec::new();
@@ -324,7 +514,7 @@ fn tally(modalities: &[Modality]) -> String {
 }
 
 /// Used by image and audio expansions that only insert placeholder tokens.
-struct NoText;
+pub struct NoText;
 
 impl TextEncoder for NoText {
     fn encode(&self, _text: &str) -> dynamo_multimodal::Result<Vec<i32>> {

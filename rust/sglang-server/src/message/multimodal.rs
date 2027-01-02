@@ -34,6 +34,8 @@ pub struct MediaHints {
     pub max_frames: Option<i64>,
     /// Video: the most tokens per sampled frame.
     pub max_tokens_per_frame: Option<i64>,
+    /// Video: the most tokens the request's videos share.
+    pub max_image_tokens: Option<i64>,
     /// `MediaRef` fields the request set that no field above carries. The
     /// video pipeline refuses them rather than sample differently than asked.
     pub unread: Vec<&'static str>,

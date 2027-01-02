@@ -83,21 +83,14 @@ pub fn extract_images(messages: &Value) -> Result<Vec<String>, String> {
         .collect()
 }
 
-/// The source of every `video_url` part of `messages`, in message order then
-/// part order, as `process_content_for_template_format` builds `video_data`;
-/// a part without a URL fails, as there.
-pub fn extract_videos(messages: &Value) -> Result<Vec<String>, String> {
-    let parts = (messages.as_array().into_iter().flatten())
+/// The object of every `video_url` part of `messages`, in message order then part
+/// order, as `process_content_for_template_format` builds `video_data`.
+pub fn video_url_objects(messages: &Value) -> impl Iterator<Item = &Value> {
+    (messages.as_array().into_iter().flatten())
         .filter_map(|message| message.get("content")?.as_array())
         .flatten()
-        .filter(|part| part["type"] == "video_url");
-    parts
-        .map(|part| {
-            (part["video_url"]["url"].as_str())
-                .map(str::to_owned)
-                .ok_or_else(|| "video content part has no video_url url".to_owned())
-        })
-        .collect()
+        .filter(|part| part["type"] == "video_url")
+        .map(|part| &part["video_url"])
 }
 
 /// Whether any message in `messages` contains an `image_url` or `input_image` content part.
@@ -295,6 +288,7 @@ mod tests {
             json!({"type": "video_url", "video_url": {"url": "v", "fps": -1.5}}),
             json!({"type": "video_url", "video_url": {"url": "v", "fps": "inf"}}),
             json!({"type": "video_url", "video_url": {"url": "v", "max_frames": 0}}),
+            json!({"type": "video_url", "video_url": {"url": "v", "max_frames": 4.5}}),
             json!({"type": "video_url", "video_url": {"url": "v", "max_tokens_per_frame": -1}}),
             json!({"type": "video_url", "video_url": {"url": "v", "max_image_tokens": 0}}),
             json!({"type": "video_url", "video_url": {"url": "v", "max_dynamic_patch": "bad"}}),

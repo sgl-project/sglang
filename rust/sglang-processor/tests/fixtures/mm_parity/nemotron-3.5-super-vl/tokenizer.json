@@ -1,0 +1,7 @@
+{
+  "added_tokens": [
+    {"id": 18, "content": "<image>"},
+    {"id": 19, "content": "<img>"},
+    {"id": 20, "content": "</img>"}
+  ]
+}

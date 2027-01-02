@@ -70,6 +70,19 @@ fn checkpoint_formatter_with_options(
     formatter.unwrap_or_else(|| panic!("{error:?}"))
 }
 
+pub(in crate::api_server::http) fn inkling() -> super::ChatFormatter {
+    checkpoint_formatter(&serde_json::json!({"model_type": "inkling_mm_model"}), "")
+}
+
+/// Encodes each text to its length, which shows where a placeholder splits a prompt.
+pub(in crate::api_server::http) struct Lengths;
+
+impl sglang_processor::TextTokenizer for Lengths {
+    fn encode(&self, text: &str, _: bool) -> Result<Vec<i32>, sglang_processor::ProcessorError> {
+        Ok(vec![text.len() as i32])
+    }
+}
+
 /// Core handle with `startup_ready: true` and an exposed intake receiver for
 /// tests that inspect submitted [`TmEvent`] requests directly.
 pub(in crate::api_server) fn intake_core_handle(

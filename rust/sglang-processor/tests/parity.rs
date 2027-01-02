@@ -14,7 +14,7 @@ use serde_json::Value;
 use sglang_processor::dynamo_tokenizers::DecodeResult;
 use sglang_processor::{
     ChatFormatter, ChatFormatterOptions, DynamoTokenizer, PreparedChat, TemplateError,
-    extract_images, extract_videos, resolve_tokenizer_file, select_chat_formatter,
+    extract_images, resolve_tokenizer_file, select_chat_formatter,
 };
 
 // Keep this binary single-test so clearing process env vars runs with no
@@ -275,7 +275,12 @@ fn check_case(
                 },
             ),
         ),
-        ("video_data", extract_videos(messages)),
+        (
+            "video_data",
+            (sglang_processor::video_url_objects(messages))
+                .map(|video| Ok(video["url"].as_str().ok_or("no url")?.to_owned()))
+                .collect(),
+        ),
     ] {
         if let Some(expected) = case.get(key)
             && Value::from(urls?) != *expected

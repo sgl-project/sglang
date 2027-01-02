@@ -1420,8 +1420,8 @@ pub struct MmSpec {
     /// The family pipeline and its resolved processor parameters.
     pub pipeline: sglang_processor::dynamo_multimodal::registry::ProcessorSpec,
     /// SGLang's video sampling; `None` refuses video.
-    pub video: Option<sglang_processor::VideoSampling>,
-    /// Resolved WAV decode budget; `None` refuses audio.
+    pub video: Option<sglang_processor::VideoPolicy>,
+    /// Qwen3-ASR's WAV decode budget; `None` for every other family.
     pub audio: Option<sglang_processor::dynamo_multimodal::audio::decode::DecodeLimits>,
 }
 
@@ -1501,6 +1501,7 @@ impl MmVideoSpec {
                 vision_end_token_id,
                 processor,
                 pre_resized: false,
+                pre_sampled: true,
                 image_mean,
                 image_std,
             },
@@ -1566,13 +1567,15 @@ impl MmSpec {
                 image_mean,
                 image_std,
                 resample: resample.into(),
+                vision_start_token_id: None,
+                vision_end_token_id: None,
                 video: video.as_ref().map(|v| v.family.clone()),
             }),
         };
         Self {
             feature_shm,
             pipeline,
-            video: video.map(|v| v.sampling),
+            video: video.map(|v| sglang_processor::VideoPolicy::Qwen(v.sampling)),
             audio: None,
         }
     }
@@ -1602,6 +1605,51 @@ impl MmSpec {
                 audio_end_id,
             }),
         }
+    }
+
+    /// The spec of the checkpoint at `model_path`; `nemotron` is a
+    /// [`sglang_processor::NemotronValues`] as JSON.
+    #[staticmethod]
+    #[pyo3(signature = (*, model_path, revision, feature_shm, nemotron))]
+    fn from_model_dir(
+        model_path: &str,
+        revision: Option<&str>,
+        feature_shm: bool,
+        nemotron: Option<&str>,
+    ) -> pyo3::PyResult<Self> {
+        let invalid = |e: String| pyo3::exceptions::PyValueError::new_err(e);
+        let nemotron =
+            (nemotron.map(serde_json::from_str).transpose()).map_err(|e| invalid(e.to_string()))?;
+        let config = sglang_processor::resolve_model_file(model_path, revision, "config.json")
+            .ok_or_else(|| invalid(format!("no config.json for {model_path}")))?;
+        let dir = std::path::Path::new(&config)
+            .parent()
+            .expect("a file has a parent");
+        let (pipeline, video) = sglang_processor::spec_from_model_dir(dir, nemotron)
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok(Self {
+            feature_shm,
+            pipeline,
+            video,
+            audio: None,
+        })
+    }
+
+    /// The input kinds the built-in worker serves; none for a spec its family refuses.
+    #[getter]
+    pub(crate) fn modalities(&self) -> Vec<&'static str> {
+        use sglang_processor::dynamo_multimodal::processor::Modality;
+        use sglang_processor::dynamo_multimodal::registry::build_processor;
+        let takes = build_processor(self.pipeline.clone()).map(|family| family.capabilities());
+        [
+            ("image", Modality::Image),
+            ("video", Modality::Video),
+            ("audio", Modality::Audio),
+        ]
+        .into_iter()
+        .filter(|(_, modality)| takes.as_ref().is_ok_and(|takes| takes.supports(*modality)))
+        .map(|(name, _)| name)
+        .collect()
     }
 }
 

@@ -2,17 +2,23 @@
 
 ``RUST_MM_FAMILIES`` decides which models the Rust pipeline serves;
 for everything else ``rust_mm_family_for`` must return ``None``, which
-``RustServer.launch`` turns into a hard launch error. Pins that non-Qwen
-multimodal models — Inkling being the in-tree case — keep their Python
-processor and never match a Rust family, so growing the registry cannot
-silently reroute them.
+``RustServer.launch`` serves with the Python processor.
 """
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from transformers import Qwen2VLImageProcessor, Qwen3VLVideoProcessor
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import (
+    Glm5NextImageProcessor,
+    Llama4ImageProcessor,
+    PreTrainedTokenizerFast,
+    ProcessorMixin,
+    Qwen2VLImageProcessor,
+    Qwen3VLVideoProcessor,
+)
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -27,6 +33,8 @@ from sglang.srt.managers.multimodal_processor import (  # noqa: E402
 from sglang.srt.runtime_context import publish
 from sglang.srt.rust_server.multimodal import (  # noqa: E402
     RustMmAudioSpec,
+    RustMmModelDirSpec,
+    RustMmNemotronSpec,
     RustMmProcessor,
     rust_mm_family_for,
 )
@@ -44,6 +52,123 @@ def processor_cls_for(architecture, model_type):
     return get_mm_processor_cls(hf_config)
 
 
+def _host(*, hf_config, processor, tokenizer_path="dummy", **server_args):
+    args = ServerArgs(
+        model_path="dummy",
+        tokenizer_path=tokenizer_path,
+        model_impl="sglang",
+        revision="r1",
+        **server_args,
+    )
+    publish(args, role="tokenizer")
+    model_config = SimpleNamespace(
+        model_path="dummy", hf_config=SimpleNamespace(**hf_config)
+    )
+    return RustMmProcessor(
+        server_args=args, model_config=model_config, processor=processor
+    )
+
+
+NEMOTRON_IDS = {"<image>": 18, "<img>": 19, "</img>": 20}
+MUSE_SPARK_IDS = {
+    "[UNK]": 0,
+    "<|image_start|>": 200080,
+    "<|image_end|>": 200081,
+    "<|video|>": 200091,
+    "<|patch|>": 200092,
+    "<|audio|>": 200038,
+    "<|soft_audio_start|>": 201463,
+    "<|soft_audio_end|>": 201464,
+}
+# Each model-dir family's hf_config fields and the processor SGLang loads for it.
+MODEL_DIR_FAMILIES = {
+    "glm5_next": (
+        dict(
+            architectures=["Glm5NextForConditionalGeneration"],
+            model_type="glm5_next",
+            image_token_id=1,
+        ),
+        SimpleNamespace(image_processor=Glm5NextImageProcessor()),
+    ),
+    "nemotron_vl": (
+        dict(
+            architectures=["NemotronH_Omni_Reasoning_V3"],
+            model_type="nemotron_h_omni",
+            img_context_token="<image>",
+            img_start_token="<img>",
+            img_end_token="</img>",
+            video_target_num_patches=0,
+            video_pruning_rate=0.7,
+            patch_size=16,
+            downsample_ratio=0.5,
+        ),
+        Mock(
+            spec=ProcessorMixin,
+            # preprocessor_config.json holds the video size that config.json lacks.
+            image_processor=SimpleNamespace(
+                to_dict=lambda: {
+                    "video_target_num_patches": 1024,
+                    "video_maintain_aspect_ratio": True,
+                }
+            ),
+            tokenizer=SimpleNamespace(convert_tokens_to_ids=NEMOTRON_IDS.__getitem__),
+        ),
+    ),
+    # The processors of DeepSeek-V4.1 and Inkling have no image processor.
+    "deepseek_v41": (
+        dict(
+            architectures=["DeepseekV4ForCausalLM"],
+            model_type="deepseek_v41",
+            image_token_id=129264,
+        ),
+        SimpleNamespace(),
+    ),
+    "inkling": (
+        dict(
+            architectures=["InklingForConditionalGeneration"],
+            model_type="inkling_mm_model",
+            vision_config=SimpleNamespace(decoder_dmodel=4096),
+        ),
+        SimpleNamespace(),
+    ),
+    "muse_spark": (
+        dict(
+            architectures=["MuseSparkForConditionalGeneration"],
+            model_type="muse_spark",
+        ),
+        PreTrainedTokenizerFast(
+            tokenizer_object=Tokenizer(WordLevel(MUSE_SPARK_IDS, unk_token="[UNK]")),
+            unk_token="[UNK]",
+        ),
+    ),
+    "kimi_k25": (
+        dict(
+            architectures=["KimiK25ForConditionalGeneration"],
+            model_type="kimi_k25",
+            media_placeholder_token_id=163605,
+        ),
+        SimpleNamespace(image_processor=type("KimiK25VisionProcessor", (), {})()),
+    ),
+    "llama4": (
+        dict(
+            architectures=["Llama4ForConditionalGeneration"],
+            model_type="llama4",
+            image_token_index=200092,
+            boi_token_index=200080,
+            eoi_token_index=200081,
+        ),
+        SimpleNamespace(image_processor=Llama4ImageProcessor()),
+    ),
+}
+
+
+def model_dir_host(family, *, config=None, **server_args):
+    hf_config, processor = MODEL_DIR_FAMILIES[family]
+    return _host(
+        hf_config={**hf_config, **(config or {})}, processor=processor, **server_args
+    )
+
+
 class TestRustMmGate(CustomTestCase):
     @classmethod
     def setUpClass(cls):
@@ -57,29 +182,160 @@ class TestRustMmGate(CustomTestCase):
         impostor = type("QwenVLImageProcessor", (), {})
         self.assertIsNone(rust_mm_family_for(impostor, "qwen2_5_vl"))
 
-    def test_qwen3_vl_defaults_launch_with_video(self):
-        """Qwen3-VL with HF's default processors and no `--mm-process-config`
-        must keep video on; the gate otherwise drops to image-only with only a
-        warning when it cannot read the video settings."""
-        publish(ServerArgs(model_path="dummy", model_impl="sglang"), role="tokenizer")
-        host = RustMmProcessor.__new__(RustMmProcessor)
-        host.model_config = SimpleNamespace(
-            hf_config=SimpleNamespace(
-                architectures=["Qwen3VLForConditionalGeneration"],
-                model_type="qwen3_vl",
-                image_token_id=1,
-                video_token_id=2,
-                vision_start_token_id=3,
-                vision_end_token_id=4,
+    def test_python_only_families_match_no_rust_family(self):
+        """Kimi-K3 and K3.1 serve video, which no Rust spec takes; the Inkling 2 Rust
+        spec plans tokens but builds no pixels."""
+        for architecture, model_type in (
+            ("KimiK3ForConditionalGeneration", "kimi_k3"),
+            ("KimiK31ForConditionalGeneration", "kimi_k31"),
+            ("Inkling2ForConditionalGeneration", "inkling2"),
+            ("Inkling2LoopForConditionalGeneration", "inkling2_loop"),
+        ):
+            with self.subTest(model_type=model_type):
+                cls = processor_cls_for(architecture, model_type)
+                self.assertIsNone(rust_mm_family_for(cls, model_type))
+
+    def test_qwen3_vl_video_rule_launches_with_video(self):
+        """With HF's default processors, each model on Qwen3-VL's video rule keeps video
+        on; Qwen2.5-VL places video differently and stays image-only."""
+        cases = (
+            ("Qwen3VLForConditionalGeneration", "qwen3_vl", 2),
+            ("Qwen3VLMoeForConditionalGeneration", "qwen3_vl_moe", 2),
+            ("Qwen3_5ForConditionalGeneration", "qwen3_5", 2),
+            ("Qwen3_5MoeForConditionalGeneration", "qwen3_5_moe", 2),
+            ("Qwen4ExpForConditionalGeneration", "qwen4_exp", 2),
+            ("Qwen2_5_VLForConditionalGeneration", "qwen2_5_vl", None),
+        )
+        for architecture, model_type, video in cases:
+            with self.subTest(model_type=model_type):
+                host = _host(
+                    hf_config=dict(
+                        architectures=[architecture],
+                        model_type=model_type,
+                        image_token_id=1,
+                        video_token_id=2,
+                        vision_start_token_id=3,
+                        vision_end_token_id=4,
+                    ),
+                    processor=SimpleNamespace(
+                        image_processor=Qwen2VLImageProcessor(patch_size=16),
+                        video_processor=Qwen3VLVideoProcessor(),
+                    ),
+                )
+                spec = host.resolve_spec()
+                self.assertEqual(spec.video and spec.video.video_token_id, video)
+
+    def test_model_dir_families_refuse_processor_overrides(self):
+        """Rust re-reads the processor settings and config.json next to --model-path,
+        so an override of what Python reads from them must take the Python processor."""
+        override = "json_model_override_args"
+        cases = (
+            ("glm5_next", "mm_process_config", {"video": {"fps": 1}}, True),
+            ("glm5_next", "tokenizer_path", "other", True),
+            ("glm5_next", "decrypted_config_file", "config.json", True),
+            ("glm5_next", override, '{"image_token_id": 5}', True),
+            ("glm5_next", override, '{"model_type": "glm4v"}', True),
+            ("nemotron_vl", override, '{"patch_size": 14}', True),
+            # Rust takes the EVS pruning rate from Python.
+            ("nemotron_vl", override, '{"video_pruning_rate": 0.0}', False),
+            ("deepseek_v41", override, '{"vision_max_n_token": 64}', True),
+            ("deepseek_v41", override, '{"text_config": {"image_token_id": 5}}', True),
+            ("inkling", override, '{"image_token_id": 5}', True),
+            # Neither side reads config.json's image_token_id: both take <|patch|>.
+            ("muse_spark", override, '{"image_token_id": 5}', False),
+            ("kimi_k25", override, '{"media_placeholder_token_id": 5}', True),
+            ("llama4", override, '{"image_token_id": 5}', True),
+        )
+        for family, name, value, refused in cases:
+            with (
+                self.subTest(family=family, **{name: value}),
+                envs.SGLANG_ENABLE_EXPERIMENTAL_RUST_AUDIO.override(True),
+            ):
+                spec = model_dir_host(family, **{name: value}).resolve_spec()
+                self.assertEqual(spec is None, refused)
+
+    def test_model_dir_specs_carry_the_python_processor_ids(self):
+        """The ids can differ from hf_config's: GLM expands a video into image tokens, the
+        renderer sets Inkling's image token, and the tokenizer sets Muse Spark's ids."""
+        cases = (
+            ("glm5_next", dict(im_token_id=1, video_token_id=1)),
+            ("deepseek_v41", dict(im_token_id=129264)),
+            ("inkling", dict(im_token_id=-101)),
+            (
+                "muse_spark",
+                dict(
+                    im_token_id=200092,
+                    im_start_id=200080,
+                    im_end_id=200081,
+                    video_token_id=200091,
+                    audio_token_id=200038,
+                    audio_start_id=201463,
+                    audio_end_id=201464,
+                ),
+            ),
+            ("kimi_k25", dict(im_token_id=163605)),
+            (
+                "llama4",
+                dict(im_token_id=200092, im_start_id=200080, im_end_id=200081),
+            ),
+        )
+        for family, token_ids in cases:
+            with (
+                self.subTest(family=family),
+                envs.SGLANG_ENABLE_EXPERIMENTAL_RUST_AUDIO.override(True),
+            ):
+                self.assertEqual(
+                    model_dir_host(family).resolve_spec(),
+                    RustMmModelDirSpec(
+                        feature_shm=False,
+                        model_path="dummy",
+                        revision="r1",
+                        token_ids=token_ids,
+                    ),
+                )
+
+    def test_python_only_paths_take_no_rust_pipeline(self):
+        """Rust serves no Inkling checkpoint without a vision tower, and Muse Spark audio
+        is opt-in."""
+        no_vision = dict(vision_config=SimpleNamespace(decoder_dmodel=None))
+        for family, config in (("inkling", no_vision), ("muse_spark", {})):
+            with (
+                self.subTest(family=family),
+                envs.SGLANG_ENABLE_EXPERIMENTAL_RUST_AUDIO.override(False),
+            ):
+                self.assertIsNone(model_dir_host(family, config=config).resolve_spec())
+
+    def test_nemotron_spec_takes_the_python_processor_values(self):
+        """Unset, --context-length is 8192 and hf_config samples 2 fps and 128 frames; the
+        video size comes from preprocessor_config.json when hf_config has none."""
+        cases = (
+            (16384, 16384, {}, 2, 128),
+            (None, 8192, {"desired_fps": 1, "max_frames": 64}, 1, 64),
+        )
+        for context_length, max_model_len, sampling, desired_fps, max_frames in cases:
+            spec = model_dir_host(
+                "nemotron_vl", config=sampling, context_length=context_length
+            ).resolve_spec()
+            self.assertEqual(
+                spec,
+                RustMmModelDirSpec(
+                    feature_shm=False,
+                    model_path="dummy",
+                    revision="r1",
+                    token_ids=dict(
+                        im_token_id=18, im_start_id=19, im_end_id=20, video_token_id=18
+                    ),
+                    nemotron=RustMmNemotronSpec(
+                        max_model_len=max_model_len,
+                        video_target_num_patches=1024,
+                        video_maintain_aspect_ratio=True,
+                        video_pruning_rate=0.7,
+                        desired_fps=desired_fps,
+                        max_frames=max_frames,
+                        token_side_pixels=32,
+                    ),
+                ),
             )
-        )
-        host._processor = SimpleNamespace(
-            image_processor=Qwen2VLImageProcessor(patch_size=16),
-            video_processor=Qwen3VLVideoProcessor(),
-        )
-        spec = host.resolve_spec()
-        self.assertIsNotNone(spec)
-        self.assertIsNotNone(spec.video)
 
     def test_qwen3_asr_native_launch_requires_the_resolved_audio_contract(self):
         host = RustMmProcessor.__new__(RustMmProcessor)

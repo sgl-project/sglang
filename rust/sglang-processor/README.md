@@ -133,7 +133,7 @@ kimi_k3_chunks(segments) -> Vec<EncodeSegment>  // feature = "render" + "tokeniz
 requested_effort(&body) -> Option<&Value>
 requested_thinking(&body) -> Option<bool>
 extract_images(&messages) -> Result<Vec<String>, String>
-extract_videos(&messages) -> Result<Vec<String>, String>
+video_url_objects(&messages) -> impl Iterator<Item = &Value>
 has_image_parts(&messages) -> bool
 ```
 
@@ -341,14 +341,14 @@ sources too.
 ## mm
 
 ```rust
-MmProcessor::from_spec(ProcessorSpec, Option<VideoSampling>) -> Result<MmProcessor, ProcessorError>
+MmProcessor::from_spec(ProcessorSpec, Option<VideoPolicy>) -> Result<MmProcessor, ProcessorError>
 MmProcessor::process(input_ids, images: &[&[u8]]) -> Result<MmOutput, ProcessorError>
-MmProcessor::process_media(input_ids, images, videos: &[MmVideo], text: &dyn TextEncoder) -> Result<MmOutput, ProcessorError>
+MmProcessor::process_media(input_ids, images, videos: &[MmVideo], audios: &[&[u8]], text: &dyn TextEncoder) -> Result<MmOutput, ProcessorError>
 MmProcessor::process_decoded(input_ids, items: Vec<MmDecoded>, text: &dyn TextEncoder) -> Result<MmOutput, ProcessorError>
 ```
 
-`process_media` adds videos (`mm/video.rs`, the frame rules of Python's
-`qwen_vl_media_processing.py`) and returns images, then videos, as Python's `mm_items`.
+`process_media` adds videos (`mm/video.rs`, the frame rules of each family's Python
+processor) and audios, and returns images, videos, then audios, as Python's `mm_items`.
 
 `process_decoded` is the same request path after decode, for media a caller
 already holds decoded (`DecodedMedia` plus a source hash). `process_media`
@@ -362,7 +362,7 @@ which applies `--image-processor-backend` and `--mm-process-config`). An error
 means Dynamo cannot serve that spec, and the host should refuse to start.
 
 `process` (`mod.rs`) is Dynamo's pipeline in order: the content hash of the
-encoded bytes, `decode_rgb`, `process_item`, `layout`, `apply_layout` and
+encoded bytes, the decode, `process_item`, `layout`, `apply_layout` and
 `positions`. It returns the placeholder-expanded ids, one feature tensor and its
 named aux tensors per image, the inclusive item offsets, and the positions. It
 takes prompt ids, not text, and it fetches nothing: tokenizing, fetching and the
@@ -370,9 +370,10 @@ prompt length ceiling stay with the host. Dynamo is built without its `parallel`
 and `fetch` features, so `process` spawns no threads
 (`tests/mm_single_thread.rs`).
 
-Families: Qwen-VL (Qwen2-VL, Qwen2.5-VL, Qwen3-VL (+MoE), Qwen3.5 (+MoE)).
-The only SGLang step is in `mod.rs`, mirroring `utils/common.py::_load_image`:
-decode without an EXIF transpose, under PIL's decompression-bomb limit.
+Families: Qwen-VL (Qwen2-VL, Qwen2.5-VL, Qwen3-VL (+MoE), Qwen3.5 (+MoE)), and
+those in `mm/spec.rs`, whose spec comes from the checkpoint directory. Images
+decode under PIL's decompression-bomb limit, and take their EXIF orientation
+where the family's Python processor applies it.
 
 To add a family, Dynamo implements its `process_item` and `ProcessorSpec` arm,
 SGLang's Python gate resolves its spec, and a parity fixture checks it.

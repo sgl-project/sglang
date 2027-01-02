@@ -69,6 +69,7 @@ from sglang.srt.rust_server.multimodal import (
     MM_TRANSPORT_STATS,
     PythonMmFallback,
     RustMmAudioSpec,
+    RustMmModelDirSpec,
     RustMmModelSpec,
     RustMmProcessor,
     RustMmVideoSpec,
@@ -411,7 +412,8 @@ class RustServer:
     @classmethod
     def _resolve_multimodal(cls, scheduler: Scheduler) -> Optional[RustMmModelSpec]:
         """Resolve the built-in Rust MM pipeline for a multimodal model, or
-        ``None`` to serve it with the Python processor (no pipeline, or
+        ``None`` to serve it with the Python processor (no pipeline, a spec
+        Rust refuses, a medium Rust lacks, or
         ``SGLANG_FORCE_PYTHON_MM_PROCESSOR``). A model package whose
         ``_start_multimodal`` starts its own pipeline overrides this to return
         ``None``; its server admits no generation request until that
@@ -433,6 +435,37 @@ class RustServer:
                 "the Rust MM workers run SGLang's Python multimodal processor",
                 scheduler.model_config.hf_config.model_type,
             )
+            return None
+        try:
+            modalities = cls._build_mm_spec(mm_spec).modalities
+        except ValueError as e:
+            logger.warning(
+                "rust server: the Rust MM pipeline refuses this checkpoint (%s); "
+                "the Rust MM workers run SGLang's Python multimodal processor",
+                e,
+            )
+            return None
+        mm_processor = scheduler._mm_processor
+        mm_tokens = None if mm_processor is None else mm_processor.mm_tokens
+        missing = {
+            modality.name.lower()
+            for modality in (Modality.IMAGE, Modality.VIDEO, Modality.AUDIO)
+            if mm_tokens is not None
+            and mm_tokens.get_token_id_by_modality(modality) is not None
+        } - set(modalities)
+        if scheduler.model_config.hf_config.model_type in ("qwen2_vl", "qwen2_5_vl"):
+            # They keep the Rust pipeline and refuse video per request.
+            missing.discard("video")
+        if missing:
+            logger.info(
+                "rust server: the Rust MM pipeline lacks %s input; "
+                "the Rust MM workers run SGLang's Python multimodal processor",
+                ", ".join(sorted(missing)),
+            )
+            return None
+        logger.info(
+            "rust server: Rust MM pipeline enabled (%s input)", ", ".join(modalities)
+        )
         return mm_spec
 
     def _start_multimodal(self, scheduler: Scheduler) -> None:
@@ -1607,6 +1640,14 @@ class RustServer:
                 audio_end_id=spec.audio_end_id,
                 max_bytes=spec.max_bytes,
                 max_frames=spec.max_frames,
+            )
+        if isinstance(spec, RustMmModelDirSpec):
+            nemotron = spec.nemotron and msgspec.json.encode(spec.nemotron).decode()
+            return ext.MmSpec.from_model_dir(
+                model_path=spec.model_path,
+                revision=spec.revision,
+                feature_shm=spec.feature_shm,
+                nemotron=nemotron,
             )
         family = {"qwen_vl": ext.MmFamily.QwenVl}[spec.family]
         resample = {"aten_u8": ext.MmResample.AtenU8, "pil": ext.MmResample.Pil}[

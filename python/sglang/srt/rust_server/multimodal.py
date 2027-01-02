@@ -12,10 +12,17 @@ from typing import TYPE_CHECKING, Any, Dict, FrozenSet, Optional, Protocol, Tupl
 import msgspec
 
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_disagg, get_mm, get_parallel, get_serving
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_mm,
+    get_model,
+    get_parallel,
+    get_serving,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.managers.req_types import MultimodalDataItem
     from sglang.srt.server_args import ServerArgs
 
 logger = logging.getLogger(__name__)
@@ -121,6 +128,35 @@ class RustMmSpec(msgspec.Struct, frozen=True, kw_only=True):
         return msgspec.json.encode(spec).decode()
 
 
+class RustMmNemotronSpec(msgspec.Struct, frozen=True, kw_only=True):
+    """What ``NanoNemotronVLImageProcessor`` reads beyond the checkpoint files;
+    Rust takes all but ``token_side_pixels``, which only the drain reads."""
+
+    max_model_len: int
+    video_target_num_patches: int
+    video_maintain_aspect_ratio: bool
+    # ``--json-model-override-args`` can set it; above 0, EVS adds ``thw_grids``
+    # and ``pre_chunked_input_ids``.
+    video_pruning_rate: float
+    desired_fps: float
+    max_frames: int
+    token_side_pixels: int
+
+
+class RustMmModelDirSpec(msgspec.Struct, frozen=True, kw_only=True):
+    """A family ``dynamo_multimodal`` resolves from the checkpoint directory."""
+
+    feature_shm: bool
+    model_path: str
+    revision: Optional[str]
+    # The ``MultimodalProcessorOutput`` ids the family's Python processor sets.
+    token_ids: Dict[str, Optional[int]]
+    nemotron: Optional[RustMmNemotronSpec] = None
+
+    def rust_json(self) -> str:
+        return msgspec.json.encode(self).decode()
+
+
 class RustMmAudioSpec(msgspec.Struct, frozen=True, kw_only=True):
     max_frames: int
     max_bytes: int
@@ -139,13 +175,19 @@ class RustMmAudioSpec(msgspec.Struct, frozen=True, kw_only=True):
         ).decode()
 
 
-RustMmModelSpec = RustMmSpec | RustMmAudioSpec
+RustMmModelSpec = RustMmSpec | RustMmModelDirSpec | RustMmAudioSpec
 
 
 class _AudioResolver(Protocol):
     def __call__(
         self, *, processor: Any, hf_config: Any
     ) -> Optional[RustMmAudioSpec]: ...
+
+
+class _ModelDirResolver(Protocol):
+    def __call__(
+        self, *, processor: Any, hf_config: Any
+    ) -> Optional[Dict[str, Any]]: ...
 
 
 class RustMmFamily(msgspec.Struct, frozen=True, kw_only=True):
@@ -161,11 +203,17 @@ class RustMmFamily(msgspec.Struct, frozen=True, kw_only=True):
     mm_processor: str
     # Model types whose image-only M-RoPE matches the family's fast path.
     model_types: FrozenSet[str]
-    # HF image processors the Rust resize reproduces bit-exactly, each mapped
-    # to the `resample` the Rust pipeline must use (see `RustMmSpec.resample`).
+    # HF image processors the Rust resize reproduces bit-exactly, each mapped to its
+    # `RustMmSpec.resample`. Empty: the family's Python processor resizes images itself.
     image_processors: Dict[str, str] = msgspec.field(default_factory=dict)
     # Returns the native audio spec or None. A refused opt-in logs its reason.
     audio_resolver: Optional[_AudioResolver] = None
+    # Set for a family ``dynamo_multimodal`` resolves from the checkpoint directory:
+    # returns the family's RustMmModelDirSpec fields, or None after it logs a refusal.
+    model_dir_resolver: Optional[_ModelDirResolver] = None
+    # ``hf_config`` keys the family's Python processor reads and Rust re-reads
+    # from config.json, so --json-model-override-args must not change them.
+    config_keys: Tuple[str, ...] = ()
 
     def serves(self, mm_processor_cls: Any, model_type: Optional[str]) -> bool:
         if model_type not in self.model_types:
@@ -244,6 +292,94 @@ def _resolve_qwen3_asr_spec(
     )
 
 
+def _resolve_nemotron_vl_fields(
+    *, processor: Any, hf_config: Any
+) -> Optional[Dict[str, Any]]:
+    from sglang.srt.hf_transformers import get_tokenizer_from_processor
+    from sglang.srt.multimodal.processors.nano_nemotron_vl import (
+        _resolve_video_sampling,
+        _resolve_video_sizing,
+    )
+
+    tokenizer = get_tokenizer_from_processor(processor)
+    image_token_id = tokenizer.convert_tokens_to_ids(hf_config.img_context_token)
+    video_target_num_patches, video_maintain_aspect_ratio = _resolve_video_sizing(
+        hf_config=hf_config, hf_processor=processor
+    )
+    desired_fps, max_frames = _resolve_video_sampling(hf_config=hf_config)
+    return dict(
+        token_ids=dict(
+            im_token_id=image_token_id,
+            im_start_id=tokenizer.convert_tokens_to_ids(hf_config.img_start_token),
+            im_end_id=tokenizer.convert_tokens_to_ids(hf_config.img_end_token),
+            video_token_id=image_token_id,
+        ),
+        nemotron=RustMmNemotronSpec(
+            max_model_len=get_model().context_length or 8192,
+            video_target_num_patches=video_target_num_patches,
+            video_maintain_aspect_ratio=video_maintain_aspect_ratio,
+            video_pruning_rate=hf_config.video_pruning_rate,
+            desired_fps=desired_fps,
+            max_frames=max_frames,
+            token_side_pixels=(
+                hf_config.patch_size * int(1 / hf_config.downsample_ratio)
+            ),
+        ),
+    )
+
+
+def _resolve_inkling_fields(
+    *, processor: Any, hf_config: Any
+) -> Optional[Dict[str, Any]]:
+    from sglang.srt.parser.inkling_tokenizer import IMAGE_TOKEN_ID
+
+    # InklingMMConfig always builds vision_config; with no decoder_dmodel,
+    # InklingMultimodalProcessor serves the checkpoint as text only.
+    if hf_config.vision_config.decoder_dmodel is None:
+        logger.warning(
+            "rust server: inkling has no vision tower "
+            "(vision_config.decoder_dmodel is unset)"
+        )
+        return None
+    # InklingMMConfig declares no image_token_id; only config.json can set it,
+    # else InklingMultimodalProcessor expands the renderer's IMAGE_TOKEN_ID.
+    image_token_id = getattr(hf_config, "image_token_id", None)
+    if image_token_id is None:
+        image_token_id = IMAGE_TOKEN_ID
+    return dict(token_ids=dict(im_token_id=image_token_id))
+
+
+def _resolve_muse_spark_fields(
+    *, processor: Any, hf_config: Any
+) -> Optional[Dict[str, Any]]:
+    from sglang.srt.hf_transformers import get_tokenizer_from_processor
+    from sglang.srt.multimodal.processors.muse_spark_omni import _optional_token_id
+
+    tokenizer = get_tokenizer_from_processor(processor)
+    token_id = tokenizer.convert_tokens_to_ids
+    audio_start_id = _optional_token_id(tokenizer, "<|soft_audio_start|>")
+    audio_end_id = _optional_token_id(tokenizer, "<|soft_audio_end|>")
+    takes_audio = None not in (audio_start_id, audio_end_id)
+    if takes_audio and not envs.SGLANG_ENABLE_EXPERIMENTAL_RUST_AUDIO.get():
+        # Rust takes 24 kHz WAV and FLAC only; Python resamples every container.
+        logger.warning(
+            "rust server: a muse_spark checkpoint with audio needs "
+            "SGLANG_ENABLE_EXPERIMENTAL_RUST_AUDIO"
+        )
+        return None
+    return dict(
+        token_ids=dict(
+            im_token_id=token_id("<|patch|>"),
+            im_start_id=token_id("<|image_start|>"),
+            im_end_id=token_id("<|image_end|>"),
+            video_token_id=token_id("<|video|>"),
+            audio_token_id=token_id("<|audio|>"),
+            audio_start_id=audio_start_id,
+            audio_end_id=audio_end_id,
+        )
+    )
+
+
 RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
     RustMmFamily(
         name="qwen_vl",
@@ -256,6 +392,7 @@ RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
                 "qwen3_vl_moe",
                 "qwen3_5",
                 "qwen3_5_moe",
+                "qwen4_exp",
             )
         ),
         image_processors={
@@ -270,12 +407,116 @@ RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
         model_types=frozenset(("qwen3_asr",)),
         audio_resolver=_resolve_qwen3_asr_spec,
     ),
+    RustMmFamily(
+        name="glm5_next",
+        mm_processor="sglang.srt.multimodal.processors.glm4v:Glm4vImageProcessor",
+        model_types=frozenset(("glm5_next",)),
+        image_processors={"Glm5NextImageProcessor": "aten_u8"},
+        # Glm4vImageProcessor expands a video into image tokens.
+        model_dir_resolver=lambda *, processor, hf_config: dict(
+            token_ids=dict(
+                im_token_id=hf_config.image_token_id,
+                video_token_id=hf_config.image_token_id,
+            )
+        ),
+        config_keys=(
+            "image_token_id",
+            "video_token_id",
+            "image_start_token_id",
+            "image_end_token_id",
+            "video_start_token_id",
+            "video_end_token_id",
+            "vision_config",
+        ),
+    ),
+    RustMmFamily(
+        name="nemotron_vl",
+        mm_processor="sglang.srt.multimodal.processors.nano_nemotron_vl:NanoNemotronVLImageProcessor",
+        model_types=frozenset(("nemotron_h_omni",)),
+        model_dir_resolver=_resolve_nemotron_vl_fields,
+        # Rust takes the video frame size and sampling and the EVS pruning rate
+        # from Python (RustMmNemotronSpec), not from this list.
+        config_keys=(
+            "image_size",
+            "patch_size",
+            "downsample_ratio",
+            "norm_mean",
+            "norm_std",
+            "min_num_patches",
+            "max_num_patches",
+            "dynamic_resolution",
+            "video_temporal_patch_size",
+            "img_context_token",
+            "img_start_token",
+            "img_end_token",
+            "video_context_token",
+        ),
+    ),
+    RustMmFamily(
+        name="deepseek_v41",
+        mm_processor="sglang.srt.multimodal.processors.deepseek_v41:DeepseekV41ImageProcessor",
+        model_types=frozenset(("deepseek_v41",)),
+        model_dir_resolver=lambda *, processor, hf_config: dict(
+            token_ids=dict(im_token_id=hf_config.image_token_id)
+        ),
+        config_keys=(
+            # Its config loader lifts these fields out of a nested override.
+            "text_config",
+            "image_token_id",
+            "vision_config",
+            "vision_patch_size",
+            "vision_downsample_ratio",
+            "vision_min_pixels",
+            "vision_max_n_token",
+            "vision_max_wh_ratio",
+        ),
+    ),
+    RustMmFamily(
+        name="inkling",
+        mm_processor="sglang.srt.multimodal.processors.inkling:InklingMultimodalProcessor",
+        model_types=frozenset(("inkling_mm_model",)),
+        model_dir_resolver=_resolve_inkling_fields,
+        config_keys=("image_token_id", "vision_config"),
+    ),
+    RustMmFamily(
+        name="muse_spark",
+        mm_processor="sglang.srt.multimodal.processors.muse_spark_omni:MuseSpark1xOmniMultimodalProcessor",
+        model_types=frozenset(("muse_spark",)),
+        model_dir_resolver=_resolve_muse_spark_fields,
+        config_keys=("vision_config", "audio_config"),
+    ),
+    RustMmFamily(
+        name="kimi_k25",
+        mm_processor="sglang.srt.multimodal.processors.kimi_k25:KimiK2_5VLImageProcessor",
+        model_types=frozenset(("kimi_k25",)),
+        image_processors={"KimiK25VisionProcessor": "pil"},
+        model_dir_resolver=lambda *, processor, hf_config: dict(
+            token_ids=dict(im_token_id=hf_config.media_placeholder_token_id)
+        ),
+        config_keys=("media_placeholder_token_id",),
+    ),
+    RustMmFamily(
+        name="llama4",
+        mm_processor="sglang.srt.multimodal.processors.mllama4:Mllama4ImageProcessor",
+        model_types=frozenset(("llama4",)),
+        image_processors={"Llama4ImageProcessor": "aten_u8"},
+        model_dir_resolver=lambda *, processor, hf_config: dict(
+            token_ids=dict(
+                im_token_id=hf_config.image_token_index,
+                im_start_id=hf_config.boi_token_index,
+                im_end_id=hf_config.eoi_token_index,
+            )
+        ),
+        # Both names set the one id; Rust reads it from config.json.
+        config_keys=("image_token_index", "image_token_id"),
+    ),
 )
 
-
-# Qwen3-VL video only: Qwen2-VL and Qwen2.5-VL size video and place it in
-# M-RoPE differently.
-RUST_MM_VIDEO_MODEL_TYPES = frozenset(("qwen3_vl", "qwen3_vl_moe"))
+# Qwen3-VL's video rule, which Qwen3.5 and qwen4_exp inherit: Qwen2-VL and
+# Qwen2.5-VL size video and place it in M-RoPE differently.
+RUST_MM_VIDEO_MODEL_TYPES = frozenset(
+    ("qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_5_moe", "qwen4_exp")
+)
 
 # The `--mm-process-config` video keys `preprocess_video` consumes; any other key
 # would reach the HF video processor, which Rust does not mirror.
@@ -518,8 +759,10 @@ class RustMmProcessor:
             return family.audio_resolver(processor=self._processor, hf_config=hf_config)
         image_processor = getattr(self._processor, "image_processor", None)
         resample = family.image_processors.get(type(image_processor).__name__)
-        if resample is None:
+        if family.image_processors and resample is None:
             return None
+        if family.model_dir_resolver is not None:
+            return self._resolve_model_dir_spec(family=family, hf_config=hf_config)
         # The Rust pipeline always resizes, rescales by 1/255 and normalizes;
         # Rust's fused normalize constants assume that factor. Anything else
         # would silently produce different features.
@@ -545,7 +788,7 @@ class RustMmProcessor:
             getattr(image_processor, "max_pixels", None) or size.get("longest_edge"),
         )
         try:
-            spec = RustMmSpec(
+            return RustMmSpec(
                 family=family.name,
                 feature_shm=self._use_feature_shm(),
                 image_token_id=hf_config.image_token_id,
@@ -564,8 +807,38 @@ class RustMmProcessor:
             )
         except (AttributeError, TypeError):  # missing/odd processor attrs
             return None
-        logger.info("rust server: Rust MM pipeline enabled (family=%s)", family.name)
-        return spec
+
+    def _resolve_model_dir_spec(
+        self, family: RustMmFamily, hf_config
+    ) -> Optional[RustMmModelDirSpec]:
+        # Rust reads the processor settings from the checkpoint, so a server
+        # override of them would not reach it.
+        overrides = msgspec.json.decode(get_model().json_model_override_args)
+        mm_process_config = get_mm().mm_process_config or {}
+        refused = None
+        # Python loads its processor from --tokenizer-path; Rust reads --model-path.
+        if get_serving().tokenizer_path != get_model().model_path:
+            refused = "--tokenizer-path other than --model-path"
+        elif keys := {"model_type", *family.config_keys} & set(overrides):
+            refused = f"--json-model-override-args {sorted(keys)}"
+        elif get_model().decrypted_config_file:
+            refused = "--decrypted-config-file"
+        elif mm_process_config.get("image") or mm_process_config.get("video"):
+            refused = "--mm-process-config image or video keys"
+        if refused is not None:
+            logger.warning("rust server: %s takes no %s", family.name, refused)
+            return None
+        fields = family.model_dir_resolver(
+            processor=self._processor, hf_config=hf_config
+        )
+        if fields is None:
+            return None
+        return RustMmModelDirSpec(
+            feature_shm=self._use_feature_shm(),
+            model_path=self.model_config.model_path,
+            revision=self.server_args.revision,
+            **fields,
+        )
 
     def _resolve_video_spec(self, hf_config) -> Optional[RustMmVideoSpec]:
         """The video half of the spec, or ``None`` when Rust cannot mirror
@@ -655,10 +928,17 @@ class RustMmProcessor:
                 )
                 for index, item in enumerate(meta["items"])
             ]
+            if isinstance(spec, RustMmModelDirSpec) and spec.nemotron is not None:
+                for item in items:
+                    item.model_specific_data = _nemotron_model_kwargs(
+                        spec=spec.nemotron, item=item, input_ids=buffers["input_ids"]
+                    )
             if envs.SGLANG_MM_PRECOMPUTE_HASH.get():
                 for item in items:
                     item.set_pad_value()
             token_ids = meta["token_ids"]
+            if token_ids is None and isinstance(spec, RustMmModelDirSpec):
+                token_ids = spec.token_ids
             if token_ids is not None:
                 output = MultimodalProcessorOutput(mm_items=items, **token_ids)
             elif isinstance(spec, RustMmSpec):
@@ -701,9 +981,13 @@ class RustMmProcessor:
         if isinstance(feature, np.ndarray):
             array = feature
             feature = torch.from_numpy(array)
+            if array.dtype == np.uint16:
+                feature = feature.view(torch.bfloat16)
             MM_TRANSPORT_STATS.record_inline(array=array, tensor=feature)
         else:
             MM_TRANSPORT_STATS.record_shm(stub=feature)
+            # ``ShmBuffer.dtype`` is a numpy name; uint16 holds bfloat16 bits.
+            dtype = {"float32": torch.float32, "uint16": torch.bfloat16}[feature.dtype]
             # The worker placed this item's buffer in a named POSIX segment
             # (see `_use_feature_shm`). Build the stub in its
             # post-`__setstate__` form: rank 0 never transmits its
@@ -713,17 +997,20 @@ class RustMmProcessor:
                 {
                     "shm_name": feature.name,
                     "shape": tuple(feature.shape),
-                    "dtype": torch.float32,
+                    "dtype": dtype,
                     "precomputed_hash": item["hash"],
                 }
             )
             stubs.append(stub)
             feature = stub
-        model_data = {}
-        if item["modality"] in ("image", "video"):
-            grid = "video_grid_thw" if item["modality"] == "video" else "image_grid_thw"
-            t, h, w = item["model_specific_data"][grid]
-            model_data[grid] = torch.tensor([[t, h, w]], dtype=torch.long)
+        model_data = {
+            name: (
+                torch.tensor([value], dtype=torch.long)
+                if name.endswith("_grid_thw")
+                else value
+            )
+            for name, value in item["model_specific_data"].items()
+        }
         for ordinal, name in enumerate(item.get("auxiliary_tensor_names", ())):
             array = buffers[f"mm.aux.{index}.{ordinal}"]
             model_data[name] = torch.from_numpy(array)
@@ -735,6 +1022,28 @@ class RustMmProcessor:
             offsets=[tuple(span) for span in item["offsets"]],
             model_specific_data=model_data,
         )
+
+
+def _nemotron_model_kwargs(
+    *, spec: RustMmNemotronSpec, item: MultimodalDataItem, input_ids
+) -> Dict[str, Any]:
+    # The ``model_specific_data`` of ``nano_nemotron_vl.py::_create_visual_items``
+    # and ``EVSProcessor.static_size_data_items``.
+    if not item.is_video():
+        # The Rust family refuses SGLang's tile path, so every image is dynamic.
+        num_tokens = sum(end - start + 1 for start, end in item.offsets)
+        return {"num_tokens": num_tokens, "is_dynamic": True}
+    aux = item.model_specific_data
+    kwargs = {"frames_per_video": aux["frames_per_video"]}
+    if spec.video_pruning_rate > 0:
+        _, _, height, width = item.feature.shape
+        side = spec.token_side_pixels
+        kwargs["thw_grids"] = [
+            (groups, height // side, width // side) for groups in aux["frame_groups"]
+        ]
+        # ``pad_input_ids`` replaces it with the padded ids.
+        kwargs["pre_chunked_input_ids"] = input_ids.tolist()
+    return kwargs
 
 
 class PythonMmFallback:

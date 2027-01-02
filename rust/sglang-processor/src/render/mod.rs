@@ -23,8 +23,8 @@ use self::legacy::LegacyFormatter;
 use self::loader::DeveloperErrors;
 pub use self::loader::load_chat_formatter;
 pub use self::media::{
-    MediaKind, MediaPlaceholders, MediaPrompt, MediaRef, extract_images, extract_videos,
-    has_image_parts,
+    MediaKind, MediaPlaceholders, MediaPrompt, MediaRef, extract_images, has_image_parts,
+    video_url_objects,
 };
 pub(crate) use self::models::deepseek_v4_thinking;
 #[cfg(feature = "tokenizer")]
@@ -197,6 +197,9 @@ pub struct PreparedChat {
     pub prompt: RenderedPrompt,
     pub continuation: String,
     pub ids: Option<Vec<u32>>,
+    /// Inkling's image placeholder, an id no text spells: the encode writes it after each
+    /// `<|content_image|>` control segment.
+    pub image_placeholder: Option<i32>,
     #[cfg_attr(not(feature = "tokenizer"), allow(dead_code))]
     pub(crate) chunking: PromptChunking,
     #[cfg_attr(not(feature = "tokenizer"), allow(dead_code))]
@@ -209,6 +212,7 @@ impl PreparedChat {
             prompt,
             continuation,
             ids: None,
+            image_placeholder: None,
             chunking: PromptChunking::None,
             add_special_tokens: false,
         }
