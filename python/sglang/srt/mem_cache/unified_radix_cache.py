@@ -1675,7 +1675,7 @@ class UnifiedRadixCache(BasePrefixCache):
         ``allocation_reclaim_satisfied`` holds. Compaction can run, so bytes
         freed on either side serve the other side's allocation."""
         allocator = self.token_to_kv_pool_allocator
-        window = self.tree_core.joint_window_type
+        window_sub_pools = self._window_sub_pools_by_slot()
 
         def satisfied() -> bool:
             return (
@@ -1683,16 +1683,16 @@ class UnifiedRadixCache(BasePrefixCache):
                 and allocation_reclaim_satisfied()
             )
 
-        # The tree's one window: whatever window the request names is it.
-        target = allocator.shared_bytes(
-            params.num_tokens, sum(params.window_num_tokens.values())
-        )
+        target = allocator.shared_bytes(params.num_tokens, params.window_num_tokens)
         if target <= 0 or satisfied():
             return
         self.tree_core.start_joint_eviction()
         try:
             while (
-                allocator.shared_bytes(tracker[BASE_COMPONENT_TYPE], tracker[window])
+                allocator.shared_bytes(
+                    tracker[BASE_COMPONENT_TYPE],
+                    {name: tracker[ct] for ct, name in window_sub_pools.items()},
+                )
                 < target
                 and not satisfied()
             ):
@@ -1703,7 +1703,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 if component_type == BASE_COMPONENT_TYPE:
                     self._evict_leaf_with_backup(node_id, tracker)
                 else:
-                    # Joint walks strip SWA without collapsing leaves.
+                    # Joint walks strip one window without collapsing leaves.
                     leaf_id, _ = self._evict_device_next_node(component_type, tracker)
                     assert leaf_id is None
         finally:

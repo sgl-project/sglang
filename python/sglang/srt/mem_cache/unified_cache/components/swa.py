@@ -302,9 +302,9 @@ class SWAComponent(TreeComponent):
                     self.sliding_window_size + self.tree_core.page_size,
                     self.node_has_component_data,
                     on_refresh=(
-                        joint_lru.window_stamper()
+                        joint_lru.window_stamper(self.component_type)
                         if joint_lru is not None
-                        and self.component_type == self.tree_core.joint_window_type
+                        and self.component_type in self.tree_core.joint_window_types
                         else None
                     ),
                 )
