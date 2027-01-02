@@ -80,18 +80,26 @@ class HiSparseDSATokenToKVPool(HiSparseDevicePoolMappingMixin, DSATokenToKVPool)
         self.data_strides = torch.full_like(self.data_ptrs, self.bytes_per_token)
 
     def translate_loc_to_hisparse_device(
-        self, compressed_indices: torch.Tensor
+        self,
+        compressed_indices: torch.Tensor,
+        *,
+        out_dtype: Optional[torch.dtype] = None,
     ) -> torch.Tensor:
         """Map logical locations to physical slots with the same shape.
 
-        CUDA and ROCm use a fused kernel for 1D GPU slot lists, preserving
-        negative padding. Page tables and CPU inputs keep the direct gather.
+        CUDA and ROCm use a fused N-D kernel for GPU tensors (preserving
+        negative padding and optionally casting directly to ``out_dtype``).
+        CPU and 0-D scalar inputs keep the direct gather.
         """
-        if compressed_indices.is_cuda and compressed_indices.ndim == 1:
+        if compressed_indices.is_cuda and compressed_indices.ndim >= 1:
             return translate_padded_hisparse_locations(
-                self.full_to_hisparse_device_index_mapping, compressed_indices
+                self.full_to_hisparse_device_index_mapping,
+                compressed_indices,
+                out_dtype=out_dtype,
             )
-        return super().translate_loc_to_hisparse_device(compressed_indices)
+        return super().translate_loc_to_hisparse_device(
+            compressed_indices, out_dtype=out_dtype
+        )
 
     def translate_loc_from_full_to_compressed(self, full_indices: torch.Tensor):
         return full_indices
@@ -205,9 +213,14 @@ class HiSparseMHAMainPool(HiSparseDevicePoolMappingMixin, MHATokenToKVPool):
         self.full_to_hisparse_device_index_mapping: Optional[torch.Tensor] = None
         self.bytes_per_token_k = head_num * head_dim * self.store_dtype.itemsize
 
-    def _translate_loc_to_hisparse_device(self, indices: torch.Tensor) -> torch.Tensor:
+    def _translate_loc_to_hisparse_device(
+        self,
+        indices: torch.Tensor,
+        *,
+        out_dtype: Optional[torch.dtype] = None,
+    ) -> torch.Tensor:
         assert self.full_to_hisparse_device_index_mapping is not None
-        return super()._translate_loc_to_hisparse_device(indices)
+        return super()._translate_loc_to_hisparse_device(indices, out_dtype=out_dtype)
 
     def translate_loc_from_full_to_compressed(
         self, full_indices: torch.Tensor
