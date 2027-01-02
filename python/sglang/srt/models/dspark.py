@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import logging
 import weakref
 from abc import ABC, abstractmethod
@@ -61,21 +62,45 @@ _mxfp8_weight_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 def _weight_cache_key(weight: torch.Tensor) -> tuple:
     # A row slice of markov_w2 starts at a fixed offset into its base weight, so its
     # data_ptr (and this key) stays the same across calls.
-    return weight.data_ptr(), weight.shape, weight._version
+    return (
+        weight.data_ptr(),
+        weight.shape,
+        0 if weight.is_inference() else weight._version,
+    )
 
 
 def _fp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
-    """logits = hidden @ weight.T computed in fp8 via torch._scaled_mm."""
+    """logits = hidden @ weight.T computed in per-row/per-col FP8."""
     weight = lm_head.weight  # [N(vocab_slice), K(hidden)]
+    key = _weight_cache_key(weight)
     w_fp8 = getattr(lm_head, "_fp8_weight_cache", None)
     w_scale = getattr(lm_head, "_fp8_wscale_cache", None)
-    if w_fp8 is None or w_fp8.shape != weight.shape:
+    if w_fp8 is None or getattr(lm_head, "_fp8_weight_key", None) != key:
         w_fp8, w_scale = _fp8_quant_per_row(weight)  # [N,K], [N,1]
-        lm_head._fp8_weight_cache = w_fp8
-        lm_head._fp8_wscale_cache = w_scale
+        if not (weight.is_cuda and torch.cuda.is_current_stream_capturing()):
+            lm_head._fp8_weight_cache = w_fp8
+            lm_head._fp8_wscale_cache = w_scale
+            lm_head._fp8_weight_key = key
+    from sglang.kernels.arch import current_arch
+
+    if (
+        hidden.is_cuda
+        and current_arch().is_sm_at_least(8, 9)
+        and hidden.dtype == torch.bfloat16
+        and weight.shape[0] % 16 == 0
+    ):
+        from sglang.kernels.ops.gemm import fp8_scaled_mm
+        from sglang.kernels.ops.quantization.fp8_kernel import (
+            sglang_per_token_quant_fp8,
+        )
+
+        h_fp8, h_scale = sglang_per_token_quant_fp8(
+            hidden.reshape(-1, hidden.shape[-1])
+        )
+        out = fp8_scaled_mm(h_fp8, w_fp8.t(), h_scale, w_scale.t(), hidden.dtype)
+        return out.view(*hidden.shape[:-1], weight.shape[0])
+
     h_fp8, h_scale = _fp8_quant_per_row(hidden)  # [M,K], [M,1]
-    # a=[M,K] fp8, b=[K,N] fp8 (col-major via .t()); scale_a per-row [M,1],
-    # scale_b per-col [1,N]. Output cast back to hidden dtype.
     return torch._scaled_mm(
         h_fp8,
         w_fp8.t(),
@@ -188,7 +213,15 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
     weight = lm_head.weight
     dtype = get_spec().speculative_dspark_lm_head_dtype
     if dtype is not None and weight.is_floating_point() and hidden.shape[0] > 0:
-        if dtype == "fp8" and weight.shape[-1] % 16 == 0:
+        if (
+            dtype == "fp8"
+            and weight.shape[-1] % 16 == 0
+            and (
+                not hidden.is_cuda
+                or torch.version.hip is not None
+                or weight.shape[0] % 16 == 0
+            )
+        ):
             return _fp8_lm_head_matmul(hidden, lm_head)
         if (
             dtype == "mxfp8"
@@ -1234,7 +1267,19 @@ class DSparkDraftModel(DSparkDraftMixin, DFlashDraftModel):
 
 
 class Qwen3DSparkModel(DSparkDraftModel):
-    pass
+    supports_quantization = True
+
+    def __init__(self, config, quant_config=None, prefix: str = "") -> None:
+        is_fp8 = quant_config is not None and quant_config.get_name() == "fp8"
+        if is_fp8:
+            self._derived_weight_cache_error = "Online weight updates are not supported with FP8 DSpark draft execution."
+        if is_fp8 and not quant_config.is_checkpoint_fp8_serialized:
+            quant_config = copy.copy(quant_config)
+            quant_config.ignored_layers = [
+                *(quant_config.ignored_layers or ()),
+                "self_attn.qkv_proj",
+            ]
+        super().__init__(config=config, quant_config=quant_config, prefix=prefix)
 
 
 class LingDSparkModel(DSparkDraftModel):
