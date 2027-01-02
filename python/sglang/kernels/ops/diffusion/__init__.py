@@ -358,9 +358,13 @@ _EXPORTS: dict[str, str] = {
     "minimax_h3_vae_temporal_blend_write": "layout.minimax_h3_vae_output_jit",
     "h3_vae_assemble_tiles": "layout.h3_vae_tile_assemble_triton",
     "build_inv_indices": "layout.varlen_pack_pad_triton",
+    "can_use_fused_pack_segmented_qkv_npu": "layout.varlen_pack_pad_npu_triton",
+    "can_use_fused_scatter_to_padded_npu": "layout.varlen_pack_pad_npu_triton",
     "fused_pack_qkv": "layout.varlen_pack_pad_triton",
     "fused_pack_segmented_qkv": "layout.varlen_pack_pad_triton",
+    "fused_pack_segmented_qkv_npu": "layout.varlen_pack_pad_npu_triton",
     "fused_scatter_to_padded": "layout.varlen_pack_pad_triton",
+    "fused_scatter_to_padded_npu": "layout.varlen_pack_pad_npu_triton",
     "cat_pad_channels_last_3d": "layout.wan_causal_cache_triton",
     "dup_up3d_add": "layout.wan_causal_cache_triton",
     "conv_bias_epilogue": "modulate.conv_bias_epilogue_triton",
@@ -786,12 +790,17 @@ _register(
     op="pack_qkv_destination_major",
 )
 _register("copy_head_groups", KernelBackend.TRITON)
+_register("fused_pack_qkv", KernelBackend.TRITON, op="varlen_pack_qkv")
 for _op, _symbol in (
-    ("varlen_pack_qkv", "fused_pack_qkv"),
     ("varlen_pack_segmented_qkv", "fused_pack_segmented_qkv"),
     ("varlen_scatter_to_padded", "fused_scatter_to_padded"),
 ):
-    _register(_symbol, KernelBackend.TRITON, op=_op)
+    _register(
+        _symbol,
+        KernelBackend.TRITON,
+        spec.CUDA_ONLY | frozenset({CapabilityRequirement.NPU}),
+        op=_op,
+    )
 del _op
 _register(
     "fused_causal_conv3d_cat_pad_cuda", KernelBackend.KDA, op="causal_conv3d_cat_pad"

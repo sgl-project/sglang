@@ -192,6 +192,25 @@ def fused_pack_segmented_qkv(
             t.new_empty(0, num_heads, head_dim) for t in (q_prefix, k_prefix, v_prefix)
         )
 
+    if q_prefix.device.type == "npu":
+        if not torch.compiler.is_compiling():
+            from sglang.kernels.ops.diffusion.layout.varlen_pack_pad_npu_triton import (
+                try_fused_pack_segmented_qkv_npu,
+            )
+
+            out = try_fused_pack_segmented_qkv_npu(
+                q_prefix, k_prefix, v_prefix, q_main, k_main, v_main, indices
+            )
+            if out is not None:
+                return out
+        idx = indices.to(dtype=torch.long)
+        return tuple(
+            torch.cat([p, m], dim=1)
+            .reshape(-1, num_heads, head_dim)
+            .index_select(0, idx)
+            for p, m in zip(prefixes, mains)
+        )
+
     def _to_row_strided_2d(
         tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor], rows: int
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -286,6 +305,25 @@ def fused_scatter_to_padded(
     assert out_unpad.dim() == 3, "out_unpad must be [total_valid, H, D]"
     assert inv_indices.shape == (batch_size * seqlen,)
     assert inv_indices.dtype in (torch.int32, torch.int64)
+    if out_unpad.device.type == "npu":
+        if not torch.compiler.is_compiling():
+            from sglang.kernels.ops.diffusion.layout.varlen_pack_pad_npu_triton import (
+                try_fused_scatter_to_padded_npu,
+            )
+
+            out = try_fused_scatter_to_padded_npu(
+                out_unpad, inv_indices, batch_size, seqlen, enforce_a2_only=False
+            )
+            if out is not None:
+                return out
+        if batch_size * seqlen == 0 or out_unpad.shape[0] == 0:
+            return out_unpad.new_zeros((batch_size, seqlen, *out_unpad.shape[-2:]))
+        valid = (inv_indices >= 0).view(batch_size * seqlen, 1, 1)
+        safe_idx = inv_indices.clamp_min(0).to(dtype=torch.long)
+        gathered = out_unpad.index_select(0, safe_idx)
+        return torch.where(valid, gathered, gathered.new_zeros(())).view(
+            batch_size, seqlen, *out_unpad.shape[-2:]
+        )
     out_unpad = out_unpad.contiguous()
     _, num_heads, head_dim = out_unpad.shape
     hd = num_heads * head_dim
