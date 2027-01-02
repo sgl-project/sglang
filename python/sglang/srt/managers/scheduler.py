@@ -5037,6 +5037,21 @@ class Scheduler(
         for req in take_unprefetched_in_window(self.waiting_queue, window):
             self._prefetch_kvcache(req)
 
+    def _prefetch_past_window(self, req: Req) -> bool:
+        """The admission scan reached a request with no L3 lookup yet; False holds
+        it back while a window of tokens is loading."""
+        window = self.tree_cache.storage_prefetch_window()
+        if window is None or req.storage_prefetch_last_match_len is not None:
+            return True
+        if (
+            req.seqlen >= self.tree_cache.prefetch_threshold
+            and self.tree_cache.cache_controller.prefetch_tokens_occupied >= window
+        ):
+            return False
+        self._prefetch_kvcache(req)
+        # best_effort would stop a lookup in the pass that issued it.
+        return req.cache_request_handle not in self.tree_cache.ongoing_prefetch
+
     def _retry_storage_prefetch(
         self, req: Req, storage_hit_end: Optional[int] = None
     ) -> None:
@@ -6398,18 +6413,9 @@ class Scheduler(
         )
 
     def _prefetch_ready(self, req: Req) -> bool:
-        window = self.tree_cache.storage_prefetch_window()
-        if req.storage_prefetch_last_match_len is None and window is not None:
-            # The scan is past the window; wait while a window of tokens is loading.
-            if self.tree_cache.cache_controller.prefetch_tokens_occupied >= window:
-                return False
-            self._prefetch_kvcache(req)
-            # best_effort would stop a lookup in the pass that issued it.
-            if req.cache_request_handle in self.tree_cache.ongoing_prefetch:
-                return False
-        prefetch_done = self.tree_cache.check_prefetch_progress(
-            req.cache_request_handle
-        )
+        prefetch_done = self._prefetch_past_window(
+            req
+        ) and self.tree_cache.check_prefetch_progress(req.cache_request_handle)
         req.time_stats.observe_storage_prefetch_ready(prefetch_done)
         if not prefetch_done:
             return False

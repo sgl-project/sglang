@@ -144,6 +144,7 @@ from sglang.srt.runtime_context import (
     get_model,
     get_observability,
     get_parallel,
+    get_schedule,
 )
 from sglang.srt.session.streaming_session import StreamingSession, is_virtual_node
 from sglang.srt.utils.common import ceil_align
@@ -935,11 +936,12 @@ class UnifiedRadixCache(BasePrefixCache):
         # Write-through keeps a host copy of every device row, so only the rest of
         # the host pool can hold prefetched prefixes. The half is arbitrary: it
         # leaves room for backups of the running requests.
-        spare = (
+        window = (
             self.cache_controller.mem_pool_host.logical_size
             - self.token_to_kv_pool_allocator.size_full
-        )
-        return spare // 2 if spare > 0 else None
+        ) // 2
+        # A smaller window would hold back requests that fit in one prefill batch.
+        return window if window >= get_schedule().max_prefill_tokens else None
 
     def probes_external_store(self) -> bool:
         # PD decode has no linker load-back path; prefetch mode looks up on enqueue.
