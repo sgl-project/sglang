@@ -169,7 +169,7 @@ The JSON file should follow this format:
 }
 ```
 
-Where the outer keys in `scaling_factor` are tensor parallel ranks and inner keys are layer indices.
+Where the outer keys in `scaling_factor` are tensor parallel ranks and inner keys are layer indices. The file must list every rank and every layer. An optional top-level `model_type` is checked against the model's. The server does not start if the file is missing or invalid.
 
 <Warning>
 If scaling factors are not provided and not found in the checkpoint, it will default to 1.0, which may cause accuracy issues.

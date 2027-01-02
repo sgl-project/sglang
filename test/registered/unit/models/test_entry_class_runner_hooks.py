@@ -130,8 +130,30 @@ class TestKvScaleFileRefused(ModelContextTestCase):
                 ),
             ):
                 load_model_utils.load_kv_cache_scales(
-                    model=build(), kv_cache_dtype="fp8_e4m3", device="cpu"
+                    model=build(),
+                    kv_cache_dtype="fp8_e4m3",
+                    is_draft_worker=False,
+                    device="cpu",
                 )
+
+    def test_draft_worker_does_not_read_the_target_scale_file(self):
+        """The file lists the target's layers, so a draft model starts on scales
+        of 1.0 instead of failing on it."""
+        with (
+            patch.object(
+                load_model_utils,
+                "get_model",
+                return_value=SimpleNamespace(quantization_param_path="scales.json"),
+            ),
+            self.assertLogs(load_model_utils.logger, "WARNING") as logs,
+        ):
+            load_model_utils.load_kv_cache_scales(
+                model=_exaone4(),
+                kv_cache_dtype="fp8_e4m3",
+                is_draft_worker=True,
+                device="cpu",
+            )
+        self.assertIn("scaling factors of 1.0", logs.output[0])
 
 
 if __name__ == "__main__":
