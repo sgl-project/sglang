@@ -2923,6 +2923,9 @@ class KVCacheConfigurator:
             kv_cache_dim=sizing_helpers.calculate_mla_kv_cache_dim(
                 model_config=self.model_config,
                 kv_cache_dtype=self.kv_cache_dtype,
+                kv_cache_dtype_str=(
+                    None if sizing_helpers._is_npu else self.kv_cache_dtype_str
+                ),
             ),
             enable_memory_saver=get_exec().features.enable_memory_saver,
             start_layer=self.layer_info.start_layer,
@@ -3261,6 +3264,9 @@ class KVCacheConfigurator:
                     kv_cache_dim=sizing_helpers.calculate_mla_kv_cache_dim(
                         model_config=self.model_config,
                         kv_cache_dtype=self.kv_cache_dtype,
+                        kv_cache_dtype_str=(
+                            None if sizing_helpers._is_npu else self.kv_cache_dtype_str
+                        ),
                     ),
                     index_kpool=dsa_index_kpool,
                     index_kpool_compress=get_dsa_index_kpool_compress(
