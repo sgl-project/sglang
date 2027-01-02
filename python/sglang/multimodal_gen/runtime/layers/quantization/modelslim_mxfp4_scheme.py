@@ -15,9 +15,9 @@ from typing import List, Optional
 import torch
 
 from sglang.multimodal_gen.runtime.models.parameter import (
-    BasevLLMParameter,
     GroupQuantScaleParameter,
     ModelWeightParameter,
+    RowvLLMParameter,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.srt.layers.quantization.modelslim.schemes import ModelSlimLinearScheme
@@ -29,6 +29,25 @@ if _is_npu:
     from sgl_kernel_npu.operators import data_move as npu_data_move_ops
     from sgl_kernel_npu.operators import matmul as npu_matmul_ops
     from sgl_kernel_npu.operators import quant as npu_quant_ops
+
+
+class _MulScaleParameter(RowvLLMParameter):
+    """Smooth-quant activation scale, indexed by the layer's input dim.
+
+    Row-parallel layers shard the input dim, so each rank takes its slice
+    (inherited ``load_row_parallel_weight``, input_dim=0). Column-parallel,
+    merged and QKV layers keep the full input dim on every rank, so the whole
+    vector is copied.
+    """
+
+    def _load_replicated(self, loaded_weight: torch.Tensor, **kwargs) -> None:
+        assert self.data.shape == loaded_weight.shape
+        self.data.copy_(loaded_weight)
+
+    load_column_parallel_weight = _load_replicated
+    load_merged_column_weight = _load_replicated
+    load_qkv_weight = _load_replicated
+
 
 MXFP4_BLOCK_SIZE = 32
 # One coarse L0 scale covers 16 fine L1 scales of 32 elements each.
@@ -50,8 +69,11 @@ class ModelSlimMXFP4Scheme(ModelSlimLinearScheme):
         self.is_dual_scale = quant_type == "W4A4_MXFP4_DUALSCALE"
         self.dual_scale_key = prefix + ".weight_dual_scale"
         self.mul_scale_key = prefix + ".mul_scale"
-        # wan_repack renames both the tensor and its description to .mul_scale.
-        self.has_mul_scale = self.mul_scale_key in quant_config
+        self.legacy_mul_scale_key = prefix + ".div.mul_scale"
+        self.has_mul_scale = (
+            self.legacy_mul_scale_key in quant_config
+            or self.mul_scale_key in quant_config
+        )
         self.single_level_kernel = None
         if not self.is_dual_scale:
             from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
@@ -128,11 +150,12 @@ class ModelSlimMXFP4Scheme(ModelSlimLinearScheme):
             # After repack, it becomes `<prefix>.mul_scale`.
             # This is CRITICAL: the offline-quantized weights were calibrated with
             # x * mul_scale applied to the activation. Omitting it causes mosaic output.
-            mul_scale = BasevLLMParameter(
+            mul_scale = _MulScaleParameter(
                 data=torch.empty(
                     (input_size_per_partition,),
                     dtype=torch.float32,
                 ),
+                input_dim=0,
                 weight_loader=weight_loader,
             )
             mul_scale.missing_param_init = "error"
