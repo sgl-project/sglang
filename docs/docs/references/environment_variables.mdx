@@ -183,7 +183,7 @@ An idle GPU at 0% utilization that reports its maximum SM clock is paying this o
 | `SGLANG_DETOKENIZER_MAX_STATES` | Maximum states for detokenizer | `65536` |
 | `SGLANG_PROMPT_SEGMENT_CACHE_MAX_TOKENS` | Token budget of the cache of encoded chat prompt segments that each tokenizer process keeps for models with a Python chat template; one entry holds at most an eighth of it. A full cache takes about 260 MB per tokenizer process with large entries and up to about 1 GB with entries of a couple of tokens; lower it on a host that is short of memory | `8388608` |
 | `SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK` | Enable checks for memory imbalance across Tensor Parallel ranks | `true` |
-| `SGLANG_CUSTOM_MEM_POOL` | Allocate the KV cache from a custom memory pool for PD disaggregation, with either the Mooncake or the NIXL transfer backend. Supports `NVLINK` (cuMemCreate fabric memory for MNNVL), `BAREX` and `INTRA_NODE_NVLINK` (Mooncake only). If set to `true`, it defaults to `NVLINK`. `SGLANG_MOONCAKE_CUSTOM_MEM_POOL` is a deprecated alias. | `None` |
+| `SGLANG_CUSTOM_MEM_POOL` | Allocate the KV cache from a custom memory pool for PD disaggregation, with either the Mooncake or the NIXL transfer backend. Supports `NVLINK` (cuMemCreate fabric memory for MNNVL), `BAREX` and `INTRA_NODE_NVLINK` (Mooncake only), and `AMD_GEM` (ROCm). If set to `true`, it defaults to `NVLINK`. `SGLANG_MOONCAKE_CUSTOM_MEM_POOL` is a deprecated alias. `AMD_GEM` keeps the KV pools in amdgpu GEM BOs so that registering them for RDMA does not exhaust the KFD allocation limit; see [PD disaggregation](../advanced_features/pd_disaggregation#amd-gpus-kv-pools-in-amdgpu-gem-bos). | `None` |
 
 ## Model-Specific Options
 
