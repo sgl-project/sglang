@@ -31,6 +31,7 @@ srt/kernel_plugins/          # SGLang's integration
 | `amd/` | `--enable-amd-monokernel` | [sgl-amd-mono](https://github.com/sgl-project/sgl-amd-mono) |
 | `amd/` | `--model-forward-backend mono` ([experimental](#model-forwards-on-rocm)) | [sgl-amd-mono](https://github.com/sgl-project/sgl-amd-mono) |
 | `xpu/` | `--enable-xpu-monokernel` | [sgl-kernel-xpu](https://github.com/sgl-project/sgl-kernel-xpu) |
+| `npu/` | `--enable-npu-megakernel` | [sgl-npu-mega](https://github.com/sgl-project/sgl-npu-mega) |
 
 ## How a plugin runs
 

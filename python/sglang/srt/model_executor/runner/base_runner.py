@@ -32,6 +32,7 @@ from sglang.srt.batch_overlap.two_batch_overlap import TboCudaGraphRunnerPlugin
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
 from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.npu import install_npu_megakernel
 from sglang.srt.kernel_plugins.nvidia.binding import prepare_megakernel
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.cp.padding import get_cp_padding_align_size
@@ -293,6 +294,7 @@ class BaseRunner(ABC):
         mr._kernel_warmed_up = True
 
         if mr.device != "cuda":
+            install_npu_megakernel(mr)
             return
 
         # First, so that everything below tunes into the store serving reads.
