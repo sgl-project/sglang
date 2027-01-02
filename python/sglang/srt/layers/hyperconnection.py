@@ -1,5 +1,5 @@
 from functools import lru_cache
-from typing import NamedTuple, Optional
+from typing import NamedTuple, Optional, Union
 
 import msgspec
 import torch
@@ -76,13 +76,57 @@ def _apply_sm120_gate(
     return out.copy_(combined)
 
 
+class _SM90Gate(NamedTuple):
+    """This stage's inject dots [rows, hc_count] fp32, from the fused SM90 mix."""
+
+    dots: torch.Tensor
+
+    def tensor_split(self, sections: int) -> list["_SM90Gate"]:
+        """Row slices that follow the residual through attention-TP scatter."""
+        return [_SM90Gate(dots) for dots in self.dots.tensor_split(sections)]
+
+
+def _apply_sm90_gate(
+    block_output: torch.Tensor,
+    residual: torch.Tensor,
+    dots: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Combine with fused-mix gate dots: bf16(R + 2 * sigmoid(dots / hc) * y).
+
+    The SM90 kernel takes contiguous 16-byte aligned BF16 operands; anything
+    else (an FP32 block output, strided residual) uses the same math in torch.
+    """
+    if (
+        block_output.dtype == torch.bfloat16
+        and residual.dtype == torch.bfloat16
+        and residual.is_contiguous()
+        and residual.data_ptr() % 16 == 0
+        and (out is None or (out.is_contiguous() and out.data_ptr() % 16 == 0))
+    ):
+        contiguous_y = block_output.contiguous()
+        if contiguous_y.data_ptr() % 16 == 0:
+            from sglang.kernels.ops.gemm.hc_boundary_sm90 import hc_boundary_apply_sm90
+
+            return hc_boundary_apply_sm90(contiguous_y, residual, dots, out)
+    hc = dots.shape[-1]
+    weight = 2 * torch.sigmoid(dots.float() / hc)
+    combined = (
+        residual.unflatten(-1, (hc, -1)).float()
+        + weight.unsqueeze(-1) * block_output.float().unsqueeze(-2)
+    ).flatten(-2)
+    if out is None:
+        return combined.to(residual.dtype)
+    return out.copy_(combined)
+
+
 class _PendingCombine(NamedTuple):
-    """A combine deferred into the next stage's fused SM120 mix, which writes
+    """A combine deferred into the next stage's fused SM120/SM90 mix, which writes
     the combined streams into the placeholder handed out in its place."""
 
     block_output: torch.Tensor
     residual: torch.Tensor
-    gate: _SM120Gate
+    gate: Union[_SM120Gate, _SM90Gate]
 
 
 @lru_cache(None)
@@ -224,6 +268,7 @@ class GatedResidual(nn.Module):
             norm_dim, eps=self.config.rms_norm_eps, group_size=norm_group_size
         )
 
+        self._sm90_mix_ok = False
         if use_mix:
             self.input_mix_weight_down = nn.Linear(
                 self.hidden_size * self.hc_count,
@@ -252,6 +297,17 @@ class GatedResidual(nn.Module):
                 not _is_npu
                 and torch.cuda.is_available()
                 and torch.cuda.get_device_capability() == (12, 0)
+                and self.hc_count == 4
+                and self.hidden_size == 2048
+                and lowrank == 256
+                and config.hc_per_branch_norm
+                and config.params_dtype == torch.bfloat16
+            )
+            self._sm90_mix_ok = (
+                not _is_npu
+                and not _is_hip
+                and torch.cuda.is_available()
+                and torch.cuda.get_device_capability() == (9, 0)
                 and self.hc_count == 4
                 and self.hidden_size == 2048
                 and lowrank == 256
@@ -491,6 +547,56 @@ class GatedResidual(nn.Module):
             None if gate is None else _SM120Gate(gate),
         )
 
+    def _sm90_boundary_mix(
+        self, hyper_input: torch.Tensor, pending: Optional[_PendingCombine]
+    ):
+        """Fused SM90 mix for <= 16 rows, applying a pending combine first;
+        None when the operands do not fit it."""
+        if not (
+            self._sm90_mix_ok
+            and hyper_input.ndim == 2
+            and 1 <= hyper_input.shape[0] <= 16
+            and not is_batch_invariant_mode_enabled()
+        ):
+            return None
+        from sglang.kernels.ops.gemm.hc_boundary_sm90 import (
+            can_use_hc_boundary_sm90,
+            hc_boundary_sm90,
+        )
+
+        down = self.input_mix_weight_down.weight
+        up = self.input_mix_weight_up.weight
+        source = hyper_input if pending is None else pending.residual
+        if not can_use_hc_boundary_sm90(
+            source, down, up, self.hc_count, self.hidden_size, self.hc_norm.weight
+        ):
+            return None
+        if pending is not None and not (
+            pending.block_output.is_contiguous()
+            and pending.block_output.dtype == torch.bfloat16
+            and pending.block_output.data_ptr() % 16 == 0
+            and hyper_input.is_contiguous()
+            and hyper_input.data_ptr() % 16 == 0
+        ):
+            return None
+        mixed, combined, normed, gate = hc_boundary_sm90(
+            source,
+            self.hc_norm.weight,
+            down,
+            up,
+            self.block_inject_weight.weight if self._use_combine else None,
+            self.hc_norm.variance_epsilon,
+            combine=(
+                None if pending is None else (pending.block_output, pending.gate.dots)
+            ),
+            x_out=None if pending is None else hyper_input,
+        )
+        return mixed, (
+            combined,
+            normed,
+            None if gate is None else _SM90Gate(gate),
+        )
+
     def _opt_hc_projection(self) -> torch.Tensor:
         """Mix-down rows, then the inject rows times HC (exact for HC = 4), zero-padded to 16
         rows: the Gluon decode kernel reads the rows rounded up to 8 and scales them by
@@ -648,18 +754,55 @@ class GatedResidual(nn.Module):
             return self._fused_mix(hyper_input, sumsq=prepared_norm)
 
         if isinstance(prepared_norm, _PendingCombine):
-            fused = self._sm120_boundary_mix(hyper_input, prepared_norm)
-            if fused is not None:
-                return fused
-            pending = prepared_norm
-            _apply_sm120_gate(
-                pending.block_output, pending.residual, pending.gate.dots, hyper_input
-            )
-            prepared_norm = None
+            if isinstance(prepared_norm.gate, _SM90Gate):
+                fused = self._sm90_boundary_mix(hyper_input, prepared_norm)
+                if fused is not None:
+                    return fused
+                pending = prepared_norm
+                _apply_sm90_gate(
+                    pending.block_output,
+                    pending.residual,
+                    pending.gate.dots,
+                    hyper_input,
+                )
+                prepared_norm = None
+            else:
+                fused = self._sm120_boundary_mix(hyper_input, prepared_norm)
+                if fused is not None:
+                    return fused
+                pending = prepared_norm
+                _apply_sm120_gate(
+                    pending.block_output,
+                    pending.residual,
+                    pending.gate.dots,
+                    hyper_input,
+                )
+                prepared_norm = None
         elif prepared_norm is None:
             fused = self._sm120_boundary_mix(hyper_input, None)
             if fused is not None:
                 return fused
+            fused = self._sm90_boundary_mix(hyper_input, None)
+            if fused is not None:
+                return fused
+        elif (
+            self._sm90_mix_ok
+            and hyper_input.ndim == 2
+            and 1 <= hyper_input.shape[0] <= 16
+            and not is_batch_invariant_mode_enabled()
+        ):
+            from sglang.kernels.ops.gemm.hc_boundary_sm90 import (
+                can_use_hc_boundary_sm90,
+                hc_mix_sm90,
+            )
+
+            down = self.input_mix_weight_down.weight
+            up = self.input_mix_weight_up.weight
+            if can_use_hc_boundary_sm90(
+                prepared_norm, down, up, self.hc_count, self.hidden_size
+            ):
+                mixed_input = hc_mix_sm90(prepared_norm, down, up)
+                return mixed_input, (hyper_input, prepared_norm, None)
 
         # Qwen on SM120, up to the kernel's 16 rows. Past 16 rows the generic mix
         # rounds differently, so batch-invariant mode stays on it.
@@ -839,7 +982,7 @@ class GatedResidual(nn.Module):
                 h=hyper_input, y=block_output.contiguous(), g=partials
             )
             return out, (sumsq if next_norm is not None else None)
-        if isinstance(partials, _SM120Gate):
+        if isinstance(partials, (_SM120Gate, _SM90Gate)):
             if next_norm is not None and block_output.shape[0] > 0:
                 # The next stage's mix fills the placeholder before any read of it.
                 return torch.empty_like(hyper_input), _PendingCombine(
@@ -868,6 +1011,36 @@ class GatedResidual(nn.Module):
                 next_norm.variance_epsilon,
             )
         hyper_input_normed = residuals[1]
+        if (
+            self._sm90_mix_ok
+            and partials is None
+            and next_norm is not None
+            and next_norm.group_size == self.hidden_size
+            and hyper_input.shape[0] > 16
+            and not is_batch_invariant_mode_enabled()
+        ):
+            from sglang.kernels.ops.gemm.hc_boundary_sm90 import (
+                can_use_hc_combine_norm_sm90,
+                hc_combine_norm_sm90,
+            )
+
+            if can_use_hc_combine_norm_sm90(
+                block_output,
+                hyper_input,
+                hyper_input_normed,
+                self.block_inject_weight.weight,
+                next_norm.weight,
+                self.hc_count,
+                self.hidden_size,
+            ):
+                return hc_combine_norm_sm90(
+                    block_output,
+                    hyper_input,
+                    hyper_input_normed,
+                    self.block_inject_weight.weight,
+                    next_norm.weight,
+                    next_norm.variance_epsilon,
+                )
         if (
             _is_hip
             and partials is None
@@ -922,6 +1095,8 @@ class GatedResidual(nn.Module):
             )[0]
         if isinstance(partials, _SM120Gate):
             return _apply_sm120_gate(block_output, hyper_input, partials.dots)
+        if isinstance(partials, _SM90Gate):
+            return _apply_sm90_gate(block_output, hyper_input, partials.dots)
         if partials is not None:
             from sglang.kernels.ops.elementwise.hc_combine_decode import (
                 hc_combine_apply,

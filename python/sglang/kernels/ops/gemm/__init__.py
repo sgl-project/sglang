@@ -716,6 +716,18 @@ for _dtype in ("int8", "w4a8"):
     )
 del _dtype
 
+for _fn in (
+    "hc_boundary_sm90",
+    "hc_boundary_apply_sm90",
+    "hc_combine_norm_sm90",
+    "hc_norm_mix_sm90",
+    "hc_mix_sm90",
+):
+    register_op(
+        f"gemm.{_fn}", KernelBackend.JIT, spec.CUDA_SM90_ONLY, module="hc_boundary_sm90"
+    )
+del _fn
+
 for _fn in ("hc_norm_mix_sm120", "hc_mix_sm120"):
     register_op(f"gemm.{_fn}", KernelBackend.JIT, _SM120, module="hc_mix_sm120")
 del _fn
