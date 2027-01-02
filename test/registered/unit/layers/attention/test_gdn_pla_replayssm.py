@@ -29,10 +29,50 @@ def _make_fake_pla_module(legacy_cursor=False):
     mod = ModuleType("pla.decode.gdn_replayssm_sglang")
     calls = {}
 
-    def verify(**kwargs):
-        calls["verify"] = kwargs
-        kwargs["out"].fill_(3.25)
-        return kwargs["out"]
+    # The explicit PLA signature: an argument outside its ABI raises TypeError.
+    def verify(
+        *,
+        q,
+        k,
+        v,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        checkpoint_state,
+        d_cache,
+        k_cache,
+        g_cache,
+        rawv_cache,
+        rawk_cache,
+        beta_cache,
+        out,
+        query_start_loc,
+        ssm_state_indices,
+        replay_indices,
+        write_pos,
+        cache_base,
+        is_flush,
+        max_cache_len,
+        max_spec_len,
+        scale,
+        use_qk_l2norm_in_kernel,
+        null_block_id,
+        block_v,
+        num_warps,
+        num_stages,
+        nk,
+        bs_min,
+        block_v_flush,
+        num_warps_flush,
+        num_stages_flush,
+        nk_flush,
+        launch_mode,
+        dot_precision,
+    ):
+        calls["verify"] = dict(locals())
+        out.fill_(3.25)
+        return out
 
     def cursors(write_pos, state_batch_indices, **kwargs):
         calls["cursors"] = dict(state_batch_indices=state_batch_indices, **kwargs)
@@ -330,6 +370,22 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
         ):
             sail_mod.SailGDNReplaySSMDispatcher.create().verify(**bad)
         self.assertEqual(calls, {})
+
+    def test_verify_compensated_history_stays_on_shared_path(self):
+        pla_mod, calls = _make_fake_pla_module()
+        triton_spec = Mock()
+        with (
+            self._pla_env(pla_mod=pla_mod, enabled=True),
+            patch.object(gdn_mod, "_launch_gdn_spec", triton_spec),
+        ):
+            dispatcher = sail_mod.SailGDNReplaySSMDispatcher.create()
+            dispatcher.verify(
+                **_make_verify_inputs(state_dtype=torch.bfloat16, with_residuals=True),
+                compensated_history=True,
+            )
+            self.assertEqual(calls, {})
+            self.assertEqual(triton_spec.call_count, 1)
+            self.assertIs(triton_spec.call_args.kwargs["compensated_history"], True)
 
     def test_disabled_or_unavailable_pla_keeps_shared_entries(self):
         pla_mod, _ = _make_fake_pla_module()

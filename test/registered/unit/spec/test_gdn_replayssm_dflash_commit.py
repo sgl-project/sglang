@@ -7,6 +7,7 @@ through ``HybridLinearAttnBackend.update_mamba_state_after_mtp_verify``, which
 goes through the same ring commit as the generic spec commit.
 """
 
+import itertools
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -16,11 +17,13 @@ import torch
 from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
     GDNReplaySSMDispatcher,
 )
+from sglang.srt.configs.kimi_linear import KimiLinearConfig
 from sglang.srt.configs.mamba_utils import (
     Mamba2CacheParams,
     Mamba2StateDType,
     Mamba2StateShape,
 )
+from sglang.srt.configs.qwen3_next import Qwen3NextConfig
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
@@ -39,7 +42,17 @@ _KERNELS = "sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode"
 _BACKEND = "sglang.srt.layers.attention.hybrid_linear_attn_backend"
 _LINEAR_UTILS = "sglang.srt.layers.attention.linear.utils"
 _GDN_COMMIT = f"{_KERNELS}.GDNReplaySSMDispatcher.commit_after_verify"
+_HOOK = "sglang.srt.arg_groups.attention_hook"
 DRAFT_TOKENS = 8
+
+
+def _model_config(hf_config):
+    """The hook reads the model config to route Mamba2 SSD and KDA models, and
+    "dummy" has none."""
+    return patch(
+        f"{_HOOK}.model_config_of",
+        return_value=SimpleNamespace(hf_config=hf_config, is_draft_model=False),
+    )
 
 
 def _gdn_cache_params(num_layers=2):
@@ -192,6 +205,77 @@ class TestGDNReplaySSMBackendCommit(CustomTestCase):
         self.assertEqual(kwargs["accept_lens"].tolist(), [4, 1, 7])
 
 
+class TestGDNReplaySSMLazyFoldRefusal(CustomTestCase):
+    def test_lazy_fold_refuses_checkpoint_readers(self):
+        """SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD lets a bf16 checkpoint lag its
+        ring between folds; the configurations that read it without the ring,
+        grow the window past the fold margin or fold every commit are refused,
+        and only under the opt-in."""
+        from sglang.srt.arg_groups.attention_hook import handle_linear_attn_backend
+        from sglang.srt.server_args import ServerArgs
+
+        served = dict(
+            model_path="dummy",
+            enable_linear_replayssm_spec=True,
+            mamba_ssm_dtype="bfloat16",
+            linear_attn_decode_backend="triton",
+            speculative_algorithm="EAGLE",
+            mamba_radix_cache_strategy="extra_buffer",
+        )
+        refused = {
+            "mixed chunk": dict(enable_mixed_chunk=True),
+            "streaming session": dict(enable_streaming_session=True),
+            "adaptive": dict(speculative_adaptive=True),
+            "PD decode": dict(disaggregation_mode="decode"),
+            "no_buffer": dict(mamba_radix_cache_strategy="no_buffer"),
+            "DFLASH": dict(speculative_algorithm="DFLASH"),
+        }
+
+        with (
+            _model_config(Qwen3NextConfig()),
+            envs.SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD.override(True),
+        ):
+            handle_linear_attn_backend(ServerArgs(**served))
+            for name, extra in refused.items():
+                with (
+                    self.subTest(name),
+                    self.assertRaisesRegex(
+                        ValueError, "SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD"
+                    ),
+                ):
+                    handle_linear_attn_backend(ServerArgs(**{**served, **extra}))
+        with _model_config(Qwen3NextConfig()):
+            for name, extra in refused.items():
+                with self.subTest(name, opt_in=False):
+                    handle_linear_attn_backend(ServerArgs(**{**served, **extra}))
+
+    def test_kda_ignores_the_lazy_fold(self):
+        """The KDA commit folds every accepted window, so the GDN opt-in does not
+        refuse a KDA configuration or change its warning."""
+        from sglang.srt.arg_groups.attention_hook import handle_linear_attn_backend
+        from sglang.srt.server_args import ServerArgs
+
+        for algorithm, lazy_fold in itertools.product(
+            ("DSPARK", "DFLASH"), (False, True)
+        ):
+            with (
+                self.subTest(algorithm=algorithm, lazy_fold=lazy_fold),
+                _model_config(KimiLinearConfig()),
+                envs.SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD.override(lazy_fold),
+                self.assertLogs(_HOOK, "WARNING") as logs,
+            ):
+                handle_linear_attn_backend(
+                    ServerArgs(
+                        model_path="dummy",
+                        enable_linear_replayssm_spec=True,
+                        mamba_ssm_dtype="bfloat16",
+                        linear_attn_decode_backend="triton",
+                        speculative_algorithm=algorithm,
+                    )
+                )
+                self.assertNotIn("would not fit", "\n".join(logs.output))
+
+
 class TestGDNReplaySSMRingFlushRule(CustomTestCase):
     def test_fixed_draft_of_half_the_ring_flushes_every_commit(self):
         """The cursor rule flushes when new_wp + 2 * draft > ring; with at least one
@@ -213,6 +297,32 @@ class TestGDNReplaySSMRingFlushRule(CustomTestCase):
         # An adaptive width can drop below half the ring between steps.
         self.assertFalse(flushes(ring // 2, adaptive=True))
         self.assertFalse(flushes(None))
+
+    def test_history_left_in_the_ring_follows_the_commit_rule(self):
+        """An fp32 ring commits lazily, a 16-bit one only under the lazy-fold
+        opt-in; a ring that flushes on every commit leaves no history."""
+        from sglang.srt.speculative import spec_utils
+
+        ring = 16
+
+        def leaves_history(dtype, num_draft):
+            spec = SimpleNamespace(
+                speculative_num_draft_tokens=num_draft, speculative_adaptive=False
+            )
+            with patch.object(spec_utils, "get_spec", return_value=spec):
+                return spec_utils.gdn_ring_commit_leaves_history(
+                    _spec_state(temporal_dtype=dtype)
+                )
+
+        for lazy_fold in (False, True):
+            with (
+                self.subTest(lazy_fold=lazy_fold),
+                envs.SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD.override(lazy_fold),
+            ):
+                self.assertTrue(leaves_history(torch.float32, ring // 4))
+                self.assertEqual(leaves_history(torch.bfloat16, ring // 4), lazy_fold)
+                self.assertFalse(leaves_history(torch.float32, ring // 2))
+                self.assertFalse(leaves_history(torch.bfloat16, ring // 2))
 
 
 class TestGDNRaggedVerifyRefusal(CustomTestCase):

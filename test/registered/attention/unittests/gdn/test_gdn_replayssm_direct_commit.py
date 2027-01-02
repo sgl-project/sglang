@@ -11,20 +11,27 @@ chain of verify/commit steps, calibrated against the snapshot path (recurrent
 verify + per-draft snapshot scatter) on the same inputs. Track slots must hold
 the state of the tracked step, non-finite rejected drafts must not reach
 accepted outputs or the committed state, the request cursors must move only
-for rows with a state slot, and CUDA graph replay must match eager.
+for rows with a state slot, and CUDA graph replay must match eager. The generic
+spec commit must fold a 16-bit checkpoint every commit unless the lazy fold is
+opted in and the batch is large enough.
 """
 
+import itertools
 import math
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
 
 from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+    REPLAYSSM_LAZY_FOLD_MIN_STATES,
+    GDNReplaySSMDispatcher,
     commit_gdn_replayssm_after_verify,
     commit_gdn_replayssm_spec,
     fold_gdn_replayssm_pending,
+    gdn_replayssm_spec_decode,
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
@@ -35,10 +42,14 @@ from sglang.srt.layers.attention.linear.gdn_backend import (
     GDNKernelDispatcher,
 )
 from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
-from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
+from sglang.srt.layers.attention.mamba.mamba2_metadata import (
+    ForwardMetadata,
+    ForwardStateSlots,
+)
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.speculative.spec_utils import commit_mamba_states_after_verify
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -189,6 +200,7 @@ class _Arm:
         backend.kernel_dispatcher = self.dispatcher
         backend.mis_metadata = None
         backend._use_strided_target_verify_qkv = False
+        backend._replayssm_compensated_history = False
         backend._replayssm_verify_num_stages = (
             envs.SGLANG_GDN_REPLAYSSM_VERIFY_NUM_STAGES.get()
         )
@@ -197,10 +209,18 @@ class _Arm:
         self.hybrid = hybrid
         return backend
 
-    def commit(self, accept_steps, req_rows, track_slots=None, track_steps=None):
+    def commit(
+        self,
+        accept_steps,
+        req_rows,
+        track_slots=None,
+        track_steps=None,
+        fold_every_commit=False,
+    ):
         if self.lazy:
-            # The generic spec commit of an fp32 state: fold only when the
-            # next window would not fit, so later verifies replay history.
+            # The generic spec commit of an fp32 state or, under the opt-in, a
+            # 16-bit one: fold only when the next window would not fit, so
+            # later verifies replay history, or every row (fold_every_commit).
             metadata = self.hybrid.linear_attn_backend.forward_metadata
             commit_gdn_replayssm_after_verify(
                 spec_state=self.state,
@@ -212,7 +232,7 @@ class _Arm:
                 accept_lens=accept_steps + 1,
                 last_correct_step_indices=accept_steps,
                 max_spec_len=WIDTH,
-                fold_every_commit=False,
+                fold_every_commit=fold_every_commit,
             )
             return
         self.hybrid.linear_attn_backend.forward_metadata.mamba_track_indices = (
@@ -296,20 +316,71 @@ def _gdn_reference(layer, conv_state, ssm_state, mixed_qkv, a, b):
 
     q, k = l2norm(q) * HEAD_DIM**-0.5, l2norm(k)
     v = v.view(steps, V_HEADS, HEAD_DIM)
-    g = -torch.exp(layer.A_log.double()) * F.softplus(
-        a.double() + layer.dt_bias.double()
-    )
+    outputs, states = _delta_rule(ssm_state, q, k, v, a, b, layer.A_log, layer.dt_bias)
+    windows = [x[:, t + 1 : t + CONV_WIDTH] for t in range(steps)]
+    return outputs, states, windows
+
+
+def _delta_rule(state, q, k, v, a, b, A_log, dt_bias):
+    """float64 gated delta rule over one window from `state` [HV, V, K];
+    q and k per value head and normalized. Returns per-step outputs and
+    states."""
+    g = -torch.exp(A_log.double()) * F.softplus(a.double() + dt_bias.double())
     beta = torch.sigmoid(b.double())
-    state = ssm_state.double()
+    state = state.double()
     outputs, states = [], []
-    for t in range(steps):
+    for t in range(q.shape[0]):
         state = state * torch.exp(g[t])[:, None, None]
         delta = beta[t][:, None] * (v[t] - torch.einsum("hvk,hk->hv", state, k[t]))
         state = state + delta[:, :, None] * k[t][:, None, :]
         outputs.append(torch.einsum("hvk,hk->hv", state, q[t]))
         states.append(state)
-    windows = [x[:, t + 1 : t + CONV_WIDTH] for t in range(steps)]
-    return torch.stack(outputs), states, windows
+    return torch.stack(outputs), states
+
+
+def _verify_reference(kwargs, i):
+    """float64 outputs of request i's window from the state its verify reads:
+    the checkpoint advanced by the ring's live entries (high and low parts),
+    then the window's tokens."""
+    slot, row = int(kwargs["ssm_state_indices"][i]), int(kwargs["replay_indices"][i])
+    length, ring = int(kwargs["write_pos"][row]), kwargs["max_cache_len"]
+    phys = (int(kwargs["cache_base"][row]) + torch.arange(length)) % ring
+    group = V_HEADS // HEADS
+    d = kwargs["d_cache"][row].double() + kwargs["rawv_cache"][row].double()
+    k = kwargs["k_cache"][row].double() + kwargs["rawk_cache"][row].double()
+    g = kwargs["g_cache"][row][:, phys].double()
+    decay = torch.exp(g.sum(-1, keepdim=True) - g.cumsum(-1))
+    state = kwargs["checkpoint_state"][slot].double() * torch.exp(g.sum(-1))[
+        :, None, None
+    ] + torch.einsum(
+        "htv,htk->hvk",
+        d[:, phys] * decay[..., None],
+        k[:, phys].repeat_interleave(group, dim=0),
+    )
+
+    rows = slice(
+        int(kwargs["query_start_loc"][i]), int(kwargs["query_start_loc"][i + 1])
+    )
+
+    def l2norm(t, scale=1.0):
+        t = t.float()
+        return t * (1.0 / torch.sqrt((t * t).sum(-1, keepdim=True) + 1e-6) * scale)
+
+    # The verify's projections take q rounded to the activation dtype.
+    q = l2norm(kwargs["q"][rows], kwargs["scale"]).to(kwargs["q"].dtype)
+    q = q.double().repeat_interleave(group, dim=1)
+    k = l2norm(kwargs["k"][rows]).double().repeat_interleave(group, dim=1)
+    out, _ = _delta_rule(
+        state,
+        q,
+        k,
+        kwargs["v"][rows].double(),
+        kwargs["a"][rows],
+        kwargs["b"][rows],
+        kwargs["A_log"],
+        kwargs["dt_bias"],
+    )
+    return out
 
 
 def _relative_error(actual, expected):
@@ -339,10 +410,86 @@ class TestGDNReplaySSMDirectCommit(CustomTestCase):
     def test_lazy_fold_chain_replays_history(self):
         """The generic spec commit of an fp32 state folds only when the next
         window would not fit the ring, so verifies replay committed history;
-        the outputs stay as close to the reference as the snapshot path's."""
-        self._check_chain(torch.float32, num_steps=128, lazy=True)
+        the outputs stay as close to the reference as the snapshot path's.
+        With SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD a bf16 checkpoint does the
+        same, and a commit that folds every row (a batch below the lazy fold's
+        size) folds each row's whole pending history: no history is left and
+        the checkpoint is as close to the reference as the snapshot path's."""
+        with self.subTest(ssm_dtype=torch.float32):
+            self._check_chain(torch.float32, num_steps=128, lazy=True)
+        with self.subTest(ssm_dtype=torch.bfloat16):
+            self._check_chain(torch.bfloat16, num_steps=480, lazy=True, eager_every=3)
 
-    def _check_chain(self, ssm_dtype, num_steps, lazy=False):
+    def test_lazy_fold_bf16_verify_compensates_history(self):
+        """With SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD a bf16 checkpoint keeps
+        committed history in the ring, and the backend's verify reads it with
+        the ring's low parts. One window of fp32 outputs against float64 from
+        the checkpoint and ring the verify reads: a small fraction of the
+        error of reading the same ring without the low parts."""
+        torch.manual_seed(5)
+        layers = _make_layers()
+        req_rows, cache_indices = _rows_and_slots()
+        real_rows = req_rows[:NUM_REAL]
+        qsl = torch.arange(
+            0, NUM_SLOTS * WIDTH + 1, WIDTH, device="cuda", dtype=torch.int32
+        )
+        batch = _batch(NUM_SLOTS * WIDTH, req_rows)
+        arm = _Arm(
+            _template(torch.bfloat16),
+            replayssm=True,
+            dispatcher=self.dispatcher,
+            ring_len=4 * WIDTH,
+            lazy=True,
+        )
+        backend = arm.backend(qsl, cache_indices)
+        # The opt-in as GDNAttnBackend.__init__ reads it.
+        backend._replayssm_compensated_history = True
+        cache_base = arm.pool.replayssm_cache_base
+        cache_base[real_rows] = torch.tensor(
+            [31, 20, 17, 0, 9, 25], device="cuda", dtype=torch.int32
+        )
+        # Two commits keep 2 to 16 entries per row (no row folds).
+        accept_steps = torch.tensor([1, 3, WIDTH, 5, 2, 7], device="cuda") - 1
+        for _ in range(2):
+            _verify(backend, layers, batch, _dense_inputs())
+            arm.commit(accept_steps, real_rows)
+        history = arm.pool.replayssm_spec_write_pos[real_rows]
+        self.assertGreater(int(history.min()), 0)
+        # Some rows' history wraps past the end of the ring.
+        self.assertTrue(bool((cache_base[real_rows] + history > 4 * WIDTH).any()))
+
+        inputs = _dense_inputs()
+        errors = {}
+        for compensated in (True, False):
+            calls = []
+
+            def verify_fp32_out(**kwargs):
+                out = torch.empty_like(kwargs["out"], dtype=torch.float32)
+                gdn_replayssm_spec_decode(**{**kwargs, "out": out})
+                calls.append((kwargs, out))
+
+            backend._replayssm_compensated_history = compensated
+            with patch(
+                "sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode."
+                "GDNReplaySSMDispatcher.verify",
+                staticmethod(verify_fp32_out),
+            ):
+                _verify(backend, layers, batch, inputs)
+            num, den = 0.0, 0.0
+            for kwargs, out in calls:
+                self.assertEqual(kwargs.get("compensated_history"), compensated)
+                for i in range(NUM_REAL):
+                    ref = _verify_reference(kwargs, i)
+                    rows = slice(i * WIDTH, (i + 1) * WIDTH)
+                    num += (out[rows].double() - ref).square().sum().item()
+                    den += ref.square().sum().item()
+            errors[compensated] = math.sqrt(num / den)
+        print(f"\nrelative RMS error, compensated / uncompensated: {errors}")
+        # About 0.002 on MI355X; 0.05 or more with any one compensation term
+        # left out.
+        self.assertLess(errors[True], 0.01 * errors[False])
+
+    def _check_chain(self, ssm_dtype, num_steps, lazy=False, eager_every=0):
         torch.manual_seed(7)
         layers = _make_layers()
         template = _template(ssm_dtype)
@@ -364,6 +511,10 @@ class TestGDNReplaySSMDirectCommit(CustomTestCase):
             "snapshot": _Arm(template, replayssm=False, dispatcher=self.dispatcher),
         }
         backends = {name: arm.backend(qsl, cache_indices) for name, arm in arms.items()}
+        # The opt-in as GDNAttnBackend.__init__ reads it.
+        backends["replayssm"]._replayssm_compensated_history = (
+            lazy and ssm_dtype != torch.float32
+        )
         replayssm = arms["replayssm"]
         untouched_rows = [
             r for r in range(NUM_ROWS) if r not in set(real_rows.tolist())
@@ -378,14 +529,16 @@ class TestGDNReplaySSMDirectCommit(CustomTestCase):
         }
         # Under the lazy fold the checkpoint lags the committed state by the
         # history kept in the ring, so only the outputs are compared; they
-        # depend on the checkpoint and the replayed history together.
-        keys = ("out",) if lazy else ("out", "state")
+        # depend on the checkpoint and the replayed history together. States
+        # are compared after the commits that fold every row.
+        keys = ("out",) if lazy and not eager_every else ("out", "state")
         errors = {name: {key: [] for key in keys} for name in arms}
         batch = _batch(NUM_SLOTS * WIDTH, req_rows)
         generator = torch.Generator().manual_seed(11)
         expected_base = torch.zeros(NUM_REAL, dtype=torch.int64)
-        max_history = 0
-        for _ in range(num_steps):
+        max_history = max_pending = 0
+        for step in range(num_steps):
+            eager = bool(eager_every) and step % eager_every == eager_every - 1
             inputs = _dense_inputs()
             accept = torch.randint(1, WIDTH + 1, (NUM_REAL,), generator=generator)
             outputs = {
@@ -409,8 +562,13 @@ class TestGDNReplaySSMDirectCommit(CustomTestCase):
                     reference["temporal"][layer.layer_id, slot] = states[n - 1]
                     reference["conv"][layer.layer_id, slot] = windows[n - 1]
                 ref_out.append(torch.cat(layer_out))
+            if eager:
+                pending = replayssm.pool.replayssm_spec_write_pos[real_rows]
+                max_pending = max(max_pending, int(pending.max()))
             for name, arm in arms.items():
-                arm.commit((accept - 1).cuda(), req_rows[:NUM_REAL])
+                arm.commit(
+                    (accept - 1).cuda(), req_rows[:NUM_REAL], fold_every_commit=eager
+                )
                 out = torch.stack(
                     [
                         o.reshape(-1, V_HEADS, HEAD_DIM)[: NUM_REAL * WIDTH]
@@ -418,7 +576,7 @@ class TestGDNReplaySSMDirectCommit(CustomTestCase):
                     ]
                 )
                 errors[name]["out"].append(_relative_error(out, torch.stack(ref_out)))
-                if not lazy:
+                if not lazy or eager:
                     errors[name]["state"].append(
                         _relative_error(
                             arm.state.temporal[:, real_slots],
@@ -438,16 +596,19 @@ class TestGDNReplaySSMDirectCommit(CustomTestCase):
                 padding = out.reshape(-1, V_HEADS, HEAD_DIM)[NUM_REAL * WIDTH :]
                 self.assertEqual(padding.abs().max().item(), 0.0)
             pool = replayssm.pool
-            if lazy:
+            if lazy and not eager:
                 history = pool.replayssm_spec_write_pos[real_rows]
                 max_history = max(max_history, int(history.max()))
                 continue
-            # Cursors: folded and reset every commit, ring origin advanced.
-            expected_base = (expected_base + accept) % RING
+            # Cursors: folded and reset.
             self.assertEqual(
                 pool.replayssm_spec_write_pos[real_rows].abs().sum().item(), 0
             )
             self.assertEqual(pool.replayssm_is_flush[real_rows].abs().sum().item(), 0)
+            if lazy:
+                continue
+            # Folding every commit, the ring origin advances by the accepted count.
+            expected_base = (expected_base + accept) % RING
             self.assertEqual(
                 pool.replayssm_cache_base[real_rows].cpu().tolist(),
                 expected_base.tolist(),
@@ -456,6 +617,9 @@ class TestGDNReplaySSMDirectCommit(CustomTestCase):
         if lazy:
             # Later verifies saw committed history.
             self.assertGreater(max_history, WIDTH)
+        if eager_every:
+            # Commits that fold every row found more than a window pending.
+            self.assertGreater(max_pending, WIDTH)
         pool = replayssm.pool
         for cursor in (
             pool.replayssm_spec_write_pos,
@@ -899,6 +1063,116 @@ class TestGDNReplaySSMPendingFold(CustomTestCase):
         for name, cursor in lazy_cursors.items():
             self.assertEqual(int(cursor[5]), int(before[name][5]), name)
 
+    def test_lazy_bf16_ring_folds_before_extend(self):
+        """Under SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD a bf16 checkpoint lags its
+        ring, so the extend that MLP-sync padding can label on a decode batch
+        must fold the history first. The fold leaves the checkpoint as close to
+        the float64 reference as folding after every commit does."""
+        torch.manual_seed(3)
+        triton = LinearAttnKernelBackend.TRITON
+        dispatcher = GDNKernelDispatcher(triton, triton, triton)
+        layers = _make_layers()
+        template = _template(torch.bfloat16)
+        req_rows, cache_indices = _rows_and_slots()
+        real_rows, real_slots = req_rows[:NUM_REAL], cache_indices[:NUM_REAL].long()
+        qsl = torch.arange(
+            0, NUM_SLOTS * WIDTH + 1, WIDTH, device="cuda", dtype=torch.int32
+        )
+        arms, backends = {}, {}
+        for name in ("lazy", "eager"):
+            arms[name] = _Arm(
+                template,
+                replayssm=True,
+                dispatcher=dispatcher,
+                ring_len=4 * WIDTH,
+                lazy=True,
+            )
+            backends[name] = arms[name].backend(qsl, cache_indices)
+        # The opt-in as GDNAttnBackend.__init__ reads it.
+        backends["lazy"]._replayssm_compensated_history = True
+        reference = {
+            "temporal": template["temporal"].double(),
+            "conv": template["conv"].double(),
+        }
+        batch = _batch(NUM_SLOTS * WIDTH, req_rows)
+        # Two commits keep 2 to 16 entries per row in the lazy ring.
+        for accept in ([1, 3, WIDTH, 5, 2, 7], [4, 2, 1, WIDTH, 3, 5]):
+            inputs = _dense_inputs()
+            for backend in backends.values():
+                _verify(backend, layers, batch, inputs)
+            for layer, (mixed_qkv, a, b) in zip(layers, inputs):
+                for i, n in enumerate(accept):
+                    slot = int(real_slots[i])
+                    rows = slice(i * WIDTH, (i + 1) * WIDTH)
+                    _, states, windows = _gdn_reference(
+                        layer,
+                        reference["conv"][layer.layer_id, slot],
+                        reference["temporal"][layer.layer_id, slot],
+                        mixed_qkv[rows],
+                        a[rows],
+                        b[rows],
+                    )
+                    reference["temporal"][layer.layer_id, slot] = states[n - 1]
+                    reference["conv"][layer.layer_id, slot] = windows[n - 1]
+            steps = torch.tensor(accept, device="cuda") - 1
+            arms["lazy"].commit(steps, real_rows)
+            arms["eager"].commit(steps, real_rows, fold_every_commit=True)
+
+        def error(name):
+            return _relative_error(
+                arms[name].state.temporal[:, real_slots],
+                reference["temporal"][:, real_slots],
+            )
+
+        pool, backend = arms["lazy"].pool, backends["lazy"]
+        self.assertGreater(int(pool.replayssm_spec_write_pos[real_rows].min()), 0)
+        stale = error("lazy")
+
+        # The attributes _fold_pending_spec_ring reads beyond the verify's.
+        slot_of_row = torch.full((NUM_ROWS,), -1, device="cuda", dtype=torch.int32)
+        slot_of_row[real_rows] = cache_indices[:NUM_REAL]
+        pool.mamba_cache = arms["lazy"].state
+        backend.is_draft_worker = False
+        backend._model_runner = SimpleNamespace(
+            spec_algorithm=SimpleNamespace(is_dflash_family=lambda: False)
+        )
+        backend.req_to_token_pool.get_mamba_indices = lambda rows: slot_of_row[rows]
+        backend._state_ids = backend._request_ids = SimpleNamespace(ids=lambda i: i)
+        extend = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            req_pool_indices=real_rows,
+            _original_batch_size=None,
+        )
+        gdn = "sglang.srt.layers.attention.linear.gdn_backend"
+        spec = SimpleNamespace(
+            speculative_num_draft_tokens=WIDTH - 1, speculative_adaptive=False
+        )
+        with (
+            envs.SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD.override(True),
+            patch(
+                f"{gdn}.get_schedule",
+                return_value=SimpleNamespace(enable_mixed_chunk=False),
+            ),
+            patch(
+                f"{gdn}.get_serving",
+                return_value=SimpleNamespace(enable_streaming_session=False),
+            ),
+            patch(f"{gdn}.require_mlp_sync", return_value=True),
+            patch("sglang.srt.speculative.spec_utils.get_spec", return_value=spec),
+        ):
+            backend._fold_pending_spec_ring(extend)
+
+        self.assertEqual(
+            pool.replayssm_spec_write_pos[real_rows].tolist(), [0] * NUM_REAL
+        )
+        folded, every_commit = error("lazy"), error("eager")
+        print(
+            f"\nrelative error: stale {stale}, folded {folded}, "
+            f"every commit {every_commit}"
+        )
+        self.assertGreater(stale, 10 * folded)
+        self.assertLessEqual(folded, 1.25 * every_commit)
+
 
 @unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 class TestGDNReplaySSMSpecCursors(CustomTestCase):
@@ -987,6 +1261,118 @@ class TestGDNReplaySSMSpecCursors(CustomTestCase):
                 raw.view(rows, entry_bytes)[mask],
                 untouched.view(rows, entry_bytes)[mask],
             )
+        )
+
+
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
+class TestGDNReplaySSMGenericCommit(CustomTestCase):
+    def test_lazy_fold_needs_the_opt_in_and_the_size(self):
+        """The generic spec commit folds a bf16 checkpoint every commit unless the
+        lazy fold is opted in and the batch has at least
+        REPLAYSSM_LAZY_FOLD_MIN_STATES request states; a lazy commit keeps the
+        accepted records in the ring and leaves the checkpoint as it was."""
+        torch.manual_seed(0)
+        # The smallest batch with enough request states, and one request fewer.
+        lazy_from = -(-REPLAYSSM_LAZY_FOLD_MIN_STATES // V_HEADS)
+        for lazy_fold, num_requests in itertools.product(
+            (False, True), (lazy_from - 1, lazy_from)
+        ):
+            with self.subTest(lazy_fold=lazy_fold, num_requests=num_requests):
+                self._check_commit(
+                    lazy_fold,
+                    num_requests,
+                    lazy=lazy_fold and num_requests == lazy_from,
+                )
+
+    def _check_commit(self, lazy_fold, num_requests, lazy):
+        spec_len = 3
+        rows = torch.arange(num_requests, device="cuda")
+        # Request 1 has no state slot; requests accept 2, 1, 2, ... tokens.
+        slots = rows.int()
+        slots[1] = -1
+        accept_lens = (2 - rows % 2).int()
+        steps = torch.arange(spec_len, device="cuda")
+        accept_index = torch.where(
+            steps < accept_lens[:, None], spec_len * rows[:, None] + steps, -1
+        ).int()
+
+        def ring(heads, *last, dtype=torch.bfloat16):
+            return _randn(NUM_LAYERS, num_requests, heads, RING, *last, dtype=dtype)
+
+        d, k = ring(V_HEADS, HEAD_DIM), ring(HEADS, HEAD_DIM)
+        state = MambaPool.SpeculativeState(
+            conv=[_randn(NUM_LAYERS, num_requests, DIM, CONV_WIDTH - 1)],
+            temporal=_randn(NUM_LAYERS, num_requests, V_HEADS, HEAD_DIM, HEAD_DIM),
+            intermediate_ssm=None,
+            intermediate_conv_window=[
+                _randn(NUM_LAYERS, num_requests, spec_len, DIM, CONV_WIDTH - 1)
+            ],
+            replayssm_d=d,
+            replayssm_k=k,
+            # Log decays, <= 0.
+            replayssm_g=ring(V_HEADS, dtype=torch.float32).abs().neg(),
+            replayssm_rawv=torch.zeros_like(d),
+            replayssm_rawk=torch.zeros_like(k),
+        )
+        checkpoint = state.temporal.clone()
+
+        def cursor(dtype):
+            return torch.zeros(num_requests, device="cuda", dtype=dtype)
+
+        pool = SimpleNamespace(
+            replayssm_is_kda=False,
+            replayssm_is_mamba2=False,
+            verify_scratch_by_request_unit=False,
+            replayssm_spec_fold=False,
+            replayssm_spec_write_pos=cursor(torch.int32),
+            replayssm_cache_base=cursor(torch.int32),
+            replayssm_is_flush=cursor(torch.int8),
+            get_speculative_mamba2_params_all_layers=lambda: state,
+        )
+        model_runner = SimpleNamespace(
+            model_config=None,
+            model=None,
+            token_to_kv_pool=SimpleNamespace(
+                layer_router=SimpleNamespace(
+                    part_view=lambda part: pool if part == STATE_PART else None
+                )
+            ),
+            attn_backend=SimpleNamespace(replayssm_dispatcher=GDNReplaySSMDispatcher),
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            req_pool_indices=rows,
+            mamba_track_indices=None,
+        )
+        with (
+            envs.SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD.override(lazy_fold),
+            patch(
+                "sglang.srt.speculative.spec_utils.mambaish_config",
+                return_value=True,
+            ),
+        ):
+            commit_mamba_states_after_verify(
+                SimpleNamespace(model_runner=model_runner),
+                batch,
+                accept_lens,
+                accept_index,
+                draft_token_num=spec_len,
+                state_slots=ForwardStateSlots(slots, None, rows),
+            )
+
+        # A fold moves each slotted row's records into its checkpoint and
+        # retires them from the ring; a lazy commit keeps them pending. Request
+        # 1 keeps its cursors, and slot 1 belongs to no request.
+        committed = torch.where(slots >= 0, accept_lens, 0).tolist()
+        zeros = [0] * num_requests
+        write_pos = pool.replayssm_spec_write_pos.tolist()
+        cache_base = pool.replayssm_cache_base.tolist()
+        self.assertEqual(write_pos, committed if lazy else zeros)
+        self.assertEqual(cache_base, zeros if lazy else committed)
+        folded = (state.temporal != checkpoint).flatten(2).any(2)
+        self.assertEqual(
+            folded.tolist(),
+            [[not lazy and s >= 0 for s in slots.tolist()]] * NUM_LAYERS,
         )
 
 
