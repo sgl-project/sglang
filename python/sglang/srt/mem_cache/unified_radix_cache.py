@@ -283,6 +283,8 @@ class _OngoingPrefetch(NamedTuple):
 
 
 class UnifiedRadixCache(BasePrefixCache):
+    device_prefix_is_tree_path = True
+
     @property
     def supports_media_prefix(self):
         # A configured external linker can reattach to a populated tree after
@@ -6784,6 +6786,10 @@ class UnifiedRadixCache(BasePrefixCache):
     @page_size.setter
     def page_size(self, value) -> None:
         self.tree_core.page_size = value
+
+    @property
+    def is_eagle(self) -> bool:
+        return self.tree_core.is_eagle
 
     @property
     def enable_storage(self):

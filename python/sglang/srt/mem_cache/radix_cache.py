@@ -372,6 +372,7 @@ class TreeNode:
 
 
 class RadixCache(BasePrefixCache):
+    device_prefix_is_tree_path = True
     supports_media_prefix = True
 
     def __init__(self, params: CacheInitParams):

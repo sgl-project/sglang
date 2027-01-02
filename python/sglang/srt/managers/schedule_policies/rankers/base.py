@@ -11,6 +11,8 @@ if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 
+LeaderKey = Callable[["Req", int], float | tuple[float, ...]]
+
 
 @dataclass(frozen=True)
 class NoMatch:
@@ -23,7 +25,7 @@ class QueueMatch:
     of the requests sharing one, the first by ``leader_key`` (or by queue order)
     runs and the rest are temporarily deprioritized."""
 
-    leader_key: Optional[Callable[[Req], float | tuple[int, float]]] = None
+    leader_key: Optional[LeaderKey] = None
 
 
 @dataclass(frozen=True)
@@ -33,7 +35,7 @@ class HeadWindowMatch:
     deprioritized ones to the end of the queue."""
 
     window: int
-    leader_key: Callable[[Req], float | tuple[int, float]]
+    leader_key: LeaderKey
 
 
 MatchPlan = Union[NoMatch, QueueMatch, HeadWindowMatch]
