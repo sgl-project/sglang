@@ -19,6 +19,7 @@ from sglang.kernels.ops.diffusion import (
     FUSED_LN_MODULATE,
     HELIOS_GATED_RESIDUAL,
     HUNYUAN_QKNORM,
+    IRIS_FUSED_OPS,
     LINGBOT_VIDEO_GATED_RESIDUAL,
     LINGBOT_VIDEO_RMSNORM,
     LTX2_QKNORM_SPLIT_ROPE,
@@ -47,6 +48,11 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 from sglang.multimodal_gen.runtime.layers.lora.linear import (
     BaseLayerWithLoRA,
     wrap_with_lora_layer,
+)
+from sglang.multimodal_gen.runtime.models.dits.abot_world_iris import (
+    IrisLayerCache,
+    IrisTransformer3DModel,
+    IrisTransformerBlock,
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import MiniMaxH3MLP
 from sglang.multimodal_gen.runtime.models.dits.qwen_image import (
@@ -110,6 +116,24 @@ def _qwen_image_added_qkv():
     )
 
 
+def _iris_packed_qkv():
+    site = IrisTransformerBlock(
+        dim=DIM,
+        ffn_dim=4 * DIM,
+        num_heads=1,
+        cross_attn_norm=True,
+        supported_attention_backends=IrisTransformer3DModel._supported_attention_backends,
+    )
+    IRIS_FUSED_OPS.mark(site)
+    return (
+        site,
+        ("to_q", "to_k", "to_v"),
+        lambda site, x: site._project_qkv(
+            x, IrisLayerCache(), use_packed=IRIS_FUSED_OPS.is_enabled(site)
+        ),
+    )
+
+
 def _minimax_h3_swiglu_mlp():
     arch = MiniMaxH3DiTArchConfig(
         hidden_size=DIM,
@@ -133,6 +157,9 @@ _LORA_SITES = [
         marks=requires_cuda,
     ),
     pytest.param(QWEN_IMAGE_ADDED_QKV, _qwen_image_added_qkv, id="qwen_added_qkv"),
+    pytest.param(
+        IRIS_FUSED_OPS, _iris_packed_qkv, id="iris_packed_qkv", marks=requires_cuda
+    ),
 ]
 
 
