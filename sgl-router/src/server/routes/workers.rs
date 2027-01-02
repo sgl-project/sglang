@@ -1167,4 +1167,146 @@ mod tests {
         assert!(registry.get(&replacement_id).is_some());
         manager.abort();
     }
+
+    #[tokio::test]
+    async fn workers_api_rejects_incompatible_pd_transfer_backend_and_keeps_pool_clean() {
+        async fn spawn_pd_worker(body: Value) -> String {
+            let body = Arc::new(body);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let serve = move || {
+                let body = Arc::clone(&body);
+                async move { axum::Json((*body).clone()) }
+            };
+            let app = axum::Router::new()
+                .route("/model_info", axum::routing::get(serve.clone()))
+                .route("/server_info", axum::routing::get(serve));
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            format!("http://127.0.0.1:{port}")
+        }
+
+        let prefill_url = spawn_pd_worker(json!({
+            "served_model_name": "m",
+            "disaggregation_mode": "prefill",
+            "disaggregation_bootstrap_port": 8998,
+            "disaggregation_transfer_backend": "nixl",
+        }))
+        .await;
+        let decode_url = spawn_pd_worker(json!({
+            "served_model_name": "m",
+            "disaggregation_mode": "decode",
+            "disaggregation_transfer_backend": "mooncake",
+        }))
+        .await;
+
+        let mut context = AppContext::stub();
+        enable_worker_management(&mut context);
+        let registry = Arc::clone(&context.registry);
+        let (control, control_rx) =
+            WorkerControlService::new(Arc::clone(&registry), ExternalWorkerSource::Static);
+        context.worker_control = Some(Arc::clone(&control));
+        let (discovery_tx, discovery_rx) = tokio::sync::mpsc::channel(4);
+        let manager = tokio::spawn(crate::workers::manager::run_with_config_and_control(
+            discovery_rx,
+            control_rx,
+            Arc::clone(&control),
+            None,
+            None,
+            None,
+            None,
+        ));
+        let app = build_router(Arc::new(context));
+
+        // Register Prefill (nixl) through POST /workers -> 202 Accepted -> Succeeded.
+        let response = app
+            .clone()
+            .oneshot(json_request(
+                Method::POST,
+                "/workers",
+                json!({"url": prefill_url, "mode": "prefill", "bootstrap_port": 8998}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let prefill_id = body_json(response).await["worker_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !control.get(&WorkerId(prefill_id.clone())).is_some_and(|v| {
+                v.operation
+                    .is_some_and(|op| op.state == OperationState::Succeeded)
+            }) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("prefill create should succeed");
+
+        // Register incompatible Decode (mooncake) through POST /workers -> 202 Accepted -> Failed.
+        let response = app
+            .clone()
+            .oneshot(json_request(
+                Method::POST,
+                "/workers",
+                json!({"url": decode_url, "mode": "decode"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let decode_id = body_json(response).await["worker_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !control.get(&WorkerId(decode_id.clone())).is_some_and(|v| {
+                v.operation.is_some_and(|op| {
+                    matches!(op.state, OperationState::Succeeded | OperationState::Failed)
+                })
+            }) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("decode create operation should reach a terminal state");
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/workers/{decode_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let view = body_json(response).await;
+        assert_eq!(view["operation"]["state"], "failed");
+        let err_msg = view["operation"]["error"].as_str().unwrap();
+        assert!(
+            err_msg.contains("mooncake")
+                && err_msg.contains("nixl")
+                && err_msg.contains("decode")
+                && err_msg.contains("prefill")
+                && err_msg.contains("--disaggregation-transfer-backend"),
+            "operation error must explain incompatible backends; got: {err_msg}"
+        );
+        assert!(view["runtime"].is_null());
+
+        let model = ModelId("m".into());
+        assert!(registry.get(&WorkerId(prefill_id)).is_some());
+        assert!(registry.get(&WorkerId(decode_id)).is_none());
+        assert_eq!(
+            registry.workers_for_mode(&model, WorkerMode::Prefill).len(),
+            1
+        );
+        assert!(registry
+            .workers_for_mode(&model, WorkerMode::Decode)
+            .is_empty());
+
+        drop(discovery_tx);
+        manager.abort();
+    }
 }

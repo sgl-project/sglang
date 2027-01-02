@@ -108,6 +108,7 @@ fn context_for_urls(
             grpc_port: None,
             supports_inline_system: false,
             prefill_answers_alone: false,
+            disaggregation_transfer_backend: None,
             media_url_policy: None,
             modality_support: Default::default(),
             server_info_missing: false,

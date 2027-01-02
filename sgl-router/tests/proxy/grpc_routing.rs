@@ -141,6 +141,7 @@ fn router_ctx_with(
             grpc_port,
             supports_inline_system: false,
             prefill_answers_alone: false,
+            disaggregation_transfer_backend: None,
             media_url_policy: None,
             modality_support: Default::default(),
             server_info_missing: false,
