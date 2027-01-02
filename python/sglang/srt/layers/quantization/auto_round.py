@@ -43,6 +43,93 @@ _GPTQ_DEFAULTS = {
 _REGEX_SPECIAL_CHARS = set(r"*+?^$()[]{}|\\")
 
 
+class _FusedMoEProbe:
+    """Trigger get_layer_config's FusedMoE lookup before model construction."""
+
+
+def _moe_layout(model_class, hf_config) -> tuple[list[str], str]:
+    """Return raw MLP prefixes and the shared module used by the active role."""
+    # The loader passes the selected class. Standalone configs can also carry
+    # a list of HF candidates, including unsupported entries before the model.
+    architectures = getattr(hf_config, "architectures", None)
+    if model_class is None and architectures:
+        from sglang.srt.models.registry import ModelRegistry
+
+        model_class, _ = ModelRegistry.resolve_model_cls(architectures)
+
+    # Follow inherited constructors without importing unrelated model modules.
+    bases = {cls.__name__ for cls in model_class.__mro__} if model_class else set()
+    text = getattr(hf_config, "text_config", hf_config)
+    depth = getattr(text, "num_hidden_layers", 256)
+    root = "model"
+    ids = range(depth)
+    shared = "shared_experts"
+
+    # Qwen2MoeSparseMoeBlock appends its own shared slot. These models
+    # construct a sparse block at every layer, regardless of DeepSeek fields.
+    if getattr(model_class, "shared_experts_appended_by_layer", False):
+        shared = "shared_expert"
+        if "Qwen3_5ForCausalLMMTP" in bases:
+            return ["mtp.layers.0.mlp"], shared
+        if "Qwen3NextForCausalLMMTP" in bases:
+            return ["model.layers.0.mlp"], shared
+        if "Qwen3VLForConditionalGeneration" in bases:
+            root = "model.language_model"
+        elif "MiniCPMV" in bases:
+            root = "llm"
+    elif "DeepseekV4ForCausalLMDSpark" in bases:
+        from sglang.srt.speculative.dspark_components.dspark_config import (
+            parse_dspark_draft_config,
+        )
+
+        draft = parse_dspark_draft_config(draft_hf_config=hf_config)
+        stages = (
+            len(draft.target_layer_ids)
+            if draft.target_layer_ids is not None
+            else int(getattr(hf_config, "num_nextn_predict_layers", 1) or 1)
+        )
+        return [f"stages.{i}.mlp" for i in range(stages)], shared
+    elif "DeepseekV3ForCausalLMNextN" in bases:
+        # Only the V3 decoder keeps the appended layer name on a shared NPU checkpoint.
+        if _is_npu:
+            from sglang.srt.runtime_context import get_model, get_spec
+
+            if get_spec().speculative_draft_model_path == get_model().model_path:
+                return [f"model.layers.{depth}.mlp"], shared
+        return ["model.decoder.mlp"], shared
+    elif bases & {"Glm4MoeLiteForCausalLMNextN", "DeepseekV4ForCausalLMNextN"}:
+        return ["model.decoder.mlp"], shared
+    elif "Glm4MoeLiteForCausalLM" in bases:
+        # GLM Lite forces the MoE frequency to one after the dense prefix.
+        ids = range(getattr(text, "first_k_dense_replace", 0), depth)
+    elif bases & {
+        "MiniMaxM3SparseForConditionalGeneration",
+        "MiniMaxM3SparseForCausalLM",
+    }:
+        from sglang.srt.models.minimax_m3 import MiniMaxM3DecoderLayer
+
+        if "MiniMaxM3SparseForConditionalGeneration" in bases:
+            root = "language_model.model"
+        ids = [i for i in ids if MiniMaxM3DecoderLayer._is_layer_sparse(text, i)]
+    elif "DeepseekV4ForCausalLM" not in bases:
+        if "KimiVLForConditionalGeneration" in bases:
+            root = "language_model.model"
+        elif "DeepseekOCRForCausalLM" in bases:
+            root = "language.model"
+        if model_class is None and getattr(text, "shared_expert_intermediate_size", 0):
+            shared = "shared_expert"
+        first = getattr(text, "first_k_dense_replace", 0) or 0
+        freq = getattr(text, "moe_layer_freq", 1) or 1
+        if isinstance(freq, list):
+            ids = [i for i, sparse in enumerate(freq[:depth]) if sparse]
+        else:
+            ids = [i for i in range(first, depth) if i % freq == 0]
+
+    # Exact keys are normalized by get_layer_config, anchored regexes can
+    # still distinguish the original wrapper order.
+    return [f"{root}.layers.{i}.mlp" for i in ids], shared
+
+
 def _canonicalize_auto_round_layer_name(name: str) -> str:
     """Normalize checkpoint and runtime module names for config matching.
 
@@ -87,6 +174,7 @@ class AutoRoundConfig(QuantizationConfig):
     Reference: https://arxiv.org/pdf/2309.05516
     """
 
+    needs_hf_config_for_sidecar = True
     SUPPORTED_BITS = {2, 3, 4, 8}
     SUPPORTED_DTYPES = {"int", "mx_fp"}
     SUPPORTED_FORMATS = {
@@ -117,6 +205,7 @@ class AutoRoundConfig(QuantizationConfig):
         act_bits: Optional[int] = None,
         act_dynamic: Optional[bool] = None,
         mx_delegate: Optional[QuantizationConfig] = None,
+        hf_config=None,
     ) -> None:
         super().__init__()
         self.packed_modules_mapping = packed_modules_mapping or {}
@@ -171,6 +260,8 @@ class AutoRoundConfig(QuantizationConfig):
         self._logged_gptq_default_assumptions = False
         self._logged_cpu_amx_activation_hint = False
         self.mx_delegate = mx_delegate
+        self.hf_config = hf_config
+        self.model_class = None
 
     def set_extra_config(self, extra_config: Optional[dict[str, Any]]) -> None:
         """Replace per-layer overrides and rebuild their lookup indexes."""
@@ -239,6 +330,7 @@ class AutoRoundConfig(QuantizationConfig):
         )
 
         return cls(
+            hf_config=config.get("hf_config"),
             weight_bits=cls.get_from_keys(config, ["bits"]),
             group_size=cls.get_from_keys(config, ["group_size"]),
             sym=cls.get_from_keys(config, ["sym"]),
@@ -282,8 +374,70 @@ class AutoRoundConfig(QuantizationConfig):
         if self.mx_delegate is not None:
             self.mx_delegate.update_packed_modules_mapping(mapping)
 
+    def _find_extra_config(self, name: str) -> Optional[dict[str, Any]]:
+        if not self.extra_config:
+            return None
+        canonical_name = _canonicalize_auto_round_layer_name(name)
+
+        # Exact match first
+        cfg = self._exact_extra_config.get(canonical_name)
+        if cfg is not None:
+            return cfg
+
+        # Both the raw runtime name and the checkpoint-style name can be
+        # meaningful for user-supplied regexes (some are anchored with
+        # ``model.`` while SGLang module prefixes vary by architecture).
+        name_candidates = (
+            name,
+            canonical_name,
+            f"model.{canonical_name}",
+        )
+        for pattern, normalized_pattern, cfg in self._regex_extra_config:
+            try:
+                if any(
+                    re.fullmatch(pattern, candidate)
+                    or re.fullmatch(normalized_pattern, candidate)
+                    for candidate in name_candidates
+                ):
+                    return cfg
+            except re.error:
+                # Invalid regex, ignore.
+                continue
+        return None
+
     def can_fuse_shared_expert(self) -> bool:
-        return self.mx_delegate is None or self.mx_delegate.can_fuse_shared_expert()
+        if self.mx_delegate is not None:
+            return self.mx_delegate.can_fuse_shared_expert()
+        if not (self.extra_config or self.block_name_to_quantize):
+            return True
+
+        # Fusion is decided before the layers exist. FusedMoE resolves its
+        # entire expert bank at the root, while the shared MLP uses linears.
+        moe = _FusedMoEProbe()
+        linear = torch.nn.Module()
+
+        def spec(layer, name):
+            config = self.get_layer_config(layer, name)
+            return config if self.check_quantized(config[0]) else None
+
+        prefixes, shared_name = _moe_layout(self.model_class, self.hf_config)
+        try:
+            for prefix in prefixes:
+                routed = spec(moe, f"{prefix}.experts")
+                shared = f"{prefix}.{shared_name}"
+                projections = ["gate_up_proj", "down_proj"]
+                # A packed module already resolves its shards unless the
+                # checkpoint overrides the fused projection directly.
+                if "gate_up_proj" not in self.packed_modules_mapping and (
+                    self._find_extra_config(f"{shared}.gate_up_proj") is None
+                ):
+                    projections.extend(("gate_proj", "up_proj"))
+                if any(spec(linear, f"{shared}.{p}") != routed for p in projections):
+                    return False
+        except ValueError:
+            # Inconsistent fused shards cannot share a quantized buffer.
+            return False
+        return True
 
     def get_scaled_act_names(self) -> list[str]:
         """Returns the activation function names that should be post-scaled.
@@ -298,37 +452,8 @@ class AutoRoundConfig(QuantizationConfig):
 
         canonical_layer_name = _canonicalize_auto_round_layer_name(layer_name)
 
-        def find_extra_config(name: str):
-            canonical_name = _canonicalize_auto_round_layer_name(name)
-
-            # Exact match first
-            cfg = self._exact_extra_config.get(canonical_name)
-            if cfg is not None:
-                return cfg
-
-            # Both the raw runtime name and the checkpoint-style name can be
-            # meaningful for user-supplied regexes (some are anchored with
-            # ``model.`` while SGLang module prefixes vary by architecture).
-            name_candidates = (
-                name,
-                canonical_name,
-                f"model.{canonical_name}",
-            )
-            for pattern, normalized_pattern, cfg in self._regex_extra_config:
-                try:
-                    if any(
-                        re.fullmatch(pattern, candidate)
-                        or re.fullmatch(normalized_pattern, candidate)
-                        for candidate in name_candidates
-                    ):
-                        return cfg
-                except re.error:
-                    # Invalid regex, ignore.
-                    continue
-            return None
-
         def get_config(name: str, quantized: bool = True):
-            cfg = find_extra_config(name) if self.extra_config else None
+            cfg = self._find_extra_config(name)
             if cfg is not None:
                 return (
                     cfg.get("bits", self.weight_bits if quantized else 16),
@@ -374,7 +499,7 @@ class AutoRoundConfig(QuantizationConfig):
         # 4. Handle fused QKV or other patterns. A rule that matches the fused
         # module itself takes precedence over expanding it into checkpoint
         # shards, which may not carry the same rule.
-        if self.extra_config and find_extra_config(layer_name) is None:
+        if self.extra_config and self._find_extra_config(layer_name) is None:
             for fusion_key, sub_keys in self.packed_modules_mapping.items():
                 if (
                     fusion_key in canonical_layer_name
