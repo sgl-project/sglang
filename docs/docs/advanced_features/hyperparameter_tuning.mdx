@@ -112,6 +112,20 @@ The gate currently supports ordinary RadixCache and FULL-only UnifiedRadixCache 
 
 Non-members retain the existing periodic, capped prefix refresh. dLLM retains the original LPM large-queue FCFS fallback because its separate transfer path does not use this admission loop. Disabling prefix caching still uses FCFS. No new policy name or server argument is required.
 
+### Rank mixed requests with `--schedule-policy latency-tiers`
+
+Use this policy on a server that runs prefill and decode together when some clients need the first token quickly and others need a steady stream. Leave priority scheduling off. The default `fcfs` policy ignores these hints.
+
+Set `ttft_tier` (time to first token) and `tpot_tier` (time per output token) independently in `custom_params`. Both accept `slow`, `normal`, `fast`, and `ultra_fast`. Missing or unrecognized values use `normal`. For example, pass this argument to the OpenAI Python client for chat or text completions.
+
+```python
+extra_body={"custom_params": {"ttft_tier": "ultra_fast", "tpot_tier": "normal"}}
+```
+
+The scheduler ranks up to seven requests at the front of the queue. New arrivals cannot join this group until it drains. An all-normal group keeps arrival order. In a mixed group, higher tiers raise a request's score. When active streams request faster generation, the scheduler favors shorter prompts over smaller output limits. The limits are estimates of future work and remain unchanged.
+
+These tiers influence admission only. They neither guarantee a deadline nor insert delays. Check first-token and streaming latency for ordinary requests as well as promoted ones when tuning your workload.
+
 ### Reduce tail latency with `--schedule-policy uniboost`
 
 For mixed prompt lengths, such as agentic RL rollouts, `uniboost` admits requests with little uncached prefill work ahead of long ones. Each request gets a bounded boost, so long requests keep their place in line and are not starved.

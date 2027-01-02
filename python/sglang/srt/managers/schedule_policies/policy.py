@@ -10,6 +10,7 @@ class SchedulePolicy(Enum):
     SHORTEST_PREFILL_FIRST = "shortest-prefill-first"
     UNIBOOST = "uniboost"  # tail-aware admission boosting (UniBoost)
     FCFS = "fcfs"  # first come first serve
+    LATENCY_TIERS = "latency-tiers"
     LOF = "lof"  # longest output first
     RANDOM = "random"
     ROUTING_KEY = "routing-key"  # prioritize by routing key frequency in running batch

@@ -567,6 +567,15 @@ def check_server_args(server_args: Any):
     validate_buckets_rule("--generation-tokens-buckets", cfg.generation_tokens_buckets)
 
     # Check scheduling policy
+    if cfg.schedule_policy == "latency-tiers":
+        if cfg.disaggregation_mode != "null":
+            raise ValueError(
+                "--schedule-policy latency-tiers requires colocated prefill and decode"
+            )
+        if cfg.enable_priority_scheduling:
+            raise ValueError(
+                "--schedule-policy latency-tiers cannot be combined with --enable-priority-scheduling"
+            )
     # A PP stage whose transfer poll lags releases requests later, so its gamma diverges.
     assert not (
         cfg.enable_uniboost_gamma_ada

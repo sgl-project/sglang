@@ -24,6 +24,9 @@ from sglang.srt.managers.schedule_policies.rankers.cache_agnostic import (
 )
 from sglang.srt.managers.schedule_policies.rankers.dfs_weight import DfsWeightRanker
 from sglang.srt.managers.schedule_policies.rankers.hrrn import HrrnRanker
+from sglang.srt.managers.schedule_policies.rankers.latency_tiers import (
+    LatencyTiersRanker,
+)
 from sglang.srt.managers.schedule_policies.rankers.lpm import LpmRanker
 from sglang.srt.managers.schedule_policies.rankers.shortest_prefill import (
     ShortestPrefillFirstRanker,
@@ -155,6 +158,8 @@ class SchedulePlanner:
         def make_ranker(p: SchedulePolicy) -> BaseRanker:
             if p == SchedulePolicy.FCFS:
                 return FcfsRanker(priority_sign)
+            elif p == SchedulePolicy.LATENCY_TIERS:
+                return LatencyTiersRanker()
             elif p == SchedulePolicy.LOF:
                 return LofRanker(priority_sign)
             elif p == SchedulePolicy.RANDOM:
