@@ -6,6 +6,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import Optional
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -18,6 +19,11 @@ from sglang.srt.multimodal.cache import (
 from sglang.srt.multimodal.media_artifacts import (
     MediaArtifactCacheMixin,
     MediaArtifactInput,
+)
+from sglang.srt.multimodal.media_budget import (
+    MediaBudgetExceeded,
+    MediaThreadPool,
+    media_budget,
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -1044,6 +1050,66 @@ class TestMediaArtifactProcessor(CustomTestCase):
             asyncio.run(run())
         finally:
             resume_decode.set()
+            processor.close()
+
+    def test_snapshot_and_prepare_preserve_media_budget_exceeded(self):
+        payload = b"oversized-image-bytes"
+        with media_budget(len(payload) - 1):
+            with self.assertRaises(MediaBudgetExceeded):
+                snapshot_media(payload)
+
+        with self.assertRaises(ValueError) as ctx:
+            snapshot_media("data:image/png;base64,!!!")
+        self.assertNotIsInstance(ctx.exception, MediaBudgetExceeded)
+
+        processor = _Processor()
+        processor.io_executor.shutdown()
+        processor.io_executor = MediaThreadPool(max_workers=2)
+        try:
+            with media_budget(len(payload) - 1):
+                with self.assertRaises(MediaBudgetExceeded):
+                    asyncio.run(processor.prepare_media_artifacts([payload]))
+        finally:
+            processor.close()
+
+    def test_without_cache_preserves_media_budget_exceeded(self):
+        buf = io.BytesIO()
+        Image.new("RGB", (8, 8), "navy").save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+        data_uri = "data:image/png;base64," + base64.b64encode(png_bytes).decode()
+
+        class _DefaultDecodeProcessor(_Processor):
+            gpu_image_decode = False
+            decode_media_snapshot = MediaArtifactCacheMixin.decode_media_snapshot
+
+        processor = _DefaultDecodeProcessor()
+        processor.io_executor.shutdown()
+        processor.io_executor = MediaThreadPool(max_workers=2)
+        try:
+            with patch(
+                "sglang.srt.multimodal.media_artifacts.base.snapshot_media",
+                side_effect=AssertionError("snapshot_media should not be called"),
+            ):
+                for source in (png_bytes, data_uri):
+                    with self.subTest(source_type=type(source).__name__):
+                        with media_budget(len(png_bytes) - 1):
+                            with self.assertRaises(MediaBudgetExceeded):
+                                asyncio.run(
+                                    processor.prepare_media_artifacts_without_cache(
+                                        [source]
+                                    )
+                                )
+
+                for bad_source in (b"not-a-valid-image", "data:image/png;base64,!!!"):
+                    with self.subTest(bad_source_type=type(bad_source).__name__):
+                        with self.assertRaises(ValueError) as ctx:
+                            asyncio.run(
+                                processor.prepare_media_artifacts_without_cache(
+                                    [bad_source]
+                                )
+                            )
+                        self.assertNotIsInstance(ctx.exception, MediaBudgetExceeded)
+        finally:
             processor.close()
 
 

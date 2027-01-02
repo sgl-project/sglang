@@ -56,6 +56,7 @@ from sglang.srt.multimodal.cache.preprocess_cache import (
     VIDEO_CACHE_MAX_ENTRY_FRACTION,
 )
 from sglang.srt.multimodal.media_budget import (
+    MediaBudgetExceeded,
     decoding_admitted_media,
     wait_for_all,
     worker_result,
@@ -946,6 +947,8 @@ class MediaArtifactCacheMixin:
                 )
             if isinstance(image, Image.Image):
                 image.load()
+        except MediaBudgetExceeded:
+            raise
         except CLIENT_MEDIA_EXCEPTIONS as e:
             raise ValueError(f"Could not load image: {e}") from e
         return self._ensure_rgb_image(image)
@@ -973,6 +976,8 @@ class MediaArtifactCacheMixin:
         if isinstance(data, str):
             try:
                 payload = read_media_bytes(data)
+            except MediaBudgetExceeded:
+                raise
             except CLIENT_MEDIA_EXCEPTIONS as e:
                 raise ValueError(f"Could not load image: {e}") from e
             with decoding_admitted_media(payload):
