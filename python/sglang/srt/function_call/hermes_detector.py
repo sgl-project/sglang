@@ -109,6 +109,31 @@ class HermesDetector(BaseFormatDetector):
             result.normal_text = self._clean_normal_text(result.normal_text)
         return result
 
+    def _tool_name_ready_for_streaming(
+        self, current_tool_call: dict, is_complete: bool
+    ) -> bool:
+        # ``<tool_call>{"name": "ping"`` parses as a complete JSON object, but
+        # it is also what a quoted or truncated snippet looks like. Wait for
+        # the arguments key or a complete call with its closing tag before
+        # announcing a tool call.
+        return "arguments" in current_tool_call or (
+            is_complete and self.eot_token in self._buffer
+        )
+
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        buffered = self._normal_text_buffer + self._buffer
+        self._normal_text_buffer = ""
+        self._buffer = ""
+        if self.current_tool_name_sent and self.bot_token in buffered:
+            # A call was announced and its partial arguments were streamed;
+            # repeating the truncated markup as content would duplicate it.
+            return StreamingParseResult()
+        normal_text = self._clean_normal_text(buffered)
+        # A trailing partial </tool_call> can no longer complete at EOF.
+        normal_text += self._normal_text_buffer
+        self._normal_text_buffer = ""
+        return StreamingParseResult(normal_text=normal_text)
+
     def structure_info(self) -> _GetInfoFunc:
         return lambda name: StructureInfo(
             begin='<tool_call>{"name":"' + name + '", "arguments":',

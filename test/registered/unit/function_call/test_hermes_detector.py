@@ -4,7 +4,7 @@ import json
 
 from sglang.srt.function_call.hermes_detector import HermesDetector
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.function_call_fixtures import weather_and_search_tools
+from sglang.test.function_call_fixtures import function_tool, weather_and_search_tools
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(2, "base-a-test-cpu")
@@ -135,6 +135,56 @@ class TestHermesDetector(CustomTestCase):
         full_params = "".join(c.parameters for c in all_calls if c.parameters)
         params = json.loads(full_params)
         self.assertEqual(params["city"], "Tokyo")
+
+    def test_streaming_unclosed_tool_call_matches_batch(self):
+        # A quoted snippet ends before the JSON object and </tool_call> are
+        # complete. Batch parsing returns the whole text and no call; streaming
+        # must not emit a call or drop the text after the marker.
+        tools = [
+            function_tool(name="ping", parameters={"type": "object", "properties": {}})
+        ]
+        text = 'Snippet:\n```xml\n<tool_call>{"name": "ping"\n```\nDone.'
+        batch = HermesDetector().detect_and_parse(text, tools)
+
+        detector = HermesDetector()
+        calls, normal_text = [], ""
+        for i in range(0, len(text), 3):
+            result = detector.parse_streaming_increment(text[i : i + 3], tools)
+            calls.extend(result.calls)
+            normal_text += result.normal_text
+        final = detector.finish(tools)
+        calls.extend(final.calls)
+        normal_text += final.normal_text
+
+        self.assertEqual(batch.calls, [])
+        self.assertEqual(calls, [])
+        self.assertEqual(normal_text, text)
+        self.assertEqual(detector._buffer, "")
+
+    def test_streaming_zero_argument_call_matches_batch(self):
+        tools = [
+            function_tool(name="ping", parameters={"type": "object", "properties": {}})
+        ]
+        text = '<tool_call>{"name": "ping"}</tool_call>'
+        batch = HermesDetector().detect_and_parse(text, tools)
+
+        detector = HermesDetector()
+        calls, normal_text = [], ""
+        for i in range(0, len(text), 3):
+            result = detector.parse_streaming_increment(text[i : i + 3], tools)
+            calls.extend(result.calls)
+            normal_text += result.normal_text
+        final = detector.finish(tools)
+        calls.extend(final.calls)
+        normal_text += final.normal_text
+
+        self.assertEqual(normal_text, "")
+        self.assertEqual(batch.calls[0].name, "ping")
+        self.assertEqual(json.loads(batch.calls[0].parameters), {})
+        self.assertEqual(calls[0].name, "ping")
+        self.assertEqual(calls[0].parameters, "")
+        self.assertEqual(json.loads("".join(c.parameters for c in calls[1:])), {})
+        self.assertEqual(detector._buffer, "")
 
 
 if __name__ == "__main__":
