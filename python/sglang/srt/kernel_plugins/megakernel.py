@@ -80,7 +80,11 @@ def select_oot_megakernel(server_args: ServerArgs) -> None:
         )
 
     architecture, path = registration
-    for name in ("enable_amd_monokernel", "enable_xpu_monokernel"):
+    for name in (
+        "enable_amd_monokernel",
+        "enable_xpu_monokernel",
+        "enable_t_head_monokernel",
+    ):
         if getattr(cfg, name, False):
             raise ValueError(f"{flag} cannot be used with --{name.replace('_', '-')}")
     server_args._oot_megakernel_selection = MegakernelSelection(

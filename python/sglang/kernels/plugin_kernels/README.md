@@ -19,6 +19,7 @@ kernels/plugin_kernels/      # provider contracts and registration
   <hardware>/<model>/        #   thin wrappers around the library's kernels
 srt/kernel_plugins/          # SGLang's integration
   model_forward.py           #   ROCm model forwards (experimental)
+  mono.py                    #   shared monokernel validation and forward dispatch
   nvidia/settings.py         #   NVIDIA provider launch settings
   <hardware>/binding.py      #   startup checks, weight observation, TP agreement,
                              #   CUDA graph coverage, forward dispatch and fallback,
@@ -31,6 +32,7 @@ srt/kernel_plugins/          # SGLang's integration
 | `amd/` | `--enable-amd-monokernel` | [sgl-amd-mono](https://github.com/sgl-project/sgl-amd-mono) |
 | `amd/` | `--model-forward-backend mono` ([experimental](#model-forwards-on-rocm)) | [sgl-amd-mono](https://github.com/sgl-project/sgl-amd-mono) |
 | `xpu/` | `--enable-xpu-monokernel` | [sgl-kernel-xpu](https://github.com/sgl-project/sgl-kernel-xpu) |
+| `t_head/` | `--enable-t-head-monokernel` | [sgl-t-head-mega](https://github.com/sgl-project/sgl-t-head-mega) |
 
 ## How a plugin runs
 

@@ -18,11 +18,11 @@ from sglang.kernels.plugin_kernels.xpu.spec import (
     NumericsKind,
     Requirements,
 )
-from sglang.srt.kernel_plugins.amd import binding
-from sglang.srt.kernel_plugins.amd.binding import (
+from sglang.srt.kernel_plugins import mono
+from sglang.srt.kernel_plugins.amd.binding import selected_monokernel
+from sglang.srt.kernel_plugins.mono import (
     covered_capture_sizes,
     monokernel_disable_reasons,
-    selected_monokernel,
 )
 from sglang.srt.kernel_plugins.nvidia.binding import handle_nvidia_megakernel
 from sglang.srt.runtime_context import publish, reset_context
@@ -99,19 +99,17 @@ class TestXpuMonokernel(CustomTestCase):
         self.assertIsNone(selected_monokernel(ServerArgs(model_path="dummy")))
         publish(server_args(), role="test")
         self.addCleanup(reset_context)
-        self.assertEqual(binding._backend(), BACKEND)
+        self.assertEqual(mono._backend(), BACKEND)
 
     def test_the_xpu_branches_belong_to_the_xpu_backend_on_an_intel_gpu(self):
         # CUDA and ROCm hosts, and every other backend, stay on torch.cuda
-        self.assertIs(binding._device_module(BACKEND), torch.xpu)
+        self.assertIs(mono._device_module(BACKEND), torch.xpu)
         for other in (None, "amd", "msa"):
-            self.assertIs(binding._device_module(other), torch.cuda)
-        self.assertEqual(
-            binding._compute_units(xpu_props(0x500800000, 20), BACKEND), 20
-        )
+            self.assertIs(mono._device_module(other), torch.cuda)
+        self.assertEqual(mono._compute_units(xpu_props(0x500800000, 20), BACKEND), 20)
         gpu = SimpleNamespace(multi_processor_count=132, gpu_subslice_count=20)
         for other in (None, "amd", "msa"):
-            self.assertEqual(binding._compute_units(gpu, other), 132)
+            self.assertEqual(mono._compute_units(gpu, other), 132)
 
     def test_the_isa_of_an_intel_gpu(self):
         for arch, isa in (
@@ -128,7 +126,7 @@ class TestXpuMonokernel(CustomTestCase):
                         torch.xpu, "get_device_properties", return_value=xpu_props(arch)
                     ),
                 ):
-                    self.assertEqual(binding.device_isa(BACKEND), isa)
+                    self.assertEqual(mono.device_isa(backend=BACKEND), isa)
 
     def test_the_xpu_backend_finds_no_isa_without_an_intel_gpu(self):
         # the flag on a CUDA / ROCm host, or on a host with no GPU: no ISA, so the
@@ -139,15 +137,15 @@ class TestXpuMonokernel(CustomTestCase):
                     patch.object(torch.cuda, "is_available", return_value=cuda),
                     patch.object(torch.xpu, "is_available", return_value=xpu),
                 ):
-                    self.assertIsNone(binding.device_isa(BACKEND))
+                    self.assertIsNone(mono.device_isa(backend=BACKEND))
 
     def test_the_device_helpers_need_no_published_config(self):
         # handle_monokernel runs while ServerArgs resolve, before any config namespace
         # is published: its device helpers must not read the runtime context
-        with patch.object(binding, "get_exec", side_effect=ValueError("not published")):
+        with patch.object(mono, "get_exec", side_effect=ValueError("not published")):
             for backend in (None, "amd", "msa", BACKEND):
-                binding._device_module(backend)
-                binding._compute_units(
+                mono._device_module(backend)
+                mono._compute_units(
                     SimpleNamespace(multi_processor_count=1, gpu_subslice_count=1),
                     backend,
                 )
@@ -156,7 +154,7 @@ class TestXpuMonokernel(CustomTestCase):
                 patch.object(torch.xpu, "is_available", return_value=False),
             ):
                 for backend in (None, "amd", "msa", BACKEND):
-                    self.assertIsNone(binding.device_isa(backend))
+                    self.assertIsNone(mono.device_isa(backend=backend))
 
     def test_the_other_backends_read_torch_cuda_even_with_an_xpu_present(self):
         with (
@@ -164,7 +162,7 @@ class TestXpuMonokernel(CustomTestCase):
             patch.object(torch.xpu, "is_available", return_value=True),
         ):
             for other in (None, "amd", "msa"):
-                self.assertIsNone(binding.device_isa(other))
+                self.assertIsNone(mono.device_isa(backend=other))
 
     def test_a_supported_setup_has_no_reasons(self):
         spec, reasons = reasons_for(server_args())
@@ -205,11 +203,11 @@ class TestXpuMonokernel(CustomTestCase):
 
     def test_one_full_forward_replacement_at_a_time(self):
         cfg = server_args(enable_amd_monokernel=True)
-        with patch.object(binding, "resolving_view", return_value=cfg):
+        with patch.object(mono, "resolving_view", return_value=cfg):
             with self.assertRaisesRegex(
                 ValueError, "--enable-amd-monokernel is also set"
             ):
-                binding.handle_monokernel(cfg)
+                mono.handle_monokernel(cfg)
         cfg = server_args(enable_megakernel=True)
         with (
             patch(

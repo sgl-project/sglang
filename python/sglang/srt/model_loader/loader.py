@@ -46,7 +46,7 @@ import torch
 
 from sglang.srt.beam_search.trie_config import TRIE_OUTPUT_HEAD_FILENAME
 from sglang.srt.constants import GIB_BYTES
-from sglang.srt.kernel_plugins.amd.binding import (
+from sglang.srt.kernel_plugins.mono import (
     monokernel_weights_iterator,
 )
 from sglang.srt.live_update.lifecycle import Stage, mark_stage
