@@ -17,6 +17,27 @@ def _find_package_root(package: str) -> Optional[pathlib.Path]:
 
 REGISTERED_DEPENDENCIES: Dict[str, Callable[[], List[str]]] = {}
 
+# The oldest FlashInfer whose headers the JIT kernels compile against. The engine's
+# startup check uses the same value.
+FLASHINFER_MIN_VERSION = "0.7.8"
+
+
+def _check_flashinfer_header_version() -> None:
+    """JIT kernels include the installed FlashInfer's headers whatever the attention
+    backend is, while the startup check only runs for the FlashInfer backends. With
+    an older FlashInfer and another backend the server starts, and the first kernel
+    that needs a changed header fails to compile in the middle of serving. Fail
+    here instead, with the version in the message."""
+    from sglang.srt.utils.common import assert_pkg_version
+
+    assert_pkg_version(
+        "flashinfer_python",
+        FLASHINFER_MIN_VERSION,
+        "SGLang's JIT kernels compile against the installed FlashInfer headers. "
+        "Please reinstall FlashInfer by following the instructions at "
+        "https://docs.flashinfer.ai/installation.html.",
+    )
+
 
 def register_dependency(name: str):
     def decorator(f: Callable[[], List[str]]) -> Callable[[], List[str]]:
@@ -57,6 +78,7 @@ def get_flashinfer_include_paths() -> List[str]:
             "Cannot find flashinfer package. Please install flashinfer to get"
             "the required headers for JIT compilation."
         )
+    _check_flashinfer_header_version()
 
     flashinfer_data = flashinfer_root / "data"
     candidates = [
