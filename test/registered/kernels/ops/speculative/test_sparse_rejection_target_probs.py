@@ -58,6 +58,8 @@ def _dense_target_probs(logits, info):
         ([20] * 8, [0.95] * 8, [1.0] * 8),
         ([20, 64, 128, 2], [0.95, 0.8, 1.0, 0.5], [1.0, 0.7, 1.3, 0.5]),
         ([5, 40], [1.0, 1.0], [0.6, 1.0]),
+        # greedy requests, a top-k of 1, next to sampled ones
+        ([1, 20, 1], [1.0, 0.95, 0.95], [1.0, 1.0, 1.0]),
     ],
 )
 def test_sparse_rejection_target_probs_match_dense(
