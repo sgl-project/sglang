@@ -5,6 +5,13 @@ from typing import Callable, List, Optional, Tuple
 import torch
 import torch.nn as nn
 
+from sglang.kernels.ops.diffusion import (
+    BitExactFusionGate,
+    can_use_modulate_scale_shift_cuda,
+    can_use_residual_gate_add_cuda,
+    modulate_scale_shift_cuda,
+    residual_gate_add,
+)
 from sglang.multimodal_gen.configs.models.dits.sana_wm import SanaWMConfig
 from sglang.multimodal_gen.configs.models.fsdp import (
     is_blocks_or_transformer_blocks,
@@ -38,6 +45,13 @@ from sglang.multimodal_gen.runtime.models.dits.sana_blocks.layers import (
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
+
+# Bit-exact first-sight-verified fast paths for the per-block adaLN modulate
+# (``x * (1 + scale) + shift``) and gated residual (``x + gate * update``).
+_SANA_WM_MODULATE = BitExactFusionGate("SANA-WM fused modulate", per_signature=True)
+_SANA_WM_GATED_RESIDUAL = BitExactFusionGate(
+    "SANA-WM fused gated residual", per_signature=True
+)
 
 
 class SanaWMBlock(nn.Module):
@@ -118,7 +132,29 @@ class SanaWMBlock(nn.Module):
             # Framewise AdaLN: (B, T, 1, C) broadcasts over patches within each frame.
             frames = x.unflatten(1, (shift.shape[1], -1))
             return (frames * (1 + scale) + shift).reshape_as(x)
-        return x * (1 + scale) + shift
+
+        def reference():
+            return x * (1 + scale) + shift
+
+        if (
+            x.dim() == 3
+            and x.is_cuda
+            and x.is_contiguous()
+            and shift.shape == (x.shape[0], 1, x.shape[-1])
+            and scale.shape == shift.shape
+        ):
+            # ``scale``/``shift`` are (B, 1, C) adaLN rows; the bit-exact fused
+            # modulate takes the (B, C) rows and reproduces the eager rounding.
+            scale_rows = scale.squeeze(1).contiguous()
+            shift_rows = shift.squeeze(1).contiguous()
+            if can_use_modulate_scale_shift_cuda(x, scale_rows, shift_rows):
+                return _SANA_WM_MODULATE.run(
+                    lambda: modulate_scale_shift_cuda(x, scale_rows, shift_rows),
+                    reference,
+                    sig=(x.shape[0], x.shape[1], x.shape[-1], x.dtype),
+                    logger=logger,
+                )
+        return reference()
 
     @staticmethod
     def _gated_residual(
@@ -127,7 +163,26 @@ class SanaWMBlock(nn.Module):
         if gate.ndim == 4:
             update = update.unflatten(1, (gate.shape[1], -1))
             return x + (gate * update).reshape_as(x)
-        return x + gate * update
+
+        def reference():
+            return x + gate * update
+
+        if (
+            x.dim() == 3
+            and x.is_cuda
+            and update.is_contiguous()
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and gate.shape == (x.shape[0], 1, x.shape[-1])
+            and x.shape == update.shape
+        ):
+            if can_use_residual_gate_add_cuda(x, update, gate):
+                return _SANA_WM_GATED_RESIDUAL.run(
+                    lambda: residual_gate_add(x, update, gate),
+                    reference,
+                    sig=(x.shape[0], x.shape[1], x.shape[-1], x.dtype),
+                    logger=logger,
+                )
+        return reference()
 
     def forward(
         self,
