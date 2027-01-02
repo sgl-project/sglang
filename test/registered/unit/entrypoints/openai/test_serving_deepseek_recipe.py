@@ -468,6 +468,23 @@ class TestHandlerRequestSemantics(CustomTestCase):
                 )
                 self.assertEqual(logprob.bytes, [0xF0])
 
+    def test_chat_recipe_honors_serial_tool_calls(self):
+        """The token parser limits auto tool calls even without an output grammar."""
+        chat = _serving(self, self.tokenizer)
+        tools = [{"type": "function", "function": {"name": "get_weather"}}]
+        text = _dsml_calls(
+            _invoke("get_weather", city="Paris"), _invoke("get_weather", city="Rome")
+        )
+        for parallel, expected in ((False, ["Paris"]), (True, ["Paris", "Rome"])):
+            with self.subTest(parallel=parallel):
+                _, _, calls = self._parse(
+                    chat, text, tools=tools, parallel_tool_calls=parallel
+                )
+                self.assertEqual(
+                    [json.loads(call.function.arguments)["city"] for call in calls],
+                    expected,
+                )
+
     def test_standalone_tool_parser_honors_unknown_tool_forwarding(self):
         """The standalone parser drops unlisted calls unless forwarding is enabled."""
         from sglang.srt.entrypoints.openai.protocol import Function, Tool
@@ -1167,6 +1184,111 @@ class TestNativeToolLoading(CustomTestCase):
         self.assertEqual(
             [d["stop_reason"] for d in deltas if "stop_reason" in d], ["end_turn"]
         )
+
+    def test_responses_recipe_stream_honors_serial_tool_calls(self):
+        """Filter unloaded calls before reserving the sole visible tool-call slot."""
+        output = _dsml_calls(
+            _invoke("unlisted", city="Berlin"),
+            _invoke("get_weather", city="Paris"),
+            _invoke("get_weather", city="Rome"),
+        )
+        respond, engine, _ = self._responses()
+        engine.chunk_tokens = 1
+        events = respond(
+            output,
+            input="hi",
+            tools=[SEARCH_TOOL, WEATHER_TOOL],
+            parallel_tool_calls=False,
+            stream=True,
+        )
+        (call,) = events[-1]["response"]["output"]
+        self.assertEqual(call["name"], "get_weather")
+        self.assertEqual(json.loads(call["arguments"]), {"city": "Paris"})
+        arguments = "".join(
+            event["delta"]
+            for event in events
+            if event["type"] == "response.function_call_arguments.delta"
+        )
+        self.assertEqual(json.loads(arguments), {"city": "Paris"})
+
+    def test_messages_honors_disable_parallel_tool_use(self):
+        """Messages spells the policy `disable_parallel_tool_use` on `tool_choice`."""
+        output = _dsml_calls(
+            _invoke("search_docs", q="a"), _invoke("search_docs", q="b")
+        )
+        for disabled, queries in ((False, ["a", "b"]), (True, ["a"])):
+            with self.subTest(disabled=disabled):
+                anthropic, engine = self._messages()
+                engine.outputs = [output]
+                request = self._messages_request(
+                    [{"role": "user", "content": "hi"}],
+                    tools=[SEARCH_DOCS_TOOL],
+                    tool_choice={"type": "auto", "disable_parallel_tool_use": disabled},
+                )
+                response = asyncio.run(anthropic.handle_messages(request, None))
+                body = json.loads(response.body)
+                self.assertEqual(
+                    [block["input"]["q"] for block in body["content"]], queries
+                )
+
+    def test_serial_tool_calls_leave_web_calls_to_the_budget(self):
+        """WebToolBudget refuses and reports the extra web calls, so the parser must
+        keep them; the client still gets at most one call."""
+        from unittest.mock import AsyncMock, Mock
+
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        searches = _dsml_calls(
+            _invoke("web_search", query="a"), _invoke("web_search", query="b")
+        )
+        refused = "The server did not run this web tool call."
+
+        respond, engine, serving = self._responses()
+        search = AsyncMock(return_value={"results": []})
+        serving.web_search_backend = Mock(search=search)
+        web = {"tools": [{"type": "web_search"}], "parallel_tool_calls": False}
+        engine.outputs = [searches]
+        response = respond("Done.", input="hi", **web)
+        self.assertEqual(
+            [(item.type, item.status) for item in response.output],
+            [
+                ("web_search_call", "completed"),
+                ("web_search_call", "failed"),
+                ("message", "completed"),
+            ],
+        )
+        self.assertIn(refused, engine.prompts[-1])
+
+        mixed = _dsml_calls(
+            _invoke("get_weather", city="Paris"),
+            _invoke("web_search", query="a"),
+            _invoke("get_weather", city="Rome"),
+        )
+        web["tools"].append(WEATHER_TOOL)
+        response = respond(mixed, input="hi", **web)
+        self.assertEqual(
+            [
+                (
+                    item.type,
+                    item.arguments if item.type == "function_call" else item.status,
+                )
+                for item in response.output
+            ],
+            [("function_call", '{"city": "Paris"}'), ("web_search_call", "failed")],
+        )
+
+        engine.outputs = [searches, "Done."]
+        serving.tokenizer_manager.request_logger = Mock(log_requests=False)
+        request = ChatCompletionRequest(
+            model="dummy",
+            messages=[{"role": "user", "content": "hi"}],
+            web_search_options={},
+            parallel_tool_calls=False,
+        )
+        response = asyncio.run(serving.handle_request(request, None))
+        self.assertEqual(response.choices[0].message.content, "Done.")
+        self.assertIn(refused, engine.prompts[-1])
+        self.assertEqual([call.args[0] for call in search.await_args_list], ["a", "a"])
 
     def test_responses_honors_unknown_tool_forwarding(self):
         """Plain function tools have no native tool state; their names still bound
