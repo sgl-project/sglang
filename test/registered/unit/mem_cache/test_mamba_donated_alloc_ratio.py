@@ -13,6 +13,7 @@ eviction -- which is why the peak, not the decode steady state, sets the floor.
 import unittest
 from array import array
 from contextlib import ExitStack
+from functools import partial
 from types import MethodType, SimpleNamespace
 from unittest.mock import Mock, PropertyMock, patch
 
@@ -955,6 +956,66 @@ class TestHostOnlyParkedCheckpointCopy(CustomTestCase):
         )
         comp._copy_mamba_slot_to_host(params, params.mamba_host_src)
         return params
+
+    def test_host_only_backup_counts_each_completed_mamba_slot_once(self):
+        """A stream-fenced backup contributes to L2 metrics only once it completes."""
+        from prometheus_client import CollectorRegistry, Counter, Histogram
+
+        from sglang.srt.mem_cache.hicache_storage import PoolName
+        from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+            HybridCacheController,
+        )
+        from sglang.srt.mem_cache.l2_transfer import TransferCompletion
+        from sglang.srt.observability.metrics_collector import (
+            RadixCacheMetricsCollector,
+        )
+
+        comp, controller, engine, done, _ = _host_only_component()
+        registry = CollectorRegistry()
+        labels = {"rank": "0"}
+        with patch.multiple(
+            RadixCacheMetricsCollector,
+            _counter_cls=partial(Counter, registry=registry),
+            _histogram_cls=partial(Histogram, registry=registry),
+        ):
+            comp.cache.metrics_collector = RadixCacheMetricsCollector(labels)
+        controller.is_kv_sharded = False
+        controller.mem_pool_host = SimpleNamespace(
+            anchor_entry=SimpleNamespace(
+                name=PoolName.KV, host_pool=SimpleNamespace(size_per_token=16)
+            ),
+            entry_map={
+                PoolName.MAMBA: SimpleNamespace(
+                    host_pool=SimpleNamespace(size_per_token=64)
+                )
+            },
+        )
+        controller._num_tokens_by_pool = MethodType(
+            HybridCacheController._num_tokens_by_pool, controller
+        )
+        controller._transfer_num_bytes = MethodType(
+            HybridCacheController._transfer_num_bytes, controller
+        )
+        ready = False
+        done.query = lambda: ready
+        engine.submit_device_to_host.return_value = TransferCompletion(
+            None, done, False
+        )
+        tokens = "sglang:hicache_backup_tokens_total"
+        volume = "sglang:hicache_backup_bytes_total"
+        self._copy(comp, finished=False, keep_idx=None)
+        comp.cache.writing_check(finish_count=0)
+        self.assertIsNone(registry.get_sample_value(volume, labels))
+        ready = True
+        comp.cache.writing_check(finish_count=0)
+        comp.cache.writing_check(finish_count=0)
+        self.assertEqual(registry.get_sample_value(volume, labels), 64)
+        self.assertEqual(
+            registry.get_sample_value(tokens, dict(labels, pool="mamba")), 1
+        )
+        self.assertIsNone(registry.get_sample_value(tokens, dict(labels, pool="kv")))
+        self._copy(comp, finished=True, keep_idx=None)
+        self.assertEqual(registry.get_sample_value(volume, labels), 128)
 
     def test_only_a_freed_unparked_source_waits_on_the_host(self):
         for finished, keep_idx, host_wait, parked in (
