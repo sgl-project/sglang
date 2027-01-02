@@ -20,6 +20,9 @@ from sglang.srt.mem_cache.embedding_cache_controller import (
     _build_host_device_transfer_plan,
     _build_storage_transfer_buffers,
 )
+from sglang.srt.mem_cache.storage.mooncake_store.mooncake_embedding_store import (
+    MooncakeEmbeddingStore,
+)
 from sglang.srt.multimodal.modality import Modality
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -343,6 +346,47 @@ class TestMooncakeLifecycle(unittest.TestCase):
 
         self.assertNotIn("h", ctrl.entries)
         self.assertEqual(ctrl.vision_pool.allocator.free_pages, 4)
+
+    def test_prefetch_requires_complete_embedding_receipts(self):
+        """A fragmented embedding is usable only after every byte arrives."""
+        sdk = MagicMock()
+        sdk.setup.return_value = 0
+        config = MagicMock(enable_egm_store_pool=False)
+        with (
+            mock.patch.object(
+                MooncakeEmbeddingStore,
+                "_import_mooncake_store",
+                return_value=lambda: sdk,
+            ),
+            mock.patch.object(
+                MooncakeEmbeddingStore, "_load_config", return_value=config
+            ),
+        ):
+            store = MooncakeEmbeddingStore()
+
+        for receipts, ready, free_pages in (
+            ([48, 16], {"x", "y"}, 0),
+            ([32, 16], {"y"}, 2),
+            ([48], set(), 3),
+        ):
+            with self.subTest(receipts=receipts):
+                ctrl = _make_controller(num_pages=5, dim=4, page_size=2)
+                ctrl.prefetch("seed", list("abcde"), [2] * 5, Modality.IMAGE)
+                ctrl._finish_get(
+                    ctrl.ongoing_prefetch["seed"], [False, True, False, True, False]
+                )
+                ctrl.prefetch("req", ["x", "y"], [3, 1], Modality.IMAGE)
+                op = ctrl.ongoing_prefetch["req"]
+                self.assertEqual(op.sizes, [[32, 16], [16]])
+                sdk.batch_get_into_multi_buffers.return_value = receipts
+                result = store.batch_get_into_multi_buffers(op.keys, op.ptrs, op.sizes)
+                ctrl._finish_get(op, result)
+
+                self.assertEqual(
+                    {key for key in op.keys if ctrl.has_local_embedding(key)}, ready
+                )
+                self.assertEqual(ctrl.vision_pool.allocator.free_pages, free_pages)
+                self.assertEqual(op.success, len(ready) == len(op.keys))
 
     def test_insert_batch_pins_and_releases_on_put(self):
         ctrl = _make_controller(num_pages=4, dim=4, page_size=2)

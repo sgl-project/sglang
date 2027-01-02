@@ -63,7 +63,12 @@ class MooncakeEmbeddingStore(MooncakeBaseStore, EmbeddingStore):
     ) -> List[bool]:
         keys = [self.get_key(h) for h in hashes]
         results = self.store.batch_get_into(keys, ptrs, sizes)
-        return [res > 0 for res in results]
+        if len(results) != len(keys):
+            return [False] * len(keys)
+        return [
+            count > 0 and count == size
+            for count, size in zip(results, sizes, strict=True)
+        ]
 
     def batch_put(
         self, hashes: List[str], ptrs: List[int], sizes: List[int]
@@ -100,7 +105,12 @@ class MooncakeEmbeddingStore(MooncakeBaseStore, EmbeddingStore):
     ) -> List[bool]:
         keys = [self.get_key(h) for h in hashes]
         results = self.store.batch_get_into_multi_buffers(keys, ptrs, sizes)
-        return [res > 0 for res in results]
+        if len(results) != len(keys):
+            return [False] * len(keys)
+        return [
+            count > 0 and count == sum(parts)
+            for count, parts in zip(results, sizes, strict=True)
+        ]
 
     def batch_put_from_multi_buffers(
         self,
