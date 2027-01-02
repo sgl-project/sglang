@@ -519,6 +519,7 @@ def build_step_span_name(
     *,
     is_draft_worker: bool = False,
     forward_id: int | None = None,
+    num_forwards: int | None = None,
 ) -> str:
     """Build the profile-trace span name for one forward step.
 
@@ -532,6 +533,11 @@ def build_step_span_name(
     mode, so the mode name alone cannot tell the two models apart).
     When detailed annotations are enabled, ``forward_id`` binds the span to
     the expert-distribution recorder's forward ID for this model runner.
+
+    ``num_forwards`` is for a span that wraps one CUDA graph replay running
+    several model forwards (the multi-step draft decode). It adds ``steps=N``;
+    the detailed aggregates stay those of a single forward, as on the eager path
+    where each of the N forwards emits its own span.
     """
     if detailed_annotations is None:
         detailed_annotations = detailed_annotations_enabled()
@@ -549,6 +555,8 @@ def build_step_span_name(
         base = f"step[{stage} bs={bs} toks={ext_toks}"
     else:
         base = f"step[{stage} bs={bs}"
+    if num_forwards is not None:
+        base = f"{base} steps={num_forwards}"
 
     if detailed_annotations:
         emit_staged_seq_lens()

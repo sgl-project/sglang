@@ -261,6 +261,12 @@ With speculative decoding (EAGLE/MTP) each request contributes multiple query to
 step[TARGET_VERIFY bs=2 g_sq=6 g_sqsq=18 g_sqsk=90 g_sk=30]
 ```
 
+Every forward of the draft model is labeled `DRAFT`. In eager mode each draft-decode forward emits its own span. With CUDA graphs, one graph replay runs all the draft-decode forwards of an iteration, so a single span covers them and carries `steps=N`, the number of forwards it covers. Its aggregates are still those of **one** forward: multiply them by `steps` for the work the span covers. For example, a replay of 3 draft-decode forwards with top-k 1 across 2 requests (`seq_lens=[10, 20]`):
+
+```text
+step[DRAFT bs=2 steps=3 g_sq=2 g_sqsq=2 g_sqsk=30 g_sk=30]
+```
+
 ```bash Command
 # Profile 10 steps with detailed annotations enabled
 curl -X POST http://127.0.0.1:30000/start_profile \
@@ -274,7 +280,7 @@ curl -X POST http://127.0.0.1:30000/start_profile \
   }'
 ```
 
-The annotations only appear when profiling is active with `detailed_annotations` enabled, so they add no overhead on the normal serving path. The behavior is identical in eager and CUDA graph modes. When viewing the trace (see [View traces](#view-traces)), the augmented `step[...]` markers appear on the GPU stream alongside the kernels for each step.
+The annotations only appear when profiling is active with `detailed_annotations` enabled, so they add no overhead on the normal serving path. Apart from the `steps=N` draft-decode span above, the behavior is identical in eager and CUDA graph modes. When viewing the trace (see [View traces](#view-traces)), the augmented `step[...]` markers appear on the GPU stream alongside the kernels for each step.
 
 #### Using `/stop_profile` endpoint
 
