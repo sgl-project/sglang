@@ -3,7 +3,9 @@ import unittest
 
 from sglang.srt.entrypoints.openai.protocol import Function, Tool
 from sglang.srt.function_call.dots_detector import DotsToolDetector
+from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
@@ -19,7 +21,39 @@ def _tool(name: str, properties: dict) -> Tool:
     )
 
 
-class TestDotsToolDetector(unittest.TestCase):
+class TestDotsToolDetector(CustomTestCase):
+    def test_non_stream_string_null_and_invalid_boolean_stay_literal(self):
+        """String text stays literal; only nullable schemas decode a null value."""
+        tools = [
+            _tool(
+                "search",
+                {
+                    "query": {"type": "string"},
+                    "note": {"type": ["string", "null"]},
+                    "limit": {"type": "integer"},
+                    "flag": {"type": "boolean"},
+                },
+            )
+        ]
+        parser = FunctionCallParser(tools, "dots")
+        text = (
+            "<dots_function_call>"
+            '<invoke name="search">'
+            '<parameter name="query">null</parameter>'
+            '<parameter name="note">null</parameter>'
+            '<parameter name="limit">5</parameter>'
+            '<parameter name="flag">yes</parameter>'
+            "</invoke>"
+            "</dots_function_call>"
+        )
+
+        _, calls = parser.parse_non_stream(text)
+
+        self.assertEqual(
+            json.loads(calls[0].parameters),
+            {"query": "null", "note": None, "limit": 5, "flag": "yes"},
+        )
+
     def test_streaming_buffers_partial_marker_and_emits_all_complete_calls(self):
         tools = [_tool("search", {"query": {"type": "string"}})]
         detector = DotsToolDetector()
