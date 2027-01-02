@@ -778,7 +778,6 @@ class OpenAIServingTranscription(OpenAIServingBase):
                         )
                         yield f"data: {chunk_resp.model_dump_json()}\n\n"
 
-            # Send final stop
             chunk_resp = TranscriptionStreamResponse(
                 id=request_id,
                 created=created_time,
@@ -786,7 +785,7 @@ class OpenAIServingTranscription(OpenAIServingBase):
                 choices=[
                     TranscriptionStreamChoice(
                         delta=DeltaMessage(),
-                        finish_reason="stop",
+                        finish_reason=state.finish_reason or "stop",
                     )
                 ],
             )
