@@ -172,7 +172,7 @@ pub(super) fn submitted(
     )
 }
 
-/// A submitted chat choice (the tuple `chat_event_stream` consumes).
+/// A submitted chat choice (the tuple `chat_chunk_stream` consumes).
 pub(super) fn chat_submitted(
     index: usize,
     rid: &str,
