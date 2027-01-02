@@ -636,6 +636,7 @@ class SchedulerBatchResultProcessor:
                     if (x := self.kv_weight_version_tracker) is not None:
                         x.fill_req_prefill_weight_versions(req)
 
+                    prefill_grammar_advanced = False
                     if discard_finish_reason is not None:
                         req.request_finish(discard_finish_reason)
                         req.update_finish_state(0)
@@ -656,6 +657,14 @@ class SchedulerBatchResultProcessor:
                         req.output_ids.append(next_token_id)
 
                         self._maybe_update_reasoning_tokens(req, next_token_id)
+
+                        if (
+                            req.grammar is not None
+                            and result.output_ids is None
+                            and not batch.is_prefill_only
+                        ):
+                            self._accept_grammar_tokens(req, next_token_id)
+                            prefill_grammar_advanced = True
 
                         req.update_finish_state()
                     # A mixed spec tail committed its pending bonus token; advance
@@ -724,9 +733,11 @@ class SchedulerBatchResultProcessor:
                         self._apply_prefill_grammar(
                             req=req,
                             next_token_id=next_token_id,
-                            # The sampling barrier may have advanced the FSM over
-                            # this token; a prefill-only batch sampled no token.
-                            advance=result.output_ids is None
+                            # The sampling barrier (or the prefill path above)
+                            # may have advanced the FSM over this token; a
+                            # prefill-only batch sampled no token.
+                            advance=not prefill_grammar_advanced
+                            and result.output_ids is None
                             and not batch.is_prefill_only,
                         )
 

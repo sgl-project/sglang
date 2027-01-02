@@ -59,6 +59,8 @@ def fill_token_bitmask_batched(
         return
     matchers = [(e.grammar.ll_matcher, e.row) for e in entries]
     fill_next_token_bitmask_par(_get_or_init_mask_executor(), matchers, vocab_mask)
+    for entry in entries:
+        entry.grammar._mark_if_error()
 
 
 def _normalize_eos_token_ids(
@@ -94,10 +96,19 @@ class GuidanceGrammar(BaseGrammarObject):
         serialized_grammar: str,
         *,
         ll_matcher: Optional[LLMatcher] = None,
+        _lexer_poisoned: Optional[List[bool]] = None,
+        _has_advanced: bool = False,
     ):
         super().__init__()
         self.llguidance_tokenizer = llguidance_tokenizer
         self.serialized_grammar = serialized_grammar
+        # Matchers cloned via deep_copy() share the underlying Rust lexer. Track
+        # errors across the shared-lexer family so pristine cached templates
+        # rebuild a fresh matcher instead of handing out a poisoned lexer.
+        self._lexer_poisoned = (
+            _lexer_poisoned if _lexer_poisoned is not None else [False]
+        )
+        self._has_advanced = _has_advanced
 
         # A request copy reuses the cached template's compiled matcher.
         self.ll_matcher = (
@@ -118,14 +129,19 @@ class GuidanceGrammar(BaseGrammarObject):
     def accept_token(self, token: int):
         if self.finished:
             return
+        self._check_err()
         if self.ll_matcher.is_stopped() and token in self.eos_tokens:
             self.finished = True
             self._eos_in_matcher = False
+            self._has_advanced = True
             return
         # consume_token leaves the matcher in a sticky error state on reject;
         # check first so a rejected token raises with the state untouched.
-        if not self._is_allowed(token):
+        allowed = self._is_allowed(token)
+        self._check_err()
+        if not allowed:
             raise ValueError(f"Tokens not accepted: {token}")
+        self._has_advanced = True
         self.ll_matcher.consume_token(token)
         self._check_err()
         if token in self.eos_tokens and self.ll_matcher.is_stopped():
@@ -147,7 +163,12 @@ class GuidanceGrammar(BaseGrammarObject):
     def try_accept_tokens(self, tokens: List[int]) -> bool:
         # consume_token on a rejected token leaves the matcher in its error state,
         # so validate the whole sequence before consuming any of it.
-        if self.finished or self.ll_matcher.validate_tokens(tokens) != len(tokens):
+        if self.finished or self._mark_if_error():
+            return False
+        if (
+            self.ll_matcher.validate_tokens(tokens) != len(tokens)
+            or self._mark_if_error()
+        ):
             return False
         for token in tokens:
             self.accept_token(token)
@@ -170,7 +191,7 @@ class GuidanceGrammar(BaseGrammarObject):
 
     def fill_vocab_mask(self, vocab_mask: torch.Tensor, idx: int) -> None:
         fill_next_token_bitmask(self.ll_matcher, vocab_mask, idx)
-        self._check_err()
+        self._mark_if_error()
 
     @staticmethod
     def fill_vocab_mask_batched(
@@ -208,17 +229,41 @@ class GuidanceGrammar(BaseGrammarObject):
         else:
             apply_token_bitmask_inplace(logits, vocab_mask)
 
+    def _rebuild_matcher(self) -> None:
+        self.ll_matcher = LLMatcher(
+            self.llguidance_tokenizer,
+            self.serialized_grammar,
+            log_level=_LLGUIDANCE_LOG_LEVEL,
+        )
+        self._lexer_poisoned = [False]
+        self._check_err()
+
     def copy(self):
         # Cache templates are pristine, so cloning their matcher creates a fresh
-        # request grammar without recompiling the serialized grammar.
+        # request grammar without recompiling the serialized grammar. Because
+        # deep_copy() shares the underlying lexer across clones, rebuild a fresh
+        # matcher on a pristine template if any clone hit an error so later
+        # requests do not inherit a poisoned lexer.
+        if not self._has_advanced and (
+            self._lexer_poisoned[0] or self.ll_matcher.is_error()
+        ):
+            self._rebuild_matcher()
         return GuidanceGrammar(
             llguidance_tokenizer=self.llguidance_tokenizer,
             serialized_grammar=self.serialized_grammar,
             ll_matcher=self.ll_matcher.deep_copy(),
+            _lexer_poisoned=self._lexer_poisoned,
+            _has_advanced=self._has_advanced,
         )
 
-    def _check_err(self) -> None:
+    def _mark_if_error(self) -> bool:
         if self.ll_matcher.is_error():
+            self._lexer_poisoned[0] = True
+            return True
+        return False
+
+    def _check_err(self) -> None:
+        if self._mark_if_error():
             raise ValueError(self.ll_matcher.get_error())
 
 
