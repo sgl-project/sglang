@@ -119,7 +119,7 @@ class CpuSRTPlatform(CpuDeviceMixin, SRTPlatform):
     capabilities = PlatformCapabilities(
         graph_capture=True,
         supported_speculative_algorithms=frozenset(
-            {"EAGLE", "EAGLE3", "STANDALONE", "FROZEN_KV_MTP", "NGRAM"}
+            {"EAGLE", "EAGLE3", "STANDALONE", "FROZEN_KV_MTP", "NGRAM", "DFLASH"}
         ),
     )
 
