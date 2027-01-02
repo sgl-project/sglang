@@ -556,6 +556,7 @@ def _setup(monkeypatch, page_size, committed, query_lens, mapping, device="cpu")
         batch_size=batch_size,
         forward_mode=ForwardMode.TARGET_VERIFY,
         spec_info=None,
+        _attn_output=None,
     )
     monkeypatch.setattr(flash, "is_cp_active", lambda _batch: False)
     return SimpleNamespace(

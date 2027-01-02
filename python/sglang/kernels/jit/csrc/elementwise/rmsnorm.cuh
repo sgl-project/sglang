@@ -90,6 +90,8 @@ struct RMSNormParams {
 // before `griddepcontrol.wait`, and rows spanning several warps reduce through shared memory with one
 // barrier. Rows past `num_tokens` (the last packed CTA's surplus) load zeros, store nothing and still
 // join the barrier.
+// With `kPDLTriggerAtStart` the dependent kernel launched with PDL may start when this one starts, its prologue
+// overlapping this kernel and its predecessor; it must not read this kernel's outputs before its own wait.
 template <
     typename Tile,
     RMSNormMode kMode,
@@ -97,7 +99,8 @@ template <
     bool kUsePDL,
     bool kAddend,
     bool kMxfp8G32 = false,
-    bool kSkipBf16Out = false>
+    bool kSkipBf16Out = false,
+    bool kPDLTriggerAtStart = false>
 __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNormParams __grid_constant__ params) {
   using namespace device;
   using T = typename Tile::T;
@@ -132,6 +135,10 @@ __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNor
   const bool valid = Tile::kRowsPerCTA == 1 || row < params.num_tokens;
 
   __shared__ float s_partial[Tile::kRowsPerCTA][kWarpsPerRow];
+
+  if constexpr (kPDLTriggerAtStart) {
+    PDLTriggerSecondary<kUsePDL>();
+  }
 
   vec_t weight[kVecsPerThread];
 #pragma unroll
@@ -353,12 +360,15 @@ __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNor
 #endif
   }
 
-  PDLTriggerSecondary<kUsePDL>();
+  if constexpr (!kPDLTriggerAtStart) {
+    PDLTriggerSecondary<kUsePDL>();
+  }
 }
 
 // `kVecBytes`, `kThreadsPerRow` and `kRowsPerCTA` are the schedule chosen in Python
 // (`sglang.kernels.ops.layernorm.norm`), one JIT module per schedule. The fused modes rewrite
 // `input` in place and ignore `output`; `scale` is the fp32 device scalar of the quant modes.
+// Python passes `kPDLTriggerAtStart` only when set, so the default keeps its module name.
 template <
     typename T,
     int64_t kDim,
@@ -370,7 +380,8 @@ template <
     uint32_t kRowsPerCTA,
     bool kAddend = false,
     bool kMxfp8G32 = false,
-    bool kSkipBf16Out = false>
+    bool kSkipBf16Out = false,
+    bool kPDLTriggerAtStart = false>
 struct RMSNormKernel {
   static constexpr bool kFusedAdd = (kMode == RMSNormMode::FUSED_ADD || kMode == RMSNormMode::FUSED_ADD_QUANT);
   static constexpr bool kQuant = (kMode == RMSNormMode::QUANT || kMode == RMSNormMode::FUSED_ADD_QUANT);
@@ -380,7 +391,7 @@ struct RMSNormKernel {
   static_assert(kVecBytes <= device::kMaxVecBytes, "vector width exceeds this arch");
   using Tile = RMSNormTile<T, kDim, kVecBytes, kThreadsPerRow, kRowsPerCTA>;
   static constexpr auto kernel =
-      rmsnorm_kernel<Tile, kMode, kCastXBeforeOutMul, kUsePDL, kAddend, kMxfp8G32, kSkipBf16Out>;
+      rmsnorm_kernel<Tile, kMode, kCastXBeforeOutMul, kUsePDL, kAddend, kMxfp8G32, kSkipBf16Out, kPDLTriggerAtStart>;
 
   static void
   run(const tvm::ffi::TensorView input,

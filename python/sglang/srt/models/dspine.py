@@ -50,7 +50,13 @@ class DSpineSelector(CandidateSelector):
         self._draft_ref = weakref.ref(model)
 
     def build_lattice(
-        self, *, candidate_ids, unary_logits, hidden_states, anchor_token_ids
+        self,
+        *,
+        candidate_ids,
+        unary_logits,
+        hidden_states,
+        anchor_token_ids,
+        projected_hidden=None,
     ):
         model = self._draft_ref()
         if model is None or model.last_write_stash is None:

@@ -624,7 +624,12 @@ class RMSNorm(BaseFusedOp):
         residual: Optional[torch.Tensor] = None,
         post_residual_addition: Optional[torch.Tensor] = None,
         quant_linear: Optional[nn.Module] = None,
+        *,
+        pdl_trigger_at_start: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        """``pdl_trigger_at_start``: the JIT RMSNorm lets the kernel launched next with PDL
+        start when the norm starts (``kernels.ops.layernorm.norm.rmsnorm``); the non-JIT
+        paths and the other backends ignore it."""
         if quant_linear is None:
             quant_linear = self._quant_linear
         if x.numel() == 0:
@@ -703,6 +708,7 @@ class RMSNorm(BaseFusedOp):
                     out,
                     self.variance_epsilon,
                     cast_x_before_out_mul=True,
+                    pdl_trigger_at_start=pdl_trigger_at_start,
                 )
             else:
                 out = self.forward_native(x, None, None)
@@ -726,6 +732,7 @@ class RMSNorm(BaseFusedOp):
                         self.weight.data,
                         self.variance_epsilon,
                         cast_x_before_out_mul=self.cast_x_before_out_mul,
+                        pdl_trigger_at_start=pdl_trigger_at_start,
                     )
                     result = x, residual
                 else:
@@ -743,7 +750,11 @@ class RMSNorm(BaseFusedOp):
                     and x.dtype == self.weight.dtype
                 ):
                     _jit_fused_add_rmsnorm(
-                        x, residual, self.weight.data, self.variance_epsilon
+                        x,
+                        residual,
+                        self.weight.data,
+                        self.variance_epsilon,
+                        pdl_trigger_at_start=pdl_trigger_at_start,
                     )
                 else:
                     fused_add_rmsnorm(
@@ -756,7 +767,13 @@ class RMSNorm(BaseFusedOp):
             and x.dtype == self.weight.dtype
         ):
             result = torch.empty_like(x)
-            _jit_rmsnorm(x, self.weight.data, result, self.variance_epsilon)
+            _jit_rmsnorm(
+                x,
+                self.weight.data,
+                result,
+                self.variance_epsilon,
+                pdl_trigger_at_start=pdl_trigger_at_start,
+            )
         else:
             result = rmsnorm(x, self.weight.data, self.variance_epsilon)
 
@@ -774,6 +791,8 @@ class RMSNorm(BaseFusedOp):
         residual: Optional[torch.Tensor] = None,
         post_residual_addition: Optional[torch.Tensor] = None,
         quant_linear: Optional[nn.Module] = None,
+        *,
+        pdl_trigger_at_start: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         if residual is not None:
             if post_residual_addition is not None:
@@ -790,6 +809,8 @@ class RMSNorm(BaseFusedOp):
         residual: Optional[torch.Tensor] = None,
         post_residual_addition: Optional[torch.Tensor] = None,
         quant_linear: Optional[nn.Module] = None,
+        *,
+        pdl_trigger_at_start: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         # TODO: Add and validate deterministic RMSNorm support on MLU.
         if (
@@ -859,6 +880,8 @@ class RMSNorm(BaseFusedOp):
         residual: Optional[torch.Tensor] = None,
         post_residual_addition: Optional[torch.Tensor] = None,
         quant_linear: Optional[nn.Module] = None,
+        *,
+        pdl_trigger_at_start: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         # Fix dsv4 dp attenton issue
         # the symptom is torch.AcceleratorError: HIP error: invalid configuration argument
@@ -972,6 +995,8 @@ class RMSNorm(BaseFusedOp):
         residual: Optional[torch.Tensor] = None,
         post_residual_addition: Optional[torch.Tensor] = None,
         quant_linear: Optional[nn.Module] = None,
+        *,
+        pdl_trigger_at_start: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         # Fallback to native implementation if vllm is not available
         if not _has_vllm_rms_norm:
@@ -1018,6 +1043,8 @@ class RMSNorm(BaseFusedOp):
         residual: Optional[torch.Tensor] = None,
         post_residual_addition: Optional[torch.Tensor] = None,
         quant_linear: Optional[nn.Module] = None,
+        *,
+        pdl_trigger_at_start: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         if check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE):
             return self.forward_native(x, residual, post_residual_addition)
@@ -1042,6 +1069,8 @@ class RMSNorm(BaseFusedOp):
         residual: Optional[torch.Tensor] = None,
         post_residual_addition: Optional[torch.Tensor] = None,
         quant_linear: Optional[nn.Module] = None,
+        *,
+        pdl_trigger_at_start: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         if not x.is_contiguous():
             x = x.contiguous()
@@ -1093,6 +1122,8 @@ class RMSNorm(BaseFusedOp):
         residual: Optional[torch.Tensor] = None,
         post_residual_addition: Optional[torch.Tensor] = None,
         quant_linear: Optional[nn.Module] = None,
+        *,
+        pdl_trigger_at_start: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         if _is_cpu_amx_available:
             if residual is not None:
@@ -1114,6 +1145,8 @@ class RMSNorm(BaseFusedOp):
         residual: Optional[torch.Tensor] = None,
         post_residual_addition: Optional[torch.Tensor] = None,
         quant_linear: Optional[nn.Module] = None,
+        *,
+        pdl_trigger_at_start: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         if self.variance_size_override is not None:
             return self.forward_native(x, residual, post_residual_addition)

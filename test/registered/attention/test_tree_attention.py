@@ -173,6 +173,7 @@ class TestTreeAttention(CustomTestCase):
             batch_size=batch,
             spec_algorithm=SpeculativeAlgorithm.EAGLE3,
             spec_info=SimpleNamespace(max_tree_depth=depth),
+            _attn_output=None,
         )
 
         def run():
