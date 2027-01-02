@@ -18,6 +18,8 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=30, stage="nightly", runner_config="1-gpu-large")
+# Under 128 KiB of shared memory per SM, unlike the large runner.
+register_cuda_ci(est_time=30, stage="nightly", runner_config="1-gpu-small")
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -51,6 +53,42 @@ def test_qsa_topk_ragged_ties_and_graph(topk: int) -> None:
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = qsa_fast_topk(logits, starts, ends, topk)
+    graph.replay()
+    torch.testing.assert_close(captured, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("fill", ["equal", "signed_zeros", "two_levels", "-inf"])
+@pytest.mark.parametrize("topk", [512, 2048])
+def test_qsa_topk_more_ties_than_the_tie_buffer(topk: int, fill: str) -> None:
+    """More equal scores at the cut than the kernel stages at once (2048): the
+    smaller columns still win, in ascending order, eagerly and under replay."""
+    torch.manual_seed(0)
+    rows, width, length = 4, 16384, 16000
+    logits = torch.zeros(rows, width, device="cuda")
+    if fill == "signed_zeros":
+        logits[:, 1::3] = -0.0
+    elif fill == "two_levels":
+        logits[:, ::97] = 1.0
+    elif fill == "-inf":
+        logits.fill_(-float("inf"))
+        logits[:, ::97] = 1.0
+    starts = torch.arange(rows, dtype=torch.int32, device="cuda") * 37
+    # A stable CPU sort compares -0.0 and +0.0 as equal, as the kernel does.
+    host = logits.cpu()
+    expected = torch.stack(
+        [
+            torch.argsort(
+                host[row, row * 37 : row * 37 + length], descending=True, stable=True
+            )[:topk]
+            for row in range(rows)
+        ]
+    )
+    expected = expected.sort(dim=1).values.to(device="cuda", dtype=torch.int32)
+    actual = qsa_fast_topk(logits, starts, starts + length, topk)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = qsa_fast_topk(logits, starts, starts + length, topk)
     graph.replay()
     torch.testing.assert_close(captured, expected, rtol=0, atol=0)
 

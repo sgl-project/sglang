@@ -8,9 +8,8 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import topk_unfused_v2
-from sglang.srt.utils import is_cuda, is_hip, is_npu
+from sglang.srt.utils import is_cuda, is_npu
 
 _is_npu = is_npu()
 _is_cuda = is_cuda()
@@ -49,20 +48,9 @@ def qsa_fast_topk(
         return fast_topk(logits, lengths, topk, starts)
 
     if logits.is_cuda:
-        if is_batch_invariant_mode_enabled() and not is_hip():
-            from flashinfer import TopKTieBreak, top_k_ragged_transform
-
-            return top_k_ragged_transform(
-                logits,
-                torch.zeros_like(starts),
-                lengths,
-                topk,
-                deterministic=True,
-                tie_break=TopKTieBreak.SMALL,
-                dsa_graph_safe=True,
-                row_starts=starts,
-            )
         # ROCm's AOT fast_topk_v2 only supports k=2048.
+        # In batch-invariant mode v2 breaks ties by index and returns sorted indices;
+        # unlike FlashInfer's deterministic top-k it needs no 128 KiB of shared memory.
         if _is_cuda or topk == 512:
             return topk_unfused_v2(logits, lengths, topk, row_starts=starts)
 
