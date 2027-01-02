@@ -132,9 +132,9 @@ def run_phase(
         "total_tokens": total_tokens,
         "spec_tokens": spec_tokens,
         "total_verify": total_verify,
-        "elapsed_s": round(elapsed, 2),
+        "elapsed_s": elapsed,
         "throughput_tok_s": round(throughput, 2),
-        "avg_latency_s": round(avg_latency, 3),
+        "avg_latency_s": avg_latency,
         "avg_accept_length": round(avg_accept_len, 3),
     }
 
