@@ -268,6 +268,7 @@ class TestBoundaryIntegrations(unittest.TestCase):
                     self_attn=Module(qkv_proj=linear),
                     mlp=Module(gate_up_proj=linear),
                     _decode_quant_formats=None,
+                    trim_prefill_mlp=False,
                 )
                 layer._quant_formats = partial(
                     qwen3.Qwen3DecoderLayer._quant_formats, layer
