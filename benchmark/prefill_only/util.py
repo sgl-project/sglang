@@ -753,9 +753,6 @@ async def run_generic_benchmark(
     results_queue = asyncio.Queue()
     tasks = []
 
-    # Track timing for sending requests
-    send_start_time = asyncio.get_running_loop().time()
-
     # HTTP implementation
     async with aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=300)
@@ -768,6 +765,8 @@ async def run_generic_benchmark(
                 session=session,
                 admin_api_key=config.admin_api_key,
             )
+
+        send_start_time = asyncio.get_running_loop().time()
 
         # Add progress bar for sending requests
         with tqdm(
@@ -812,6 +811,9 @@ async def run_generic_benchmark(
                 completed_tasks.append(task)
                 completion_pbar.update(1)
 
+        completion_end_time = asyncio.get_running_loop().time()
+        total_duration = completion_end_time - send_start_time
+
         # Send STOP_PROFILE if profiling is enabled
         if config.profile:
             await send_profile_request(
@@ -820,9 +822,6 @@ async def run_generic_benchmark(
                 session=session,
                 admin_api_key=config.admin_api_key,
             )
-
-    completion_end_time = asyncio.get_running_loop().time()
-    total_duration = completion_end_time - send_start_time
 
     return await process_results(
         results_queue,
