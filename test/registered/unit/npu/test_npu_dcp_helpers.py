@@ -70,6 +70,7 @@ class TestForwardMlaAttentionNpu(CustomTestCase):
 
     def test_dcp_dsa_merges_with_lse_ag(self):
         module = self._module((torch.zeros(2, 4, 4), "lse"))
+        q_nope_out = torch.zeros(2, 4, 4, dtype=torch.bfloat16)
         backend = SimpleNamespace(
             uses_dcp_partial_attention=MagicMock(return_value=True),
             dcp_size=2,
@@ -84,9 +85,11 @@ class TestForwardMlaAttentionNpu(CustomTestCase):
             ),
         ):
             out = dcp_mod.forward_mla_attention_npu(
-                module, backend, object(), "q", "k", "qr", "kr"
+                module, backend, object(), q_nope_out, "k", "qr", "kr"
             )
         self.assertEqual(out.shape, (2, 2, 4))
+        # The merged FP32 partials return to the query dtype.
+        self.assertEqual(out.dtype, q_nope_out.dtype)
         merge.assert_called_once()
 
     def test_dcp_dense_uses_a2a_reduce(self):

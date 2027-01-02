@@ -94,6 +94,7 @@ def forward_dcp_sparse_attention(
             sparse_mode=0,
             attention_mode=2,
             return_softmax_lse=True,
+            return_fp32_out=q_nope.dtype == k_nope.dtype == torch.bfloat16,
             **kwargs,
         )
     else:

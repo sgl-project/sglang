@@ -135,11 +135,30 @@ def forward_mla_attention_npu(
                 if weights is not None:
                     from sgl_kernel_npu.operators.matmul import batch_matmul_transpose
 
-                    # Per-head V projection commutes with the LSE-weighted merge.
-                    attn_output = batch_matmul_transpose(
-                        attn_output, weights, impl="torch_npu"
-                    )
-            return cp_lse_ag_out_rs_mla_npu(attn_output, lse, group)
+                    if (
+                        attn_output.dtype == torch.float32
+                        and weights.dtype != torch.float32
+                    ):
+                        # DCP requests FP32 local sparse-attention outputs
+                        # (return_fp32_out); project them with FP32 weights so
+                        # this path does not round the partials back to BF16
+                        # before the merge.
+                        weights = module._dcp_v_weights_fp32
+                        if weights is None and not is_device_stream_capturing(
+                            attn_output.device
+                        ):
+                            weights = module._dcp_v_weights_fp32 = (
+                                module._dcp_v_weights.float()
+                            )
+                    if weights is not None:
+                        # Per-head V projection commutes with the LSE-weighted merge.
+                        attn_output = batch_matmul_transpose(
+                            attn_output, weights, impl="torch_npu"
+                        )
+            attn_output = cp_lse_ag_out_rs_mla_npu(attn_output, lse, group)
+            # The LSE merge keeps the local FP32 precision. Return the query
+            # dtype for the model's V projection and output projection.
+            return attn_output.to(q_nope_out.dtype)
         else:
             attn_output = dcp_a2a_lse_reduce(
                 attn_output,
