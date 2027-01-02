@@ -33,6 +33,10 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
 from sglang.kernels.ops.mamba.gdp import prepare_gdp, seed_gdp_verify
 from sglang.srt.configs.mistral_large_5 import is_mistral_large_5_text_config
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
+from sglang.srt.layers.attention.linear.kernels.gdp_triton import (
+    gdp_decode_triton,
+    gdp_verify_triton,
+)
 from sglang.srt.layers.attention.linear.utils import (
     build_verify_intermediate_state_indices,
     select_verify_intermediate_state_indices,
@@ -266,16 +270,16 @@ def gdp_verify_flashinfer(
 
 
 def _gdp_prefill_backend(device: torch.device) -> str:
-    """FlashInfer's GDP prefill engine for this GPU: cuDNN on SM100-family
-    parts, Cake on SM90; the Cake decode kernel covers both."""
+    """Select the GDP kernel backend for this GPU: FlashInfer cuDNN on SM100,
+    FlashInfer Cake on SM90, and Triton elsewhere (SM80/SM89/SM120, ROCm)."""
+    if torch.version.hip is not None:
+        return "triton"
     major, _ = torch.cuda.get_device_capability(device)
     if major == 10:
         return "cudnn"
     if major == 9:
         return "cake"
-    raise NotImplementedError(
-        f"Nemotron Shortcut GDP needs an SM90 or SM100-family GPU, got SM{major}x."
-    )
+    return "triton"
 
 
 class GDPTrackPlan(msgspec.Struct, frozen=True):
@@ -379,6 +383,7 @@ class GDPAttnBackend(MambaAttnBackendBase):
         self.num_householder = text_config.gdp_num_householder
         self.conv_states_shape = self.state_pool.mamba_cache.conv[0].shape
         self.prefill_backend = _gdp_prefill_backend(torch.device(self.device))
+        self._use_triton = self.prefill_backend == "triton"
         self.fused_gdp = (
             is_mistral_large_5_text_config(text_config)
             and text_config.gdp_conv_kernel == 4
@@ -477,7 +482,8 @@ class GDPAttnBackend(MambaAttnBackendBase):
                 conv_state_indices=cache_indices,
             )
             query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
-        out = gdp_decode_flashinfer(
+        decode_fn = gdp_decode_triton if self._use_triton else gdp_decode_flashinfer
+        out = decode_fn(
             layer=layer,
             query=query,
             key=key,
@@ -607,6 +613,20 @@ class GDPAttnBackend(MambaAttnBackendBase):
             )
             mixed = mixed.transpose(1, 2).reshape(mixed_qkv.shape[0], -1)
             query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
+        if self._use_triton:
+            return gdp_verify_triton(
+                layer=layer,
+                query=query,
+                key=key,
+                value=value,
+                a=a,
+                b=b,
+                ssm_states=layer_cache.temporal,
+                cache_indices=cache_indices,
+                scratch=layer_cache.intermediate_ssm,
+                scratch_rows=scratch_rows,
+                num_draft_tokens=num_draft_tokens,
+            )
         return gdp_verify_flashinfer(
             layer=layer,
             query=query,
