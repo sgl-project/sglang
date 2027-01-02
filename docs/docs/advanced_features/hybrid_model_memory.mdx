@@ -25,6 +25,14 @@ max_running_requests is capped to 85 by the mamba state cache (max_mamba_cache_s
 
 A running request holds several state slots: 5 with the default `extra_buffer` strategy and the overlap scheduler, 4 with `--mamba-radix-cache-strategy extra_buffer_lazy`, plus speculative draft states. The last line appears when the state pool, not the KV pool, limits concurrency.
 
+Run this command to check the limits per worker on the Python server.
+
+```bash
+curl -s http://localhost:30000/server_info | jq '.internal_states[] | {effective_max_running_requests_per_dp, mamba_capacity}'
+```
+
+For the fixed state pool above, `mamba_capacity` reports a budget of 429 `state_slots`, 5 `slots_per_request` and a `max_running_requests` ceiling of 85. The worker's `effective_max_running_requests_per_dp` can be lower if the requested limit or KV capacity is smaller. The top-level `max_running_requests` remains the configured value.
+
 ## Two ways to run out
 
 - **Concurrency-bound** (many short requests): the state pool fills first and caps `max_running_requests` while KV is idle. Raise the ratio or pin a larger `--max-mamba-cache-size`.
