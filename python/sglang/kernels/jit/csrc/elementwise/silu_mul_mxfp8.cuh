@@ -2,11 +2,13 @@
 #include <sgl_kernel/utils.h>
 
 #include <sgl_kernel/activation.cuh>
+#include <sgl_kernel/math.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
 #include <sgl_kernel/warp.cuh>
 
+#include <sgl_kernel/quantization/fp8.cuh>
 #include <sgl_kernel/quantization/mxfp8.cuh>
 
 #include <dlpack/dlpack.h>
@@ -20,6 +22,100 @@ namespace device::silu_mul_mxfp8 {
 
 using device::mxfp8::swizzle_128x4_offset;
 using device::mxfp8::ue8m0_scale_from_amax;
+
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+struct V16Params {
+  const bf16_t* __restrict__ x;
+  fp8_e4m3_t* __restrict__ q;
+  uint32_t* __restrict__ scales_u32;
+  uint32_t rows;
+  uint32_t hidden;
+  uint64_t row_stride;
+  uint32_t col_blocks;
+  device::math::fast_mod_div_u32_t vecs_per_row;
+  uint64_t total_vecs;
+};
+
+// Blackwell 256-bit persistent path: each thread loads 16 contiguous bf16 gate & up elements
+// (two 32 B LDG.256), reuses gate registers in place for the bf16-rounded product, reduces
+// amax across 2 adjacent threads per 32-element MXFP8 group, stores 16 contiguous fp8 outputs
+// (16 B STG.128), and packs 4 UE8M0 scale bytes across 8 lanes into one coalesced uint32 store.
+template <bool kUsePDL, uint32_t kBlockThreads>
+__global__ void __launch_bounds__(kBlockThreads) silu_mul_mxfp8_v16_kernel(const __grid_constant__ V16Params p) {
+  using InVec = AlignedVector<bf16x2_t, 8>;
+  using OutVec = AlignedVector<fp8x2_e4m3_t, 8>;
+
+  PDLWaitPrimary<kUsePDL>();
+  const uint32_t base_lane = (threadIdx.x & 31u) & ~7u;
+  const bf16_t* x_ptr = assume_global(p.x);
+  fp8_e4m3_t* q_ptr = assume_global(p.q);
+  const uint32_t vpr = p.hidden >> 4;
+  const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+  const uint64_t total_aligned = ((p.total_vecs + kBlockThreads - 1ull) / kBlockThreads) * kBlockThreads;
+
+  for (uint64_t vid = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x; vid < total_aligned;
+       vid += stride) {
+    const bool active = vid < p.total_vecs;
+    uint32_t row = 0u;
+    uint32_t v_in_row = 0u;
+    InVec gate;
+    bf16x2_t amax2{};
+    if (active) {
+      const uint32_t vid32 = static_cast<uint32_t>(vid);
+      row = vid32 / p.vecs_per_row;
+      v_in_row = vid32 - row * vpr;
+      const bf16_t* row_ptr = x_ptr + static_cast<uint64_t>(row) * p.row_stride;
+      InVec up;
+      gate.load(row_ptr, v_in_row);
+      up.load(row_ptr + p.hidden, v_in_row);
+#pragma unroll
+      for (uint32_t j = 0; j < 8; ++j) {
+        const auto gf = cast<fp32x2_t>(gate[j]);
+        const auto uf = cast<fp32x2_t>(up[j]);
+        // Match the unfused eager chain and the Triton producer (#63530): round
+        // silu(g) to bf16 before multiplying by the up projection.
+        const bf16_t act0 = cast<bf16_t>(activation::silu<true>(gf.x));
+        const bf16_t act1 = cast<bf16_t>(activation::silu<true>(gf.y));
+        const bf16_t p0 = cast<bf16_t>(cast<fp32_t>(act0) * uf.x);
+        const bf16_t p1 = cast<bf16_t>(cast<fp32_t>(act1) * uf.y);
+        gate[j] = __halves2bfloat162(p0, p1);
+        const bf16x2_t ap = math::abs(gate[j]);
+        amax2 = (j == 0) ? ap : math::max(amax2, ap);
+      }
+    }
+    const auto amax2_f = cast<fp32x2_t>(warp::reduce_max<2>(amax2));
+    float inv_scale = 0.0f;
+    const uint32_t sf = static_cast<uint32_t>(ue8m0_scale_from_amax(math::max(amax2_f.x, amax2_f.y), inv_scale));
+    if (active) {
+      OutVec out;
+#pragma unroll
+      for (uint32_t j = 0; j < 8; ++j) {
+        const auto vf = cast<fp32x2_t>(gate[j]);
+        out[j] = fp8x2_e4m3_t{fp32x2_t{vf.x * inv_scale, vf.y * inv_scale}};
+      }
+      out.store(q_ptr, vid);
+    }
+    const uint32_t sf0 = __shfl_sync(0xffffffffu, sf, base_lane);
+    const uint32_t sf1 = __shfl_sync(0xffffffffu, sf, base_lane + 2u);
+    const uint32_t sf2 = __shfl_sync(0xffffffffu, sf, base_lane + 4u);
+    const uint32_t sf3 = __shfl_sync(0xffffffffu, sf, base_lane + 6u);
+    if (active && (threadIdx.x & 7u) == 0u) {
+      const uint64_t cb = v_in_row >> 3;
+      const uint64_t r = row;
+      const uint64_t tile = (r >> 7) * p.col_blocks + cb;
+      const uint64_t word_off = (tile << 7) + ((r & 31ull) << 2) + ((r & 127ull) >> 5);
+      p.scales_u32[word_off] = sf0 | (sf1 << 8) | (sf2 << 16) | (sf3 << 24);
+    }
+  }
+  device::fp8::zero_padded_mxfp8_scales(
+      reinterpret_cast<uint8_t*>(p.scales_u32),
+      p.rows,
+      p.col_blocks,
+      static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x,
+      stride);
+  PDLTriggerSecondary<kUsePDL>();
+}
+#endif
 
 }  // namespace device::silu_mul_mxfp8
 
@@ -141,6 +237,38 @@ void silu_mul_mxfp8(tvm::ffi::TensorView x, tvm::ffi::TensorView q, tvm::ffi::Te
   const uint64_t padded_rows = div_ceil(rows, static_cast<uint64_t>(128)) * 128;
   const uint64_t expected_scales = padded_rows * n_col_blocks * 4;
   CHECK_HOST(static_cast<uint64_t>(S.unwrap()) == expected_scales);
+
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+  {
+    constexpr uint32_t kV16BlockSize = 128u;
+    constexpr uint32_t kV16MaxBlocks = 2368u;
+    constexpr uint64_t kV16MinRows = 64ull;
+    const uint64_t total_vecs_v16 = rows * (hidden >> 4);
+    const bool aligned_v16 = ((reinterpret_cast<uintptr_t>(x.data_ptr()) & 31u) == 0u) &&
+                             ((reinterpret_cast<uintptr_t>(q.data_ptr()) & 15u) == 0u) &&
+                             ((reinterpret_cast<uintptr_t>(scales.data_ptr()) & 3u) == 0u);
+    if (rows >= kV16MinRows && (hidden & 127ull) == 0ull && (row_stride & 15ull) == 0ull && aligned_v16 &&
+        rows <= 0xFFFFFFFFull && hidden <= 0xFFFFFFFFull && total_vecs_v16 <= 0xFFFFFFFFull) {
+      const uint32_t vpr = static_cast<uint32_t>(hidden >> 4);
+      uint64_t grid_v16 = div_ceil(total_vecs_v16, static_cast<uint64_t>(kV16BlockSize));
+      if (grid_v16 > kV16MaxBlocks) grid_v16 = kV16MaxBlocks;
+      const device::silu_mul_mxfp8::V16Params params{
+          .x = static_cast<const bf16_t*>(x.data_ptr()),
+          .q = static_cast<fp8_e4m3_t*>(q.data_ptr()),
+          .scales_u32 = static_cast<uint32_t*>(scales.data_ptr()),
+          .rows = static_cast<uint32_t>(rows),
+          .hidden = static_cast<uint32_t>(hidden),
+          .row_stride = row_stride,
+          .col_blocks = static_cast<uint32_t>(n_col_blocks),
+          .vecs_per_row = device::math::fast_mod_div_u32_t(vpr),
+          .total_vecs = total_vecs_v16,
+      };
+      LaunchKernel(static_cast<uint32_t>(grid_v16), kV16BlockSize, device.unwrap())
+          .enable_pdl(kUsePDL)(device::silu_mul_mxfp8::silu_mul_mxfp8_v16_kernel<kUsePDL, kV16BlockSize>, params);
+      return;
+    }
+  }
+#endif
 
   constexpr uint32_t kBlockSize = 256;
   const uint64_t total_vecs = rows * (hidden / 8);
