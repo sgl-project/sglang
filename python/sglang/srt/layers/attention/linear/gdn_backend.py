@@ -2144,17 +2144,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
         if batch_tensors is None:
             raise ValueError("GDN MIS batch tensors must be prepared before execution")
 
-        expected_shape = (1, mixed_qkv.shape[0], layer.num_v_heads, layer.head_v_dim)
-        if (
-            linear_attn_output is not None
-            and linear_attn_output.shape == expected_shape
-            and linear_attn_output.dtype == mixed_qkv.dtype
-            and linear_attn_output.device == mixed_qkv.device
-            and linear_attn_output.is_contiguous()
-        ):
+        if linear_attn_output is not None:
             output = linear_attn_output
         else:
-            output = mixed_qkv.new_empty(expected_shape)
+            output = mixed_qkv.new_empty(
+                1, mixed_qkv.shape[0], layer.num_v_heads, layer.head_v_dim
+            )
 
         if batch_tensors.empty_query_reset_indices is not None:
             conv_states.index_fill_(0, batch_tensors.empty_query_reset_indices, 0)
