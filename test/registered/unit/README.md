@@ -97,6 +97,15 @@ packages (`deep_gemm`, `aiter`, `torch_npu`, `flashinfer`) via
 force hardware-specific code to run on CPU CI; test hardware paths on their
 target hardware suite or E2E instead.
 
+Construct backends through their real constructors; use `published_topology()`
+from `sglang.test.test_utils` to scope runtime configuration on CPU. If an optional
+accelerator import leaves a kernel symbol undefined, replace that boundary with
+a scoped `patch.object(module, "kernel", replacement, create=True)`. Dispatch
+tests must fail on unexpected exceptions rather than treating them as evidence
+that another route was selected.
+Configure speculative routing through `published_topology(speculative_eagle_topk=...)`
+rather than removed environment switches, so tests follow the current runtime policy.
+
 ## Rules
 
 - **Default to no new unit test**; every case must satisfy
