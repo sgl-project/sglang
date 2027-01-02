@@ -41,6 +41,7 @@ from sglang.kernels.ops.diffusion import (
     VIDU_S3_FUSED_OPS,
     VIDU_S3_REFINER_SAGE_ATTENTION,
     WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT,
+    WAN_S2V_FUSED_OPS,
     QualityGatedFusion,
 )
 from sglang.multimodal_gen import envs
@@ -231,6 +232,7 @@ _QUALITY_FUSION_HANDLERS: tuple[tuple[str, QualityGatedFusion], ...] = (
     ("lossless", HELIOS_GATED_RESIDUAL),
     ("lossless", MINIMAX_H3_NORM_MODULATE),
     ("lossless", VIDU_S3_FUSED_OPS),
+    ("lossless", WAN_S2V_FUSED_OPS),
     # the first attention GEMM takes BF16 inputs where the reference
     # promotes them to FP32
     ("high", SANA_VIDEO_LINEAR_ATTENTION),

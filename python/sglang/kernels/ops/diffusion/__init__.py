@@ -406,6 +406,17 @@ _EXPORTS: dict[str, str] = {
     "SANA_VIDEO2_SOFTMAX_ATTENTION": "sites.sana_video2_softmax_attention_site",
     "try_sana_video2_softmax_attention": "sites.sana_video2_softmax_attention_site",
     "VIDU_S3_FUSED_OPS": "sites.vidu_s3_fused_site",
+    "WAN_S2V_FUSED_OPS": "sites.wan_s2v_fused_site",
+    "wan_s2v_qkv_rmsnorm_rope": "rope.wan_s2v_qkv_rmsnorm_rope_jit",
+    "wan_s2v_qk_rmsnorm_rope": "rope.wan_s2v_qkv_rmsnorm_rope_jit",
+    "wan_s2v_rope_fp64_qk": "rope.wan_s2v_qkv_rmsnorm_rope_jit",
+    "wan_s2v_seg_gate_res": "norm.wan_s2v_segmented_resnorm_jit",
+    "wan_s2v_seg_ln_mod": "norm.wan_s2v_segmented_resnorm_jit",
+    "wan_s2v_seg_gate_res_affine_ln": "norm.wan_s2v_segmented_resnorm_jit",
+    "wan_s2v_res_add_seg_ln_mod": "norm.wan_s2v_segmented_resnorm_jit",
+    "wan_s2v_seg_gate_res_next_ln_mod": "norm.wan_s2v_segmented_resnorm_jit",
+    "wan_s2v_seg_gate_res_adain_prefix": "norm.wan_s2v_segmented_resnorm_jit",
+    "wan_s2v_prefix_res_add_seg_ln_mod": "norm.wan_s2v_segmented_resnorm_jit",
     "vidu_refiner_residual_and_norm": "norm.vidu_s3_fused_triton",
     "vidu_dense_rms_affine": "norm.vidu_s3_fused_triton",
     "vidu_dense_residual_and_norm": "norm.vidu_s3_fused_triton",
@@ -810,6 +821,19 @@ for _symbol in (
 ):
     _register(_symbol, KernelBackend.TRITON)
 _register("try_flux2_token_cat_nvfp4", KernelBackend.JIT, op="flux2_token_cat_nvfp4")
+for _symbol in (
+    "wan_s2v_qkv_rmsnorm_rope",
+    "wan_s2v_qk_rmsnorm_rope",
+    "wan_s2v_rope_fp64_qk",
+    "wan_s2v_seg_gate_res",
+    "wan_s2v_seg_ln_mod",
+    "wan_s2v_seg_gate_res_affine_ln",
+    "wan_s2v_res_add_seg_ln_mod",
+    "wan_s2v_seg_gate_res_next_ln_mod",
+    "wan_s2v_seg_gate_res_adain_prefix",
+    "wan_s2v_prefix_res_add_seg_ln_mod",
+):
+    _register(_symbol, KernelBackend.JIT)
 
 
 def __getattr__(name: str) -> Any:

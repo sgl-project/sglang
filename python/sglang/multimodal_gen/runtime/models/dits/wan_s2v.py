@@ -1,19 +1,40 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import functools
 import math
+import weakref
 from copy import deepcopy
 from typing import Any
 
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from diffusers.configuration_utils import ConfigMixin, register_to_config
 from diffusers.models.attention import AdaLayerNorm
 from diffusers.models.modeling_utils import ModelMixin
 from einops import rearrange
 from PIL import Image
 
+from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.diffusion import (
+    FUSED_LINEAR_GELU,
+    WAN_S2V_FUSED_OPS,
+    can_use_linear_gelu,
+    fused_linear_gelu_tanh,
+    wan_s2v_prefix_res_add_seg_ln_mod,
+    wan_s2v_qk_rmsnorm_rope,
+    wan_s2v_qkv_rmsnorm_rope,
+    wan_s2v_res_add_seg_ln_mod,
+    wan_s2v_rope_fp64_qk,
+    wan_s2v_seg_gate_res,
+    wan_s2v_seg_gate_res_adain_prefix,
+    wan_s2v_seg_gate_res_affine_ln,
+    wan_s2v_seg_gate_res_next_ln_mod,
+    wan_s2v_seg_ln_mod,
+)
+from sglang.kernels.ops.diffusion.common.platform import is_cuda
 from sglang.multimodal_gen.configs.models.dits import WanS2VConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_block
 from sglang.multimodal_gen.configs.sample.wan import WAN_S2V_NEGATIVE_PROMPT
@@ -42,16 +63,126 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     ColumnParallelLinear,
     RowParallelLinear,
 )
+from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
 from sglang.multimodal_gen.runtime.layers.mlp import MLP
 from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
+    is_layerwise_offloaded_module,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
+
+
+def _tensor_version(tensor: torch.Tensor) -> int:
+    return -1 if tensor.is_inference() else int(tensor._version)
+
+
+def _is_lora_active(*modules: nn.Module) -> bool:
+    for m in modules:
+        if isinstance(m, BaseLayerWithLoRA) and m.lora_active:
+            return True
+    return False
+
+
+@functools.lru_cache(maxsize=1)
+def _can_use_quack_gelu_sm90() -> bool:
+    if not current_arch().is_sm(9, 0):
+        return False
+    try:
+        import quack.gemm_interface as qgi
+
+        return hasattr(qgi, "gemm_act")
+    except ImportError:
+        return False
+
+
+@functools.lru_cache(maxsize=1)
+def _sm90_gelu_gemm_config():
+    from quack.gemm_config import GemmConfig
+
+    return GemmConfig(
+        tile_m=128,
+        tile_n=192,
+        cluster_m=2,
+        cluster_n=1,
+        pingpong=False,
+    )
+
+
+def _quack_linear_gelu_tanh(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor
+) -> torch.Tensor:
+    import quack.gemm_interface as qgi
+
+    orig_shape = x.shape
+    x_2d = x.reshape(-1, orig_shape[-1]).contiguous()
+    _, out = qgi.gemm_act(
+        x_2d,
+        weight.t(),
+        bias=bias,
+        activation="gelu_tanh_approx",
+        store_preact=False,
+        tuned=False,
+        config=_sm90_gelu_gemm_config(),
+    )
+    return out.view(*orig_shape[:-1], weight.shape[0])
+
+
+def _weakref_lru_get(cache: list, key, live_tensors: tuple[torch.Tensor, ...]):
+    for idx, (k, refs, val) in enumerate(cache):
+        if (
+            k == key
+            and len(refs) == len(live_tensors)
+            and all(r() is t for r, t in zip(refs, live_tensors))
+        ):
+            if idx != 0:
+                cache.insert(0, cache.pop(idx))
+            return val
+    return None
+
+
+def _weakref_lru_put(
+    cache: list, key, live_tensors: tuple[torch.Tensor, ...], val, maxsize: int = 2
+):
+    refs = tuple(weakref.ref(t) for t in live_tensors)
+    for idx, (k, _, _) in enumerate(cache):
+        if k == key:
+            cache.pop(idx)
+            break
+    cache.insert(0, (key, refs, val))
+    if len(cache) > maxsize:
+        del cache[maxsize:]
+
+
+class _WanS2VMLP(MLP):
+    def __init__(
+        self,
+        input_dim: int,
+        mlp_hidden_dim: int,
+        output_dim: int | None = None,
+        act_type: str = "gelu_pytorch_tanh",
+    ):
+        super().__init__(input_dim, mlp_hidden_dim, output_dim, act_type=act_type)
+        if act_type == "gelu_pytorch_tanh":
+            FUSED_LINEAR_GELU.mark(self, "fc_in")
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if FUSED_LINEAR_GELU.is_enabled(self) and can_use_linear_gelu(self.fc_in, x):
+            m_tokens = x.numel() // x.shape[-1]
+            if _can_use_quack_gelu_sm90() and x.dtype == torch.bfloat16:
+                if m_tokens >= 45000:
+                    x = _quack_linear_gelu_tanh(x, self.fc_in.weight, self.fc_in.bias)
+                    x, _ = self.fc_out(x)
+                    return x
+            else:
+                x = fused_linear_gelu_tanh(x, self.fc_in.weight, self.fc_in.bias)
+                x, _ = self.fc_out(x)
+                return x
+        return super().forward(x)
 
 
 def sinusoidal_embedding_1d(dim, position):
@@ -89,12 +220,12 @@ def rope_apply(x, grid_sizes, freqs):
 
 
 def rope_precompute(x, grid_sizes, freqs, start=None):
-    b, s, n, c = x.size(0), x.size(1), x.size(2), x.size(3) // 2
+    b, s, _, c = x.size(0), x.size(1), x.size(2), x.size(3) // 2
     if isinstance(freqs, list):
         trainable_freqs = freqs[1]
         freqs = freqs[0]
     freqs = freqs.split([c - 2 * (c // 3), c // 3, c // 3], dim=1)
-    output = torch.view_as_complex(x.detach().reshape(b, s, n, -1, 2).to(torch.float64))
+    output = torch.ones((b, s, 1, c), device=x.device, dtype=torch.complex128)
     seq_bucket = [0]
     if not isinstance(grid_sizes, list):
         grid_sizes = [grid_sizes]
@@ -198,25 +329,153 @@ class WanSelfAttention(nn.Module):
             supported_attention_backends=supported_attention_backends,
         )
 
-    def forward(self, x, seq_lens, grid_sizes, freqs, num_replicated_suffix=0):
+    def maybe_pack_qkv(self) -> bool:
+        if not is_cuda() or get_tp_world_size() != 1:
+            return False
+        if _is_lora_active(self.to_q, self.to_k, self.to_v):
+            return False
+        if not (
+            isinstance(self.to_q, ColumnParallelLinear)
+            and isinstance(self.to_k, ColumnParallelLinear)
+            and isinstance(self.to_v, ColumnParallelLinear)
+        ):
+            return False
+        ws = (self.to_q.weight, self.to_k.weight, self.to_v.weight)
+        bs = (self.to_q.bias, self.to_k.bias, self.to_v.bias)
+        if any(w is None or b is None for w, b in zip(ws, bs)):
+            return False
+        if any(getattr(w, "_sglang_layerwise_offloaded", False) for w in ws):
+            return False
+        if any(
+            (not w.is_cuda)
+            or w.dim() != 2
+            or w.dtype != torch.bfloat16
+            or b.dtype != torch.bfloat16
+            for w, b in zip(ws, bs)
+        ):
+            return False
+        d = ws[0].shape[0]
+        if any(w.shape != (d, ws[0].shape[1]) for w in ws):
+            return False
+        qkv_w = torch.cat([w.data for w in ws], dim=0).contiguous()
+        qkv_b = torch.cat([b.data for b in bs], dim=0).contiguous()
+        self.to_q.weight.data = qkv_w[0:d]
+        self.to_k.weight.data = qkv_w[d : 2 * d]
+        self.to_v.weight.data = qkv_w[2 * d : 3 * d]
+        self.to_q.bias.data = qkv_b[0:d]
+        self.to_k.bias.data = qkv_b[d : 2 * d]
+        self.to_v.bias.data = qkv_b[2 * d : 3 * d]
+        self._packed_qkv_weight = qkv_w
+        self._packed_qkv_bias = qkv_b
+        self._packed_qkv_dim = d
+        return True
+
+    def _packed_qkv_valid(self) -> bool:
+        qkv_w = getattr(self, "_packed_qkv_weight", None)
+        qkv_b = getattr(self, "_packed_qkv_bias", None)
+        if qkv_w is None or qkv_b is None:
+            return False
+        if _is_lora_active(self.to_q, self.to_k, self.to_v):
+            return False
+        d = self._packed_qkv_dim
+        elem_size = qkv_w.element_size()
+        row_bytes = d * qkv_w.shape[1] * elem_size
+        bias_bytes = d * elem_size
+        return (
+            self.to_q.weight.data_ptr() == qkv_w.data_ptr()
+            and self.to_k.weight.data_ptr() == qkv_w.data_ptr() + row_bytes
+            and self.to_v.weight.data_ptr() == qkv_w.data_ptr() + 2 * row_bytes
+            and self.to_q.bias.data_ptr() == qkv_b.data_ptr()
+            and self.to_k.bias.data_ptr() == qkv_b.data_ptr() + bias_bytes
+            and self.to_v.bias.data_ptr() == qkv_b.data_ptr() + 2 * bias_bytes
+        )
+
+    def forward(
+        self,
+        x,
+        seq_lens,
+        grid_sizes,
+        freqs,
+        num_replicated_suffix=0,
+        cos_sin=None,
+    ):
         del seq_lens
         b, s, n, d = *x.shape[:2], self.local_num_heads, self.head_dim
-        q, _ = self.to_q(x)
-        if self.tp_rmsnorm:
-            q = tensor_parallel_rms_norm(q, self.norm_q)
+        lora_active = _is_lora_active(self.to_q, self.to_k, self.to_v)
+        can_use_fused_qkv = (
+            WAN_S2V_FUSED_OPS.is_enabled(self)
+            and not lora_active
+            and is_cuda()
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and not self.tp_rmsnorm
+            and isinstance(self.norm_q, RMSNorm)
+            and isinstance(self.norm_k, RMSNorm)
+            and self.norm_q.weight.dtype == torch.bfloat16
+            and self.norm_k.weight.dtype == torch.bfloat16
+            and cos_sin is not None
+            and x.shape[-1] % 8 == 0
+            and d % 8 == 0
+            and d <= 256
+        )
+        if can_use_fused_qkv:
+            cos, sin = cos_sin
+            if self._packed_qkv_valid():
+                qkv = F.linear(x, self._packed_qkv_weight, self._packed_qkv_bias)
+                q, k, v = wan_s2v_qkv_rmsnorm_rope(
+                    qkv,
+                    self.norm_q.weight,
+                    self.norm_k.weight,
+                    cos,
+                    sin,
+                    d,
+                    self.norm_q.variance_epsilon,
+                )
+            else:
+                q_raw, _ = self.to_q(x)
+                k_raw, _ = self.to_k(x)
+                v_raw, _ = self.to_v(x)
+                q, k = wan_s2v_qk_rmsnorm_rope(
+                    q_raw,
+                    k_raw,
+                    self.norm_q.weight,
+                    self.norm_k.weight,
+                    cos,
+                    sin,
+                    d,
+                    self.norm_q.variance_epsilon,
+                )
+                v = v_raw.view(b, s, n, d)
         else:
-            q = self.norm_q(q)
-        q = q.view(b, s, n, d)
-        k, _ = self.to_k(x)
-        if self.tp_rmsnorm:
-            k = tensor_parallel_rms_norm(k, self.norm_k)
-        else:
-            k = self.norm_k(k)
-        k = k.view(b, s, n, d)
-        v, _ = self.to_v(x)
-        v = v.view(b, s, n, d)
-        q = rope_apply(q, grid_sizes, freqs)
-        k = rope_apply(k, grid_sizes, freqs)
+            q, _ = self.to_q(x)
+            if self.tp_rmsnorm:
+                q = tensor_parallel_rms_norm(q, self.norm_q)
+            else:
+                q = self.norm_q(q)
+            q = q.view(b, s, n, d)
+            k, _ = self.to_k(x)
+            if self.tp_rmsnorm:
+                k = tensor_parallel_rms_norm(k, self.norm_k)
+            else:
+                k = self.norm_k(k)
+            k = k.view(b, s, n, d)
+            v, _ = self.to_v(x)
+            v = v.view(b, s, n, d)
+            if (
+                not lora_active
+                and is_cuda()
+                and x.is_cuda
+                and x.dtype == torch.bfloat16
+                and cos_sin is not None
+                and (n * d) % 8 == 0
+                and d % 8 == 0
+                and d <= 256
+            ):
+                cos, sin = cos_sin
+                q, k = wan_s2v_rope_fp64_qk(q, k, cos, sin, d)
+            else:
+                q = rope_apply(q, grid_sizes, freqs)
+                k = rope_apply(k, grid_sizes, freqs)
         if (
             num_replicated_suffix > 0
             and get_sp_world_size() > 1
@@ -286,14 +545,43 @@ class WanCrossAttention(WanSelfAttention):
         else:
             q = self.norm_q(q)
         q = q.view(b, -1, n, d)
-        k, _ = self.to_k(context)
-        if self.tp_rmsnorm:
-            k = tensor_parallel_rms_norm(k, self.norm_k)
+
+        cached_kv = None
+        can_cache_kv = (
+            not torch.is_grad_enabled()
+            and not _is_lora_active(self.to_k, self.to_v)
+            and isinstance(context, torch.Tensor)
+            and not getattr(self.to_k.weight, "_sglang_layerwise_offloaded", False)
+            and not getattr(self.to_v.weight, "_sglang_layerwise_offloaded", False)
+        )
+        kv_key = None
+        if can_cache_kv:
+            kv_cache = self.__dict__.setdefault("_kv_cache", [])
+            kv_key = (
+                context.data_ptr(),
+                _tensor_version(context),
+                context.shape,
+                context.dtype,
+                self.to_k.weight.data_ptr(),
+                self.to_v.weight.data_ptr(),
+                b,
+            )
+            cached_kv = _weakref_lru_get(kv_cache, kv_key, (context,))
+
+        if cached_kv is not None:
+            k, v = cached_kv
         else:
-            k = self.norm_k(k)
-        k = k.view(b, -1, n, d)
-        v, _ = self.to_v(context)
-        v = v.view(b, -1, n, d)
+            k, _ = self.to_k(context)
+            if self.tp_rmsnorm:
+                k = tensor_parallel_rms_norm(k, self.norm_k)
+            else:
+                k = self.norm_k(k)
+            k = k.view(b, -1, n, d)
+            v, _ = self.to_v(context)
+            v = v.view(b, -1, n, d)
+            if can_cache_kv and kv_key is not None:
+                _weakref_lru_put(self._kv_cache, kv_key, (context,), (k, v), maxsize=2)
+
         x = self.attn(q, k, v)
         x, _ = self.to_out(x.flatten(2))
         return x
@@ -724,7 +1012,9 @@ class HeadS2V(Head):
 
 
 class WanS2VSelfAttention(WanSelfAttention):
-    pass
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        WAN_S2V_FUSED_OPS.mark(self)
 
 
 class WanS2VAttentionBlock(WanAttentionBlock):
@@ -757,6 +1047,8 @@ class WanS2VAttentionBlock(WanAttentionBlock):
             eps,
             supported_attention_backends=supported_attention_backends,
         )
+        self.ffn = _WanS2VMLP(dim, ffn_dim, dim, act_type="gelu_pytorch_tanh")
+        WAN_S2V_FUSED_OPS.mark(self)
 
     def forward(
         self,
@@ -768,18 +1060,32 @@ class WanS2VAttentionBlock(WanAttentionBlock):
         context,
         context_lens,
         num_replicated_suffix=0,
+        cos_sin=None,
     ):
-        seg_idx = min(max(0, e[1].item()), x.size(1))
-        seg_idx = [0, seg_idx, x.size(1)]
-        e = e[0]
-        e = (self.modulation.float().unsqueeze(2) + e.float()).chunk(6, dim=1)
-        e = [element.squeeze(1) for element in e]
+        raw_seg = e[1]
+        seg_val = (
+            int(raw_seg.item()) if isinstance(raw_seg, torch.Tensor) else int(raw_seg)
+        )
+        seg_cut = min(max(0, seg_val), x.size(1))
+        seg_idx = [0, seg_cut, x.size(1)]
+        e_t = e[0]
+        e_mod = (
+            (self.modulation.float().unsqueeze(2) + e_t.float())
+            .transpose(0, 1)
+            .contiguous()
+        )
+        use_bitexact_gate = (
+            is_cuda()
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.shape[-1] % 8 == 0
+        )
         norm_x = torch.cat(
             [
                 self.norm1(
                     x[:, seg_idx[i] : seg_idx[i + 1]],
-                    e[0][:, i : i + 1],
-                    e[1][:, i : i + 1],
+                    e_mod[0][:, i : i + 1],
+                    e_mod[1][:, i : i + 1],
                 )
                 for i in range(2)
             ],
@@ -791,37 +1097,44 @@ class WanS2VAttentionBlock(WanAttentionBlock):
             grid_sizes,
             freqs,
             num_replicated_suffix=num_replicated_suffix,
+            cos_sin=cos_sin,
         )
-        y = torch.cat(
-            [
-                y[:, seg_idx[i] : seg_idx[i + 1]].float() * e[2][:, i : i + 1]
-                for i in range(2)
-            ],
-            dim=1,
-        )
-        x = x + y.to(dtype=x.dtype)
+        if use_bitexact_gate:
+            x = wan_s2v_seg_gate_res(x, y, e_mod[2], seg_cut)
+        else:
+            y = torch.cat(
+                [
+                    y[:, seg_idx[i] : seg_idx[i + 1]].float() * e_mod[2][:, i : i + 1]
+                    for i in range(2)
+                ],
+                dim=1,
+            )
+            x = x + y.to(dtype=x.dtype)
         cross = self.cross_attn(self.norm3(x), context, context_lens)
         x = x + cross
         norm2_x = torch.cat(
             [
                 self.norm2(
                     x[:, seg_idx[i] : seg_idx[i + 1]],
-                    e[3][:, i : i + 1],
-                    e[4][:, i : i + 1],
+                    e_mod[3][:, i : i + 1],
+                    e_mod[4][:, i : i + 1],
                 )
                 for i in range(2)
             ],
             dim=1,
         )
         y = self.ffn(norm2_x)
-        y = torch.cat(
-            [
-                y[:, seg_idx[i] : seg_idx[i + 1]].float() * e[5][:, i : i + 1]
-                for i in range(2)
-            ],
-            dim=1,
-        )
-        x = x + y.to(dtype=x.dtype)
+        if use_bitexact_gate:
+            x = wan_s2v_seg_gate_res(x, y, e_mod[5], seg_cut)
+        else:
+            y = torch.cat(
+                [
+                    y[:, seg_idx[i] : seg_idx[i + 1]].float() * e_mod[5][:, i : i + 1]
+                    for i in range(2)
+                ],
+                dim=1,
+            )
+            x = x + y.to(dtype=x.dtype)
         return x
 
 
@@ -976,6 +1289,7 @@ class WanModelS2V(ModelMixin, ConfigMixin):
                 zip_frame_buckets=[1, 2, 16],
                 drop_mode=framepack_drop_mode,
             )
+        WAN_S2V_FUSED_OPS.mark(self)
 
     def zero_init_weights(self):
         with torch.no_grad():
@@ -994,9 +1308,20 @@ class WanModelS2V(ModelMixin, ConfigMixin):
     def process_motion_frame_pack(
         self, motion_latents, drop_motion_frames=False, add_last_motion=2
     ):
-        flattern_mot, mot_remb = self.frame_packer(motion_latents, add_last_motion)
         if drop_motion_frames:
-            return [m[:, :0] for m in flattern_mot], [m[:, :0] for m in mot_remb]
+            device = motion_latents[0].device
+            dtype = motion_latents[0].dtype
+            c = self.dim // self.num_heads // 2
+            empty_mot = [
+                torch.empty((1, 0, self.dim), device=device, dtype=dtype)
+                for _ in motion_latents
+            ]
+            empty_remb = [
+                torch.empty((1, 0, 1, c), device=device, dtype=torch.complex128)
+                for _ in motion_latents
+            ]
+            return empty_mot, empty_remb
+        flattern_mot, mot_remb = self.frame_packer(motion_latents, add_last_motion)
         return flattern_mot, mot_remb
 
     def inject_motion(
@@ -1054,7 +1379,6 @@ class WanModelS2V(ModelMixin, ConfigMixin):
                 input_hidden_states = video_hidden_states[:, : self.original_seq_len]
             else:
                 input_hidden_states = hidden_states[:, : self.original_seq_len]
-            input_hidden_states = input_hidden_states.clone()
             input_hidden_states = rearrange(
                 input_hidden_states, "b (t n) c -> (b t) n c", t=num_frames
             )
@@ -1073,12 +1397,7 @@ class WanModelS2V(ModelMixin, ConfigMixin):
             residual_out = self.audio_injector.injector[audio_attn_id](
                 x=attn_hidden_states,
                 context=attn_audio_emb,
-                context_lens=torch.ones(
-                    attn_hidden_states.shape[0],
-                    dtype=torch.long,
-                    device=attn_hidden_states.device,
-                )
-                * attn_audio_emb.shape[1],
+                context_lens=None,
             )
             residual_out = rearrange(
                 residual_out, "(b t) n c -> b (t n) c", t=num_frames
@@ -1099,6 +1418,199 @@ class WanModelS2V(ModelMixin, ConfigMixin):
                     hidden_states[:, : self.original_seq_len] + residual_out
                 )
         return hidden_states
+
+    def _get_cached_audio_emb(self, audio_input, motion_frames):
+        can_cache = not torch.is_grad_enabled() and isinstance(
+            audio_input, torch.Tensor
+        )
+        if can_cache:
+            cache = self.__dict__.setdefault("_audio_emb_cache", [])
+            key = (
+                audio_input.data_ptr(),
+                _tensor_version(audio_input),
+                audio_input.shape,
+                audio_input.dtype,
+                tuple(int(v) for v in motion_frames),
+            )
+            hit = _weakref_lru_get(cache, key, (audio_input,))
+            if hit is not None:
+                return hit
+        padded = torch.cat(
+            [audio_input[..., 0:1].repeat(1, 1, 1, motion_frames[0]), audio_input],
+            dim=-1,
+        )
+        audio_emb_res = self.casual_audio_encoder(padded)
+        if self.enbale_adain:
+            audio_emb_global, audio_emb = audio_emb_res
+            audio_emb_global = audio_emb_global[:, motion_frames[1] :].contiguous()
+            audio_emb_global_flat = audio_emb_global[:, :, 0, :].reshape(
+                audio_emb_global.shape[0] * audio_emb_global.shape[1],
+                audio_emb_global.shape[3],
+            )
+        else:
+            audio_emb_global = None
+            audio_emb_global_flat = None
+            audio_emb = audio_emb_res
+        merged_audio_emb = audio_emb[:, motion_frames[1] :, :].contiguous()
+        attn_audio_emb = merged_audio_emb.reshape(
+            merged_audio_emb.shape[0] * merged_audio_emb.shape[1],
+            merged_audio_emb.shape[2],
+            merged_audio_emb.shape[3],
+        )
+        result = (
+            audio_emb_global,
+            merged_audio_emb,
+            audio_emb_global_flat,
+            attn_audio_emb,
+        )
+        if can_cache:
+            _weakref_lru_put(cache, key, (audio_input,), result, maxsize=2)
+        return result
+
+    def _get_cached_adain_mod(self, audio_attn_id: int, temb: torch.Tensor):
+        adain_layer = self.audio_injector.injector_adain_layers[audio_attn_id]
+        can_cache = not torch.is_grad_enabled() and not _is_lora_active(
+            adain_layer.linear
+        )
+        if can_cache:
+            cache = self.__dict__.setdefault("_adain_mod_cache", {}).setdefault(
+                audio_attn_id, []
+            )
+            key = (
+                temb.data_ptr(),
+                _tensor_version(temb),
+                temb.shape,
+                temb.dtype,
+                adain_layer.linear.weight.data_ptr(),
+            )
+            hit = _weakref_lru_get(cache, key, (temb,))
+            if hit is not None:
+                return hit
+        emb = adain_layer.linear(adain_layer.silu(temb))
+        shift, scale = emb.float().chunk(2, dim=1)
+        result = (shift.contiguous(), scale.contiguous())
+        if can_cache:
+            _weakref_lru_put(cache, key, (temb,), result, maxsize=2)
+        return result
+
+    def _get_cached_cond(self, cond_states):
+        can_cache = not torch.is_grad_enabled() and isinstance(
+            cond_states, torch.Tensor
+        )
+        if can_cache:
+            cache = self.__dict__.setdefault("_cond_cache", [])
+            key = (
+                cond_states.data_ptr(),
+                _tensor_version(cond_states),
+                cond_states.shape,
+                cond_states.dtype,
+                self.cond_encoder.weight.data_ptr(),
+            )
+            hit = _weakref_lru_get(cache, key, (cond_states,))
+            if hit is not None:
+                return hit
+        cond = [self.cond_encoder(c.unsqueeze(0)) for c in cond_states]
+        if can_cache:
+            _weakref_lru_put(cache, key, (cond_states,), cond, maxsize=1)
+        return cond
+
+    def _get_cached_ref(self, ref_latents):
+        can_cache = not torch.is_grad_enabled() and isinstance(
+            ref_latents, torch.Tensor
+        )
+        if can_cache:
+            cache = self.__dict__.setdefault("_ref_cache", [])
+            key = (
+                ref_latents.data_ptr(),
+                _tensor_version(ref_latents),
+                ref_latents.shape,
+                ref_latents.dtype,
+                self.patch_embedding.weight.data_ptr(),
+            )
+            hit = _weakref_lru_get(cache, key, (ref_latents,))
+            if hit is not None:
+                return hit
+        ref_conv = [self.patch_embedding(r.unsqueeze(0)) for r in ref_latents]
+        height, width = ref_conv[0].shape[3], ref_conv[0].shape[4]
+        ref_flat = [r.flatten(2).transpose(1, 2).contiguous() for r in ref_conv]
+        result = (ref_flat, height, width)
+        if can_cache:
+            _weakref_lru_put(cache, key, (ref_latents,), result, maxsize=1)
+        return result
+
+    def _get_cached_text_emb(self, context):
+        can_cache = not torch.is_grad_enabled() and all(
+            isinstance(u, torch.Tensor) for u in context
+        )
+        if can_cache:
+            cache = self.__dict__.setdefault("_text_emb_cache", [])
+            key = (
+                tuple(
+                    (u.data_ptr(), _tensor_version(u), u.shape, u.dtype)
+                    for u in context
+                ),
+                self.text_embedding[0].weight.data_ptr(),
+            )
+            hit = _weakref_lru_get(cache, key, tuple(context))
+            if hit is not None:
+                return hit
+        projected = self.text_embedding(
+            torch.stack(
+                [
+                    torch.cat([u, u.new_zeros(self.text_len - u.size(0), u.size(1))])
+                    for u in context
+                ]
+            )
+        )
+        if can_cache:
+            _weakref_lru_put(cache, key, tuple(context), projected, maxsize=2)
+        return projected
+
+    def _get_cached_freqs(
+        self, x_tensor, grid_sizes, motion_shape, drop_motion_frames, add_last_motion
+    ):
+        g_key = tuple(
+            tuple(int(v) for v in t.flatten().tolist())
+            for g in grid_sizes
+            for t in (g if isinstance(g, list) else [g])
+        )
+        key = (
+            x_tensor.shape[0],
+            x_tensor.shape[1],
+            g_key,
+            motion_shape,
+            bool(drop_motion_frames),
+            int(add_last_motion),
+            str(x_tensor.device),
+        )
+        cache = self.__dict__.setdefault("_freqs_cache", {})
+        if key in cache:
+            return cache[key]
+        b, s, n, d = (
+            x_tensor.size(0),
+            x_tensor.size(1),
+            self.num_heads,
+            self.dim // self.num_heads,
+        )
+        freqs = rope_precompute(
+            x_tensor.detach().view(b, s, n, d), grid_sizes, self.freqs, start=None
+        )
+        if len(cache) >= 4:
+            cache.clear()
+        cache[key] = freqs
+        return freqs
+
+    def _get_cos_sin(self, freqs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        cache = self.__dict__.setdefault("_cos_sin_cache", [])
+        key = (freqs.data_ptr(), _tensor_version(freqs), freqs.shape)
+        hit = _weakref_lru_get(cache, key, (freqs,))
+        if hit is not None:
+            return hit
+        cos = freqs.real.squeeze(2).contiguous()
+        sin = freqs.imag.squeeze(2).contiguous()
+        result = (cos, sin)
+        _weakref_lru_put(cache, key, (freqs,), result, maxsize=2)
+        return result
 
     def forward(
         self,
@@ -1123,19 +1635,18 @@ class WanModelS2V(ModelMixin, ConfigMixin):
             and self.sp_size > 1
         )
         add_last_motion = self.add_last_motion * add_last_motion
-        audio_input = torch.cat(
-            [audio_input[..., 0:1].repeat(1, 1, 1, motion_frames[0]), audio_input],
-            dim=-1,
-        )
-        audio_emb_res = self.casual_audio_encoder(audio_input)
+        (
+            audio_emb_global,
+            merged_audio_emb,
+            cached_audio_emb_global_flat,
+            cached_attn_audio_emb,
+        ) = self._get_cached_audio_emb(audio_input, motion_frames)
         if self.enbale_adain:
-            audio_emb_global, audio_emb = audio_emb_res
-            self.audio_emb_global = audio_emb_global[:, motion_frames[1] :].clone()
-        else:
-            audio_emb = audio_emb_res
-        self.merged_audio_emb = audio_emb[:, motion_frames[1] :, :]
+            self.audio_emb_global = audio_emb_global
+        self.merged_audio_emb = merged_audio_emb
+
         x = [self.patch_embedding(u.unsqueeze(0)) for u in x]
-        cond = [self.cond_encoder(c.unsqueeze(0)) for c in cond_states]
+        cond = self._get_cached_cond(cond_states)
         x = [x_ + pose for x_, pose in zip(x, cond)]
         grid_sizes = torch.stack(
             [torch.tensor(u.shape[2:], dtype=torch.long) for u in x]
@@ -1145,9 +1656,9 @@ class WanModelS2V(ModelMixin, ConfigMixin):
         original_grid_sizes = deepcopy(grid_sizes)
         grid_sizes = [[torch.zeros_like(grid_sizes), grid_sizes, grid_sizes]]
         self.lat_motion_frames = motion_latents[0].shape[1]
-        ref = [self.patch_embedding(r.unsqueeze(0)) for r in ref_latents]
+
+        ref, height, width = self._get_cached_ref(ref_latents)
         batch_size = len(ref)
-        height, width = ref[0].shape[3], ref[0].shape[4]
         ref_grid_sizes = [
             [
                 torch.tensor([30, 0, 0]).unsqueeze(0).repeat(batch_size, 1),
@@ -1155,42 +1666,58 @@ class WanModelS2V(ModelMixin, ConfigMixin):
                 torch.tensor([1, height, width]).unsqueeze(0).repeat(batch_size, 1),
             ]
         ]
-        ref = [r.flatten(2).transpose(1, 2) for r in ref]
-        self.original_seq_len = seq_lens[0]
+        self.original_seq_len = int(seq_lens[0].item())
         seq_lens = seq_lens + torch.tensor([r.size(1) for r in ref], dtype=torch.long)
         grid_sizes = grid_sizes + ref_grid_sizes
-        x = [torch.cat([u, r], dim=1) for u, r in zip(x, ref)]
-        mask_input = [
-            torch.zeros([1, u.shape[1]], dtype=torch.long, device=x[0].device)
-            for u in x
-        ]
-        for i in range(len(mask_input)):
-            mask_input[i][:, self.original_seq_len :] = 1
+        pre_added_cond_mask = drop_motion_frames and not sequence_shard_enabled
+        if pre_added_cond_mask:
+            cond_w = self.trainable_cond_mask.weight.to(dtype=x[0].dtype)
+            x = [
+                torch.cat([u + cond_w[0], r + cond_w[1]], dim=1) for u, r in zip(x, ref)
+            ]
+        else:
+            x = [torch.cat([u, r], dim=1) for u, r in zip(x, ref)]
         x = torch.cat(x)
-        b, s, n, d = x.size(0), x.size(1), self.num_heads, self.dim // self.num_heads
-        self.pre_compute_freqs = rope_precompute(
-            x.detach().view(b, s, n, d), grid_sizes, self.freqs, start=None
+
+        motion_shape = tuple(motion_latents[0].shape) if len(motion_latents) > 0 else ()
+        self.pre_compute_freqs = self._get_cached_freqs(
+            x, grid_sizes, motion_shape, drop_motion_frames, add_last_motion
         )
-        x = [u.unsqueeze(0) for u in x]
-        self.pre_compute_freqs = [u.unsqueeze(0) for u in self.pre_compute_freqs]
-        x, seq_lens, self.pre_compute_freqs, mask_input = self.inject_motion(
-            x,
-            seq_lens,
-            self.pre_compute_freqs,
-            mask_input,
-            motion_latents,
-            drop_motion_frames=drop_motion_frames,
-            add_last_motion=add_last_motion,
-        )
-        x = torch.cat(x, dim=0)
-        self.pre_compute_freqs = torch.cat(self.pre_compute_freqs, dim=0)
-        mask_input = torch.cat(mask_input, dim=0)
+        if not drop_motion_frames:
+            mask_input = [
+                torch.zeros([1, x.shape[1]], dtype=torch.long, device=x.device)
+                for _ in range(x.shape[0])
+            ]
+            for i in range(len(mask_input)):
+                mask_input[i][:, self.original_seq_len :] = 1
+            x_list = [u.unsqueeze(0) for u in x]
+            freqs_list = [u.unsqueeze(0) for u in self.pre_compute_freqs]
+            x_list, seq_lens, freqs_list, mask_input = self.inject_motion(
+                x_list,
+                seq_lens,
+                freqs_list,
+                mask_input,
+                motion_latents,
+                drop_motion_frames=drop_motion_frames,
+                add_last_motion=add_last_motion,
+            )
+            x = torch.cat(x_list, dim=0)
+            self.pre_compute_freqs = torch.cat(freqs_list, dim=0)
+            mask_input = torch.cat(mask_input, dim=0)
+        else:
+            mask_input = None
+
         video_seq_len = self.original_seq_len
         condition_suffix_len = x.shape[1] - video_seq_len
         self.local_original_seq_len = self.original_seq_len
         seq_len_full = x.shape[1]
         seq_shard_pad = 0
         if sequence_shard_enabled:
+            if mask_input is None:
+                mask_input = torch.zeros(
+                    [x.shape[0], x.shape[1]], dtype=torch.long, device=x.device
+                )
+                mask_input[:, self.original_seq_len :] = 1
             if video_seq_len % self.sp_size != 0:
                 seq_shard_pad = self.sp_size - (video_seq_len % self.sp_size)
                 pad_hidden = torch.zeros(
@@ -1258,7 +1785,10 @@ class WanModelS2V(ModelMixin, ConfigMixin):
             seq_lens = torch.full_like(
                 seq_lens, self.local_original_seq_len + condition_suffix_len
             )
-        x = x + self.trainable_cond_mask(mask_input).to(x.dtype)
+
+        if not pre_added_cond_mask:
+            x = x + self.trainable_cond_mask(mask_input).to(x.dtype)
+
         if self.zero_timestep:
             t = torch.cat([t, torch.zeros([1], dtype=t.dtype, device=t.device)])
         # As wanvideo's TimestepEmbedder: the sinusoid in fp32, the projections in the weight
@@ -1269,45 +1799,208 @@ class WanModelS2V(ModelMixin, ConfigMixin):
             e = e[:-1]
             zero_e0 = e0[-1:]
             e0 = e0[:-1]
-            e0 = torch.cat(
+            e0_tensor = torch.cat(
                 [
                     e0.unsqueeze(2),
                     zero_e0.unsqueeze(2).repeat(e0.size(0), 1, 1, 1),
                 ],
                 dim=2,
             )
-            e0 = [e0, self.local_original_seq_len]
+            seg_cut = min(max(0, int(self.local_original_seq_len)), x.size(1))
         else:
-            e0 = [e0.unsqueeze(2).repeat(1, 1, 2, 1), 0]
-        context = self.text_embedding(
-            torch.stack(
-                [
-                    torch.cat([u, u.new_zeros(self.text_len - u.size(0), u.size(1))])
-                    for u in context
-                ]
-            )
+            e0_tensor = e0.unsqueeze(2).repeat(1, 1, 2, 1)
+            seg_cut = 0
+        e0_fp32 = e0_tensor.float()
+        context = self._get_cached_text_emb(context)
+        cos_sin = (
+            self._get_cos_sin(self.pre_compute_freqs)
+            if is_cuda() and x.is_cuda and x.dtype == torch.bfloat16
+            else None
         )
-        kwargs = dict(
-            e=e0,
-            seq_lens=seq_lens,
-            grid_sizes=grid_sizes,
-            freqs=self.pre_compute_freqs,
-            context=context,
-            context_lens=None,
-            num_replicated_suffix=condition_suffix_len if sequence_shard_enabled else 0,
+        num_replicated_suffix = condition_suffix_len if sequence_shard_enabled else 0
+
+        use_fused_blocks = (
+            WAN_S2V_FUSED_OPS.is_enabled(self)
+            and is_cuda()
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.shape[-1] % 8 == 0
+            and len(self.blocks) > 0
+            and self.cross_attn_norm
+            and isinstance(self.blocks[0].norm3, FP32LayerNorm)
+            and not is_layerwise_offloaded_module(self)
         )
-        for idx, block in enumerate(self.blocks):
-            x = block(x, **kwargs)
-            x = self.after_transformer_block(idx, x)
-        if sequence_shard_enabled:
-            x_video = sequence_model_parallel_all_gather(
-                x[:, : self.local_original_seq_len].contiguous(), dim=1
+
+        head_done = False
+        if use_fused_blocks:
+            b_sz, _, d_dim = x.shape
+            num_layers = len(self.blocks)
+            orig_seq_len = int(self.original_seq_len)
+            num_frames = int(self.merged_audio_emb.shape[1])
+            can_fuse_adain = (
+                self.enbale_adain
+                and self.adain_mode == "attn_norm"
+                and not self.use_context_parallel
+                and num_frames > 0
+                and orig_seq_len > 0
+                and orig_seq_len <= x.shape[1]
+                and orig_seq_len % num_frames == 0
             )
-            x = torch.cat([x_video, x[:, self.local_original_seq_len :]], dim=1)
-            if seq_shard_pad > 0:
-                x = x[:, :seq_len_full]
-        x = x[:, : self.original_seq_len]
-        x = self.head(x, e)
+            if can_fuse_adain:
+                tokens_per_frame = orig_seq_len // num_frames
+                audio_emb_global_flat = cached_audio_emb_global_flat
+                attn_audio_emb = cached_attn_audio_emb
+            else:
+                tokens_per_frame = 0
+                audio_emb_global_flat = None
+                attn_audio_emb = None
+
+            m_curr = (
+                (self.blocks[0].modulation.float().unsqueeze(2) + e0_fp32)
+                .transpose(0, 1)
+                .contiguous()
+            )
+            norm1_x = wan_s2v_seg_ln_mod(x, m_curr[0], m_curr[1], seg_cut, self.eps)
+
+            for idx, block in enumerate(self.blocks):
+                y = block.self_attn(
+                    norm1_x,
+                    seq_lens,
+                    grid_sizes,
+                    self.pre_compute_freqs,
+                    num_replicated_suffix=num_replicated_suffix,
+                    cos_sin=cos_sin,
+                )
+                w3 = block.norm3._cached_fp32_param(
+                    "_weight_fp32_cache", block.norm3.weight, x.device
+                )
+                b3 = block.norm3._cached_fp32_param(
+                    "_bias_fp32_cache", block.norm3.bias, x.device
+                )
+                x, norm3_x = wan_s2v_seg_gate_res_affine_ln(
+                    x, y, m_curr[2], w3, b3, seg_cut, block.norm3.eps
+                )
+                cross = block.cross_attn(norm3_x, context, None)
+                x, norm2_x = wan_s2v_res_add_seg_ln_mod(
+                    x, cross, m_curr[3], m_curr[4], seg_cut, self.eps
+                )
+                y = block.ffn(norm2_x)
+
+                is_injected = idx in self.audio_injector.injected_block_id
+                has_next = (idx + 1) < num_layers
+
+                if not is_injected and has_next:
+                    m_next = (
+                        (self.blocks[idx + 1].modulation.float().unsqueeze(2) + e0_fp32)
+                        .transpose(0, 1)
+                        .contiguous()
+                    )
+                    x, norm1_x = wan_s2v_seg_gate_res_next_ln_mod(
+                        x, y, m_curr[5], m_next[0], m_next[1], seg_cut, self.eps
+                    )
+                    m_curr = m_next
+                elif is_injected and can_fuse_adain:
+                    audio_attn_id = self.audio_injector.injected_block_id[idx]
+                    adain_layer = self.audio_injector.injector_adain_layers[
+                        audio_attn_id
+                    ]
+                    adain_shift, adain_scale = self._get_cached_adain_mod(
+                        audio_attn_id, audio_emb_global_flat
+                    )
+                    x, adain_out = wan_s2v_seg_gate_res_adain_prefix(
+                        x,
+                        y,
+                        m_curr[5],
+                        adain_shift,
+                        adain_scale,
+                        seg_cut,
+                        orig_seq_len,
+                        num_frames,
+                        adain_layer.norm.eps,
+                    )
+                    residual_out = self.audio_injector.injector[audio_attn_id](
+                        x=adain_out.view(b_sz * num_frames, tokens_per_frame, d_dim),
+                        context=attn_audio_emb,
+                        context_lens=None,
+                    ).view(b_sz, orig_seq_len, d_dim)
+                    if has_next:
+                        m_next = (
+                            (
+                                self.blocks[idx + 1].modulation.float().unsqueeze(2)
+                                + e0_fp32
+                            )
+                            .transpose(0, 1)
+                            .contiguous()
+                        )
+                        x, norm1_x = wan_s2v_prefix_res_add_seg_ln_mod(
+                            x,
+                            residual_out,
+                            m_next[0],
+                            m_next[1],
+                            seg_cut,
+                            orig_seq_len,
+                            self.eps,
+                        )
+                        m_curr = m_next
+                    elif not sequence_shard_enabled:
+                        head_e = (
+                            self.head.modulation.float() + e.float().unsqueeze(1)
+                        ).chunk(2, dim=1)
+                        head_shift = head_e[0].expand(b_sz, 2, d_dim).contiguous()
+                        head_scale = head_e[1].expand(b_sz, 2, d_dim).contiguous()
+                        _, head_norm_x = wan_s2v_res_add_seg_ln_mod(
+                            x[:, :orig_seq_len],
+                            residual_out,
+                            head_shift,
+                            head_scale,
+                            orig_seq_len,
+                            self.eps,
+                        )
+                        x = self.head.head(head_norm_x)
+                        head_done = True
+                    else:
+                        x[:, :orig_seq_len] = x[:, :orig_seq_len] + residual_out
+                else:
+                    x = wan_s2v_seg_gate_res(x, y, m_curr[5], seg_cut)
+                    x = self.after_transformer_block(idx, x)
+                    if has_next:
+                        m_next = (
+                            (
+                                self.blocks[idx + 1].modulation.float().unsqueeze(2)
+                                + e0_fp32
+                            )
+                            .transpose(0, 1)
+                            .contiguous()
+                        )
+                        norm1_x = wan_s2v_seg_ln_mod(
+                            x, m_next[0], m_next[1], seg_cut, self.eps
+                        )
+                        m_curr = m_next
+        else:
+            kwargs = dict(
+                e=[e0_tensor, seg_cut],
+                seq_lens=seq_lens,
+                grid_sizes=grid_sizes,
+                freqs=self.pre_compute_freqs,
+                context=context,
+                context_lens=None,
+                num_replicated_suffix=num_replicated_suffix,
+                cos_sin=cos_sin,
+            )
+            for idx, block in enumerate(self.blocks):
+                x = block(x, **kwargs)
+                x = self.after_transformer_block(idx, x)
+
+        if not head_done:
+            if sequence_shard_enabled:
+                x_video = sequence_model_parallel_all_gather(
+                    x[:, : self.local_original_seq_len].contiguous(), dim=1
+                )
+                x = torch.cat([x_video, x[:, self.local_original_seq_len :]], dim=1)
+                if seq_shard_pad > 0:
+                    x = x[:, :seq_len_full]
+            x = x[:, : self.original_seq_len]
+            x = self.head(x, e)
         x = self.unpatchify(x, original_grid_sizes)
         return [u.float() for u in x]
 
@@ -1438,6 +2131,8 @@ class WanS2VTransformer3DModel(WanModelS2V, LayerwiseOffloadableModuleMixin):
                     ],
                     dim=1,
                 ).to(device=device)
+        for block in self.blocks:
+            block.self_attn.maybe_pack_qkv()
         return None
 
     def get_default_negative_prompt(self) -> str:

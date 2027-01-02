@@ -31,6 +31,7 @@ from sglang.kernels.ops.diffusion import (
     VIDU_S3_FUSED_OPS,
     VIDU_S3_REFINER_SAGE_ATTENTION,
     WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT,
+    WAN_S2V_FUSED_OPS,
     can_use_linear_gelu,
 )
 from sglang.kernels.ops.diffusion.sites.fused_linear_gelu_site import (
@@ -88,6 +89,29 @@ _ADAPTER_SAFE_FUSIONS = {
 }
 
 
+def _wan_s2v_self_attn():
+    from sglang.multimodal_gen.runtime.managers.forward_context import (
+        set_forward_context,
+    )
+    from sglang.multimodal_gen.runtime.models.dits.wan_s2v import WanS2VSelfAttention
+
+    attn = WanS2VSelfAttention(dim=DIM, num_heads=4, qk_norm=True)
+    seq_lens = torch.tensor([129], dtype=torch.long)
+    angles = torch.linspace(0.0, 1.0, 129 * (DIM // 8), dtype=torch.float64).view(
+        1, 129, 1, DIM // 8
+    )
+    freqs = torch.polar(torch.ones_like(angles), angles)
+
+    def run(site, x):
+        f = freqs.to(device=x.device).expand(x.shape[0], -1, -1, -1)
+        cos = f.real.squeeze(2).contiguous()
+        sin = f.imag.squeeze(2).contiguous()
+        with set_forward_context(current_timestep=0, attn_metadata=None):
+            return site(x, seq_lens, None, f, cos_sin=(cos, sin))
+
+    return attn, ("to_q", "to_k", "to_v"), run
+
+
 def _wan_gelu_mlp():
     site = _WanGELUMLP(DIM, 4 * DIM, prefix="", quant_config=None)
     return site, ("fc_in",), lambda site, x: site(x)
@@ -131,6 +155,12 @@ _LORA_SITES = [
         marks=requires_cuda,
     ),
     pytest.param(QWEN_IMAGE_ADDED_QKV, _qwen_image_added_qkv, id="qwen_added_qkv"),
+    pytest.param(
+        WAN_S2V_FUSED_OPS,
+        _wan_s2v_self_attn,
+        id="wan_s2v_self_attn",
+        marks=requires_cuda,
+    ),
 ]
 
 
