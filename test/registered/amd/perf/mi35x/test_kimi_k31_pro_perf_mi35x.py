@@ -23,7 +23,10 @@ from sglang.test.test_utils import DEFAULT_URL_FOR_TEST, _parse_int_list_env
 # Register for AMD CI - Kimi K3.1 Pro perf benchmark on MI35x (313 s on rocm10
 # with the checkpoint cached by the accuracy step that runs first)
 register_amd_ci(
-    est_time=600, suite="nightly-perf-test-8-gpu-amd-mi35x-kimi-k31-pro", nightly=True
+    est_time=600,
+    suite="nightly-perf-test-8-gpu-amd-mi35x-kimi-k31-pro",
+    nightly=True,
+    disabled="Dropped from the MI35x nightly to free 8-GPU runner time",
 )
 
 KIMI_K31_MODEL_PATH = os.environ.get("KIMI_K31_MODEL_PATH", "moonshotai/Kimi-K3.1-Pro")

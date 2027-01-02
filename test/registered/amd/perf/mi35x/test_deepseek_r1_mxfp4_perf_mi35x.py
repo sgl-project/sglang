@@ -16,6 +16,7 @@ register_amd_ci(
     est_time=18000,
     suite="nightly-perf-test-8-gpu-amd-mi35x-deepseek-r1-mxfp4",
     nightly=True,
+    disabled="Dropped from the MI35x nightly to free 8-GPU runner time",
 )
 
 

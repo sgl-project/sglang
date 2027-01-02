@@ -1018,19 +1018,6 @@ jobs:
           echo "$(<github_summary.md )" >> $GITHUB_STEP_SUMMARY || true
           exit ${TEST_EXIT_CODE:-0}
 
-      - name: Performance Test MI35x ROCm (8-GPU DeepSeek-R1-MXFP4)
-        if: ${{ !cancelled() }}
-        timeout-minutes: 300
-        continue-on-error: true
-        run: |
-          > github_summary.md  # Clear summary file
-          bash scripts/ci/amd/amd_ci_exec.sh -w /sglang-checkout/test \
-            -e SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D=1 \
-            -e GITHUB_STEP_SUMMARY="/sglang-checkout/github_summary.md" \
-            python3 registered/amd/perf/mi35x/test_deepseek_r1_mxfp4_perf_mi35x.py || TEST_EXIT_CODE=$?
-          echo "$(<github_summary.md )" >> $GITHUB_STEP_SUMMARY || true
-          exit ${TEST_EXIT_CODE:-0}
-
   nightly-8-gpu-mi35x-deepseek-r1-mxfp4-tp4:
     name: ${{ format('nightly-8-gpu-mi35x-deepseek-r1-mxfp4-tp4 ({0}, linux-mi35x-gpu-8)', matrix.rocm_version) }}
     strategy:
@@ -1126,19 +1113,6 @@ jobs:
           echo "$(<github_summary.md )" >> $GITHUB_STEP_SUMMARY || true
           exit ${TEST_EXIT_CODE:-0}
 
-      - name: Performance Test MI35x ROCm (8-GPU DeepSeek-R1-MXFP4 KV FP8)
-        if: ${{ !cancelled() }}
-        timeout-minutes: 300
-        continue-on-error: true
-        run: |
-          > github_summary.md  # Clear summary file
-          bash scripts/ci/amd/amd_ci_exec.sh -w /sglang-checkout/test \
-            -e SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D=1 \
-            -e GITHUB_STEP_SUMMARY="/sglang-checkout/github_summary.md" \
-            python3 registered/amd/perf/mi35x/test_deepseek_r1_mxfp4_kv_fp8_perf_mi35x.py || TEST_EXIT_CODE=$?
-          echo "$(<github_summary.md )" >> $GITHUB_STEP_SUMMARY || true
-          exit ${TEST_EXIT_CODE:-0}
-
   nightly-8-gpu-mi35x-deepseek-r1-mxfp4-ar-fusion:
     name: ${{ format('nightly-8-gpu-mi35x-deepseek-r1-mxfp4-ar-fusion ({0}, linux-mi35x-gpu-8)', matrix.rocm_version) }}
     strategy:
@@ -1178,19 +1152,6 @@ jobs:
             -e SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D=1 \
             -e GITHUB_STEP_SUMMARY="/sglang-checkout/github_summary.md" \
             python3 run_suite.py --hw amd --suite nightly-test-8-gpu-amd-mi35x-deepseek-r1-mxfp4-ar-fusion --nightly --timeout-per-file 7200 ${{ (github.event_name == 'schedule' || inputs.continue_on_error) && '--continue-on-error' || '' }} || TEST_EXIT_CODE=$?
-          echo "$(<github_summary.md )" >> $GITHUB_STEP_SUMMARY || true
-          exit ${TEST_EXIT_CODE:-0}
-
-      - name: Performance Test MI35x ROCm (8-GPU DeepSeek-R1-MXFP4 AllReduce Fusion)
-        if: ${{ !cancelled() }}
-        timeout-minutes: 300
-        continue-on-error: true
-        run: |
-          > github_summary.md  # Clear summary file
-          bash scripts/ci/amd/amd_ci_exec.sh -w /sglang-checkout/test \
-            -e SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D=1 \
-            -e GITHUB_STEP_SUMMARY="/sglang-checkout/github_summary.md" \
-            python3 registered/amd/perf/mi35x/test_deepseek_r1_mxfp4_ar_fusion_perf_mi35x.py || TEST_EXIT_CODE=$?
           echo "$(<github_summary.md )" >> $GITHUB_STEP_SUMMARY || true
           exit ${TEST_EXIT_CODE:-0}
 
@@ -1236,8 +1197,8 @@ jobs:
   # ==============================================================================
   # 8-GPU DeepSeek-V4-Flash (MI30x)
   #
-  # Accuracy only: the MI35x jobs below carry the DSV4 perf numbers, and gfx942
-  # has no DSV4 perf baseline to regress against yet. Runs the cookbook's
+  # Accuracy only, like the MI35x jobs below: DSV4 perf runs in the MI35x
+  # fixed-length bench (nightly-benchmark-amd.yml). Runs the cookbook's
   # MI300X Flash FP8 low-latency cell, so it also covers MLA + KV-FP8 on gfx942.
   # ==============================================================================
 
@@ -1315,19 +1276,20 @@ jobs:
           bash scripts/ci/amd/amd_ci_install_dependency.sh --skip-test-time-deps
           bash scripts/ci/amd/amd_ci_exec.sh pip install tabulate
 
-      - name: Accuracy + Performance Test MI35x ROCm (8-GPU DeepSeek-V4-Flash FP8 + FP4, unified_kv_triton)
+      - name: Accuracy Test MI35x ROCm (8-GPU DeepSeek-V4-Flash FP8 + FP4, unified_kv_triton)
         timeout-minutes: 300
         run: |
           > github_summary.md  # Clear summary file
           echo "## SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton" >> github_summary.md
           bash scripts/ci/amd/amd_ci_exec.sh -w /sglang-checkout/test \
             -e SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton \
+            -e SGLANG_DSV4_ACCURACY_ONLY=1 \
             -e SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D=1 \
             -e GITHUB_STEP_SUMMARY="/sglang-checkout/github_summary.md" \
             python3 run_suite.py --hw amd --suite nightly-test-8-gpu-amd-mi35x-deepseek-v4-flash --nightly --timeout-per-file 7200 ${{ (github.event_name == 'schedule' || inputs.continue_on_error) && '--continue-on-error' || '' }}
           echo "$(<github_summary.md )" >> $GITHUB_STEP_SUMMARY || true
 
-      - name: Accuracy + Performance Test MI35x ROCm (8-GPU DeepSeek-V4-Flash FP8 + FP4, triton)
+      - name: Accuracy Test MI35x ROCm (8-GPU DeepSeek-V4-Flash FP8 + FP4, triton)
         if: ${{ !cancelled() }}
         timeout-minutes: 300
         run: |
@@ -1335,6 +1297,7 @@ jobs:
           echo "## SGLANG_HACK_FLASHMLA_BACKEND=triton" >> github_summary.md
           bash scripts/ci/amd/amd_ci_exec.sh -w /sglang-checkout/test \
             -e SGLANG_HACK_FLASHMLA_BACKEND=triton \
+            -e SGLANG_DSV4_ACCURACY_ONLY=1 \
             -e SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D=1 \
             -e GITHUB_STEP_SUMMARY="/sglang-checkout/github_summary.md" \
             python3 run_suite.py --hw amd --suite nightly-test-8-gpu-amd-mi35x-deepseek-v4-flash --nightly --timeout-per-file 7200 ${{ (github.event_name == 'schedule' || inputs.continue_on_error) && '--continue-on-error' || '' }}
@@ -1371,19 +1334,20 @@ jobs:
           bash scripts/ci/amd/amd_ci_install_dependency.sh --skip-test-time-deps
           bash scripts/ci/amd/amd_ci_exec.sh pip install tabulate
 
-      - name: Accuracy + Performance Test MI35x ROCm (8-GPU DeepSeek-V4-Pro FP8 + FP4, unified_kv_triton)
+      - name: Accuracy Test MI35x ROCm (8-GPU DeepSeek-V4-Pro FP8 + FP4, unified_kv_triton)
         timeout-minutes: 480
         run: |
           > github_summary.md  # Clear summary file
           echo "## SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton" >> github_summary.md
           bash scripts/ci/amd/amd_ci_exec.sh -w /sglang-checkout/test \
             -e SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton \
+            -e SGLANG_DSV4_ACCURACY_ONLY=1 \
             -e SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D=1 \
             -e GITHUB_STEP_SUMMARY="/sglang-checkout/github_summary.md" \
             python3 run_suite.py --hw amd --suite nightly-test-8-gpu-amd-mi35x-deepseek-v4-pro --nightly --timeout-per-file 14400 ${{ (github.event_name == 'schedule' || inputs.continue_on_error) && '--continue-on-error' || '' }}
           echo "$(<github_summary.md )" >> $GITHUB_STEP_SUMMARY || true
 
-      - name: Accuracy + Performance Test MI35x ROCm (8-GPU DeepSeek-V4-Pro FP8 + FP4, triton)
+      - name: Accuracy Test MI35x ROCm (8-GPU DeepSeek-V4-Pro FP8 + FP4, triton)
         if: ${{ !cancelled() }}
         timeout-minutes: 480
         run: |
@@ -1391,6 +1355,7 @@ jobs:
           echo "## SGLANG_HACK_FLASHMLA_BACKEND=triton" >> github_summary.md
           bash scripts/ci/amd/amd_ci_exec.sh -w /sglang-checkout/test \
             -e SGLANG_HACK_FLASHMLA_BACKEND=triton \
+            -e SGLANG_DSV4_ACCURACY_ONLY=1 \
             -e SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D=1 \
             -e GITHUB_STEP_SUMMARY="/sglang-checkout/github_summary.md" \
             python3 run_suite.py --hw amd --suite nightly-test-8-gpu-amd-mi35x-deepseek-v4-pro --nightly --timeout-per-file 14400 ${{ (github.event_name == 'schedule' || inputs.continue_on_error) && '--continue-on-error' || '' }}
@@ -1679,25 +1644,6 @@ jobs:
           echo "$(<github_summary.md )" >> $GITHUB_STEP_SUMMARY || true
           exit ${TEST_EXIT_CODE:-0}
 
-      # Shares the job with the eval above so the checkpoint is already cached
-      # and only one 8-GPU MI35x slot is consumed. Step ordering is also the
-      # accuracy gate: a failed eval fails the job before this runs, so
-      # throughput is never measured on a build that got the tokens wrong.
-      # continue-on-error matches every other combined accuracy + perf job here,
-      # so a perf hiccup cannot turn the accuracy result red.
-      - name: Performance Test MI35x ROCm (8-GPU Kimi-K3.1-Pro)
-        if: ${{ !cancelled() }}
-        timeout-minutes: 300
-        continue-on-error: true
-        run: |
-          > github_summary.md  # Clear summary file
-          bash scripts/ci/amd/amd_ci_exec.sh -w /sglang-checkout/test \
-            -e SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D=1 \
-            -e GITHUB_STEP_SUMMARY="/sglang-checkout/github_summary.md" \
-            python3 registered/amd/perf/mi35x/test_kimi_k31_pro_perf_mi35x.py || TEST_EXIT_CODE=$?
-          echo "$(<github_summary.md )" >> $GITHUB_STEP_SUMMARY || true
-          exit ${TEST_EXIT_CODE:-0}
-
   # ==============================================================================
   # 8-GPU Muse Spark Open MXFP4 (MI35x only - native MXFP4 needs gfx95x)
   # ==============================================================================
@@ -1942,11 +1888,10 @@ jobs:
             bash scripts/ci/amd/check_hf_cache_space.sh \
             amd/Qwen3.8-2.4T-A95B-Quark-MXFP4 1250
 
-      # One step, not the usual accuracy/perf pair: both phases live in the
-      # same suite so they launch from one server config. The 2.4T MXFP4
-      # checkpoint is ~1.2 TB and is loaded once per phase, which dominates
-      # wall time well before either the eval or the benchmark starts.
-      - name: Accuracy Test + Performance Test MI35x ROCm (8-GPU Qwen3.8-MXFP4)
+      # Accuracy only: the suite's perf phase is skipped to free runner time.
+      # The 2.4T MXFP4 checkpoint is ~1.2 TB, and its load dominates the
+      # step's wall time.
+      - name: Accuracy Test MI35x ROCm (8-GPU Qwen3.8-MXFP4)
         timeout-minutes: 420
         run: |
           > github_summary.md  # Clear summary file
