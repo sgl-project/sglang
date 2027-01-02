@@ -1422,6 +1422,9 @@ class Envs:
     SGLANG_ROCM_USE_MULTI_STREAM = EnvBool(False)
     SGLANG_ROCM_SMALLM_MOE = EnvBool(True)
     SGLANG_ROCM_SMALLM_FP8_BS = EnvBool(True)
+    # The gfx950 Gluon QSA decode scorer and radix top-k may break threshold ties
+    # differently from the default path.
+    SGLANG_ROCM_GFX950_QSA_INDEXER = EnvBool(False)
     # gfx950 GLM-5.3 prefill sparse attention reads the KV pool through a window below
     # 2 GiB so Triton keeps its buffer-op lowering (kernels/ops/attention/dsa/triton_sparse_mla)
     SGLANG_ROCM_SPARSE_MLA_KV_WINDOW = EnvBool(True)
