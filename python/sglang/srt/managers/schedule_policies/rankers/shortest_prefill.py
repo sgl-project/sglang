@@ -250,10 +250,14 @@ class ShortestPrefillFirstRanker(BaseRanker):
 
         waiting_queue.sort(key=key)
         self._sort_calls += 1
-        if waiting_queue and self._sort_calls % 128 == 1:
-            self._log(waiting_queue)
+        if (
+            waiting_queue
+            and self._sort_calls % 128 == 1
+            and logger.isEnabledFor(logging.INFO)
+        ):
+            self._log(waiting_queue, processed_tokens=processed_tokens)
 
-    def _log(self, waiting_queue: List[Req]) -> None:
+    def _log(self, waiting_queue: List[Req], *, processed_tokens: int) -> None:
         tiers = ""
         if self.tiers is not None:
             counts = [0, 0, 0, 0]
@@ -263,9 +267,13 @@ class ShortestPrefillFirstRanker(BaseRanker):
                 f" hard_aged={counts[HARD_AGED]} small={counts[SMALL]}"
                 f" soft_aged={counts[SOFT_AGED]} rest={counts[REST]}"
             )
+        earliest = min(r.arrival_processed_tokens for r in waiting_queue)
         logger.info(
-            "Experimental shortest-prefill-first: queue=%d shortest_uncached=%d%s",
+            "Experimental shortest-prefill-first: queue=%d shortest_uncached=%d%s"
+            " max_waited_prefill_tokens=%d aging_factor=%g",
             len(waiting_queue),
             prefill_work(self.tree_cache, waiting_queue[0]),
             tiers,
+            max(0, processed_tokens - earliest),
+            self.aging_factor,
         )

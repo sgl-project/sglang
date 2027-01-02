@@ -151,7 +151,7 @@ class Schedule(msgspec.Struct):
     ] = "fcfs"
     shortest_prefill_aging_factor: A[
         float,
-        "With --schedule-policy shortest-prefill-first, each prefill token processed while a request waits lowers its rank by this many tokens, bounding its wait to about its uncached length divided by the factor, in processed tokens. 0 disables aging.",
+        "With --schedule-policy shortest-prefill-first, each prefill token processed while a request waits lowers its score by this amount. The default (0) disables token-based aging. Without token-based aging or age caps, a steady stream of short requests can delay a long uncached prompt indefinitely.",
     ] = 0.0
     shortest_prefill_small_bypass_tokens: A[
         int,
