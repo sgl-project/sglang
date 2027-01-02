@@ -185,6 +185,11 @@ def handle_kv_cache_sharding(server_args: Any, gpu_mem: Optional[float] = None) 
             "workers: a rank's pool holds only its stripe of every cached "
             "page, which is incompatible with local decode."
         )
+    if cfg.enable_pd_role_switch:
+        raise ValueError(
+            "--enable-kv-cache-sharding does not support --enable-pd-role-switch: "
+            "the sharded pool and allocator cannot serve decode after a role switch."
+        )
     if cfg.speculative_algorithm is not None:
         model_config = model_config_of(server_args)
         # PP1 is checked once by the DSA backend gate below.
