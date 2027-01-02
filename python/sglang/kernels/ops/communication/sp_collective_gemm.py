@@ -106,6 +106,16 @@ def _check_inputs(x, weight, group):
     return world, dist.get_rank(group)
 
 
+def _stage_local(
+    ws: SPCollectiveGemmWorkspace, local: torch.Tensor, prior_collective: bool
+) -> None:
+    # Peers may still read the previous shard unless a TP collective ran since.
+    if not prior_collective:
+        ws.handle.barrier(channel=0)
+    # copy_ is a no-op when the producer already wrote into storage.
+    ws.storage[: local.shape[0]].copy_(local)
+
+
 def _all_gather_matmul_cublas(
     local: torch.Tensor,
     weight: torch.Tensor,
@@ -113,23 +123,23 @@ def _all_gather_matmul_cublas(
     rank: int,
     rows: int,
     out: torch.Tensor,
+    prior_collective: bool,
 ) -> None:
-    """Overlap peer copies with per-shard GEMMs using cuStreamWaitValue32."""
+    """Overlap NVLink peer copies with cuBLAS GEMMs, joined by CUDA events."""
     import cuda.bindings.driver as cuda
 
-    padded, k = local.shape
-    gathered = ws.gathered[: padded * ws.world]
+    k = local.shape[1]
+    gathered = ws.gathered[: rows * ws.world]
     main = torch.cuda.current_stream()
-    # Protect the previous invocation's peer reads, then publish the new shard.
+    _stage_local(ws, local, prior_collective)
     ws.handle.barrier(channel=0)
-    ws.storage[:padded].copy_(local)
-    ws.flags.zero_()
-    ws.handle.barrier(channel=0)
+
     # Capture the staging dependency before GEMMs wait on the copy stream.
     ws.copy_stream.wait_stream(main)
-    size = padded * k * local.element_size()
-    flag_base = ws.flags.data_ptr()
-    flag_bytes = ws.flags.element_size()
+    size = rows * k * local.element_size()
+    weight_t = weight.t()
+    copy_events = ws.copy_events
+
     with torch.cuda.stream(ws.copy_stream):
         stream = cuda.CUstream(ws.copy_stream.cuda_stream)
         for step in range(1, ws.world):
@@ -142,35 +152,17 @@ def _all_gather_matmul_cublas(
             )
             if status != cuda.CUresult.CUDA_SUCCESS:
                 raise RuntimeError(f"SP cuBLAS peer copy failed: {status}")
-            # Default flags fence the peer copy's writes before publishing readiness.
-            (status,) = cuda.cuStreamWriteValue32(
-                stream, cuda.CUdeviceptr(flag_base + peer * flag_bytes), 1, 0
-            )
-            if status != cuda.CUresult.CUDA_SUCCESS:
-                raise RuntimeError(f"SP cuBLAS readiness flag set failed: {status}")
-    weight_t = weight.t()
-    main_stream = cuda.CUstream(main.cuda_stream)
-    for step in range(ws.world):
+            copy_events[step - 1].record(ws.copy_stream)
+
+    torch.mm(local, weight_t, out=out[rank * rows : (rank + 1) * rows])
+    for step in range(1, ws.world):
         peer = (rank + step) % ws.world
-        if step:
-            (status,) = cuda.cuStreamWaitValue32(
-                main_stream,
-                cuda.CUdeviceptr(flag_base + peer * flag_bytes),
-                1,
-                cuda.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_EQ,
-            )
-            if status != cuda.CUresult.CUDA_SUCCESS:
-                raise RuntimeError(f"SP cuBLAS readiness wait failed: {status}")
-        # Keep communication padded, but write valid rows directly to compact output.
-        # The local shard is already staged; only remote shards need gathering.
+        main.wait_event(copy_events[step - 1])
         torch.mm(
-            ws.storage[:rows]
-            if step == 0
-            else gathered[peer * padded : peer * padded + rows],
+            gathered[peer * rows : (peer + 1) * rows],
             weight_t,
             out=out[peer * rows : (peer + 1) * rows],
         )
-    main.wait_stream(ws.copy_stream)
 
 
 def all_gather_matmul(
@@ -180,10 +172,13 @@ def all_gather_matmul(
     *,
     workspace: Callable[..., SPCollectiveGemmWorkspace],
     backend: str = "auto",
+    prior_collective: bool = False,
 ):
     """all_gather(x, dim=0) @ weight.T, with shape-based backend selection.
 
     Backend overrides must agree across ranks and are fixed at graph capture.
+    prior_collective=True skips the peer-read barrier; only pass it when a TP
+    collective ran on every rank since the previous call.
     """
     import cuda.bindings.driver as cuda
     import cutlass
@@ -204,14 +199,17 @@ def all_gather_matmul(
     if backend == "auto":
         backend = "cublas" if _use_ag_cublas(x, world) else "cutlass"
     mma_m, mma_n, use_2cta, cluster = _ag_tile(n)
-    local = _pad_shards(x.contiguous(), 1, mma_m)
+    x = x.contiguous()
+    if backend == "cublas":
+        ws = workspace("ag", group, rows, k, x, mma_m)
+        out = x.new_empty((rows * world, n))
+        _all_gather_matmul_cublas(x, weight, ws, rank, rows, out, prior_collective)
+        return out
+
+    local = _pad_shards(x, 1, mma_m)
     padded = local.shape[0]
     ws = workspace("ag", group, padded, k, x, mma_m)
     gathered = ws.gathered[: padded * world]
-    if backend == "cublas":
-        out = x.new_empty((rows * world, n))
-        _all_gather_matmul_cublas(local, weight, ws, rank, rows, out)
-        return out
 
     out = x.new_empty((padded * world, n))
     a, b, c = _tensor(gathered), _tensor(weight), _tensor(out)
@@ -243,10 +241,7 @@ def all_gather_matmul(
         _compiled[key] = fn, flag_fn
     fn, flag_fn = _compiled[key]
 
-    # First barrier protects the previous invocation's peer reads; the second
-    # publishes the new local shard. Never reset flags while a peer uses them.
-    ws.handle.barrier(channel=0)
-    ws.storage[:padded].copy_(local)
+    _stage_local(ws, local, prior_collective)
     ws.flags.zero_()
     ws.handle.barrier(channel=0)
     gathered[rank * padded : (rank + 1) * padded].copy_(local)
