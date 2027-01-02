@@ -609,6 +609,7 @@ register_op(
     module="inkling_rel_proj",
 )
 register_op("gemm.fused_hc_mix", KernelBackend.TRITON, spec.CUDA_ONLY, module="hc_mix")
+register_op("gemm.hc_mix_gfx942", KernelBackend.TRITON, spec.HIP_ONLY)
 for _fn in ("hc_fused_mix", "hc_apply_inject"):
     register_op(
         f"gemm.{_fn}", KernelBackend.FLYDSL, spec.HIP_ONLY, module="hc_fused_flydsl"
