@@ -98,6 +98,17 @@ def _interleave_l1_weight_only(weight: torch.Tensor, gran: int = 8) -> torch.Ten
     return torch.stack([gate, up], dim=2).reshape(num_groups, n, *rest)
 
 
+def _interleave_l1_weight_inplace(w13: torch.Tensor, *, chunk_size: int) -> None:
+    num_experts, rows, hidden = w13.shape
+    # One int64 row spans the eight FP8 rows in a DeepGEMM gate/up block.
+    blocks = w13.view(torch.int64).view(num_experts, 2, rows // 16, hidden)
+    scratch = blocks.new_empty((chunk_size, rows // 16, 2, hidden))
+    for chunk in blocks.split(chunk_size):
+        buf = scratch[: chunk.size(0)]
+        buf.copy_(chunk.transpose(1, 2))
+        chunk.copy_(buf.view_as(chunk))
+
+
 def build_sm90_mega_moe_experts_weights(experts) -> None:
     if getattr(experts, "_mega_moe_weights_built", False):
         return
@@ -138,8 +149,15 @@ def build_sm90_mega_moe_experts_weights(experts) -> None:
         f"expected {expected_k_groups_2} (k2={k2}, group_k={scale_group_k})"
     )
 
-    w13_interleaved = _interleave_l1_weight_only(w13)
-    experts.w13_weight.data = w13_interleaved
+    # H800 tuning used chunks of eight experts with at least 2 MiB of W13 each.
+    chunk_size = 8
+    full_storage = w13.is_contiguous() and w13.nbytes == w13.untyped_storage().nbytes()
+    use_chunks = num_groups > chunk_size and n1 * k1 >= 2 * 1024**2
+    if w13.is_cuda and full_storage and use_chunks:
+        _interleave_l1_weight_inplace(w13, chunk_size=chunk_size)
+    else:
+        experts.w13_weight.data = _interleave_l1_weight_only(w13)
+
     experts.mega_l1_weights = (
         experts.w13_weight.data,
         experts.w13_weight_scale_inv.data,
