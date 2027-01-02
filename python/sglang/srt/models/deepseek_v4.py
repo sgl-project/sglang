@@ -2707,7 +2707,13 @@ class MQALayer(MqaAttentionBase):
         else:
             q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
             if _is_hip:
-                q, q_lora, fuse_q_rope, self._hip_q_rope_freqs = _hip.compute_q_b(
+                (
+                    q,
+                    q_lora,
+                    fuse_q_rope,
+                    self._hip_q_rope_freqs,
+                    self._hip_q_quant,
+                ) = _hip.compute_q_b(
                     self,
                     q_lora,
                     q_for_wqb,
@@ -3068,6 +3074,7 @@ class MQALayer(MqaAttentionBase):
         attn_sink = self._local_attn_sink(kernel_num_heads)
 
         q_rope_freqs = None
+        q_quant = None
         if enable_decode_dp_for_prefill_cp:
             q, kv = self._forward_prepare_decode_dp_for_prefill_cp(
                 x, positions, forward_batch, attn_backend, query_layout, q_out, x_quant
@@ -3116,6 +3123,7 @@ class MQALayer(MqaAttentionBase):
             kv = None
         else:
             self._hip_q_rope_freqs = None
+            self._hip_q_quant = None
             q, kv = self._forward_prepare(
                 x,
                 positions,
@@ -3129,6 +3137,8 @@ class MQALayer(MqaAttentionBase):
             )
             # set by _forward_prepare when q comes back unroped for the attention to rope
             q_rope_freqs, self._hip_q_rope_freqs = self._hip_q_rope_freqs, None
+            # set by _forward_prepare when wq_b's epilogue already ropes and quantizes q: q is q8
+            q_quant, self._hip_q_quant = self._hip_q_quant, None
 
         if unified_fp8_prefill and is_cp_active(forward_batch):
             # kv is the packed noPE half the fused prefill store left on the kv slot.
@@ -3223,6 +3233,8 @@ class MQALayer(MqaAttentionBase):
                 attn_kwargs = {} if inv_rope is None else {"inv_rope": inv_rope}
                 if q_rope_freqs is not None:
                     attn_kwargs["q_rope_freqs"] = q_rope_freqs
+                if q_quant is not None:
+                    attn_kwargs["q_quant"] = q_quant
                 if enable_decode_dp_for_prefill_cp:
                     attn_kwargs["query_layout"] = query_layout
                 o = attn_backend.forward(
