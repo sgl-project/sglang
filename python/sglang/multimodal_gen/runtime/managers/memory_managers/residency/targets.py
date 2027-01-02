@@ -284,23 +284,6 @@ def layerwise_host_pin_capacity_bytes(
     return total
 
 
-def _layerwise_offloaded_bytes(module: LayerwiseOffloadableModuleMixin) -> int:
-    return sum(
-        sum(manager.layer_weight_bytes().values())
-        for manager in module.layerwise_offload_managers
-        if manager.enabled
-    )
-
-
-def component_resident_size_bytes(module: nn.Module, residency_mode: str) -> int:
-    """GPU weight bytes used by a resident version of this component."""
-    if residency_mode == LAYERWISE_OFFLOAD:
-        if not isinstance(module, LayerwiseOffloadableModuleMixin):
-            return 0
-        return _layerwise_offloaded_bytes(module)
-    return _module_weight_bytes(module)
-
-
 def _resolve_layerwise_policies(
     managers: Sequence,
     residency_policies: tuple[str, ...] | None,

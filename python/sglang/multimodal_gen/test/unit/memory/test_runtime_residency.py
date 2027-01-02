@@ -312,8 +312,6 @@ def _shrunken_report(**overrides) -> RankResidencyReport:
             "transformer": _gib(10),
             "text_encoder": _gib(7),
         },
-        peak_allocation_limit_bytes=_gib(13),
-        phase_allocation_limit_bytes={"denoise": _gib(13)},
         planning_headroom_correction_bytes=_gib(1),
         candidates=candidates,
     )
@@ -577,11 +575,7 @@ class TestShrunkenBudgetPlanning:
             _shrunken_report(),
             calibrated_residents=frozenset({"transformer"}),
         )
-        assert (
-            prepared.enforce_measured_budget and not prepared.require_feasible_placement
-        )
-        assert prepared.peak_allocation_limit_bytes is None
-        assert prepared.phase_allocation_limit_bytes == {}
+        assert prepared.enforce_measured_budget
         assert prepared.active_components_by_phase == {
             "text": ("text_encoder", "transformer"),
             "denoise": ("transformer",),
@@ -1198,7 +1192,6 @@ class TestRuntimeResidencyWorker:
             reason="t",
         )
         assert seen[0].enforce_measured_budget
-        assert seen[0].peak_allocation_limit_bytes is None
         assert seen[0].estimated_peak_bytes_by_phase["denoise"] == _gib(15)
         assert invalidated == [["transformer"]]
         assert w._runtime_residency.rounds[0].applied == applied
@@ -1487,7 +1480,6 @@ class TestRuntimeResidencyWorker:
                     int(req.num_inference_steps),
                 ),
                 baseline_allocated_bytes=_gib(1.0),
-                baseline_reserved_bytes=_gib(2.0),
                 succeeded=succeeded,
                 budget_bytes=_gib(24.0),
             )

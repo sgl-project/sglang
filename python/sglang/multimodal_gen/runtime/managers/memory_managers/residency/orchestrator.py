@@ -27,7 +27,6 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.calibratio
     validate_probe_a,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.planner import (
-    current_placement_allocation_limit_shortfall_bytes,
     current_placement_reserve_deficit_bytes,
     plan_auto_residency,
 )
@@ -153,15 +152,11 @@ def format_calibration_timing(records: Sequence[WarmupMemoryRecord]) -> str:
         if ms >= 100
     )
     steps = ", ".join(f"{ms / 1000:.2f}" for ms in record.step_duration_ms)
-    iterations = ", ".join(
-        f"{name}={measured}->{target}"
-        for name, (measured, target) in record.stage_iterations.items()
-    )
     return (
         f"calibration timing ({record.width}x{record.height}x{record.num_frames}f, "
         f"{record.num_inference_steps} steps): "
         f"total={record.total_duration_ms / 1000:.1f}s; "
-        f"stages: {stages}; steps: [{steps}]; iterations: {iterations}"
+        f"stages: {stages}; steps: [{steps}]"
     )
 
 
@@ -705,14 +700,10 @@ class AutoResidencyController:
             )
 
         reserve_deficit_bytes = current_placement_reserve_deficit_bytes(reports)
-        allocation_shortfall_bytes = current_placement_allocation_limit_shortfall_bytes(
-            reports
-        )
         # Non-OOM zero-device-growth transitions (e.g. component-offload ->
         # snapshot-offload or HostPin repinning) may run on tight cards where
         # the baseline already dipped into the explicit reserve; tolerate that
-        # existing reserve deficit without ever relaxing frozen peak/phase
-        # allocation limits.
+        # existing reserve deficit.
         allowed_shortfall_bytes = (
             plan.current_placement_reserve_shortfall_bytes
             if not (recovering_from_oom or plan.recovering_from_oom)
@@ -721,10 +712,7 @@ class AutoResidencyController:
             )
             else 0
         )
-        excess_bytes = max(
-            allocation_shortfall_bytes,
-            max(0, reserve_deficit_bytes - allowed_shortfall_bytes),
-        )
+        excess_bytes = max(0, reserve_deficit_bytes - allowed_shortfall_bytes)
         if excess_bytes > 0:
             shortfall_gib = excess_bytes / GIB_BYTES
             if self.is_output_rank:

@@ -368,11 +368,9 @@ def test_atomic_json_roundtrip_permissions_corrupt_fail_closed_and_invalidation(
     records = [
         msgspec.structs.replace(
             _record(num_inference_steps=4),
-            baseline_reserved_bytes=2 * GIB_BYTES,
             phase_prefetched_components={"0:encode": ("dit",)},
             phase_full_weight_transition_components={"1:denoise": ("dit",)},
             step_duration_ms_by_stage={"DenoisingStage": (700.0, 600.0, 600.0, 600.0)},
-            stage_iterations={"DenoisingStage": (4, 20)},
         ),
         _record(width=1280, height=720, num_frames=81, num_inference_steps=4),
         _record(num_inference_steps=2),
@@ -393,6 +391,19 @@ def test_atomic_json_roundtrip_permissions_corrupt_fail_closed_and_invalidation(
         key, rank=0, expected_world_size=2, cache_root=tmp_path
     )
     assert loaded == original
+
+    # Legacy v1 cache entries containing retired WarmupMemoryRecord fields
+    # still decode cleanly because msgspec ignores unknown fields by default.
+    legacy = json.loads(path.read_text(encoding="utf-8"))
+    legacy["records"][0]["baseline_reserved_bytes"] = 2 * GIB_BYTES
+    legacy["records"][0]["stage_iterations"] = {"DenoisingStage": [4, 20]}
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    assert (
+        load_calibration_cache_entry(
+            key, rank=0, expected_world_size=2, cache_root=tmp_path
+        )
+        == original
+    )
 
     # Failed records are rejected on save; path traversal is rejected.
     with pytest.raises(ValueError, match="succeeded"):

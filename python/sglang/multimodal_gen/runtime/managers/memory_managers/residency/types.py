@@ -126,7 +126,6 @@ class WarmupMemoryRecord(msgspec.Struct, frozen=True):
     baseline_allocated_bytes: int
     peak_allocated_bytes: int
     succeeded: bool
-    baseline_reserved_bytes: int = 0
     peak_reserved_bytes: int = 0
     phase_peak_allocated_bytes: dict[str, int] = {}
     phase_active_components: dict[str, tuple[str, ...]] = {}
@@ -140,7 +139,6 @@ class WarmupMemoryRecord(msgspec.Struct, frozen=True):
     stage_duration_ms: dict[str, float] = {}
     step_duration_ms: tuple[float, ...] = ()
     step_duration_ms_by_stage: dict[str, tuple[float, ...]] = {}
-    stage_iterations: dict[str, tuple[int, int]] = {}
 
     def workload_units(self) -> int:
         return max(1, self.width) * max(1, self.height) * max(1, self.num_frames)
@@ -176,10 +174,6 @@ class ResidencyTarget(msgspec.Struct, frozen=True):
     # Delta when the component is already present because of async prefetch,
     # but is not the semantic owner of this phase.
     present_device_delta_bytes: int = 0
-    # Delta for a prefetched component while another component owns the phase.
-    # The ordinary strategies use their active footprint during prefetch, so
-    # None reuses active_device_delta_bytes.
-    concurrent_prefetch_device_delta_bytes: int | None = None
     inactive_device_delta_bytes: int = 0
     # None preserves the historical derived target for hand-built callers:
     # partial layerwise targets remain layerwise, every other option is
@@ -207,11 +201,6 @@ class ResidencyTarget(msgspec.Struct, frozen=True):
         ):
             return LAYERWISE_OFFLOAD
         return RESIDENT
-
-    def concurrent_prefetch_delta(self) -> int:
-        if self.concurrent_prefetch_device_delta_bytes is not None:
-            return self.concurrent_prefetch_device_delta_bytes
-        return self.active_device_delta_bytes
 
     def option_key(self) -> str:
         target_mode = self.target_mode()
@@ -269,10 +258,6 @@ class RankResidencyReport(msgspec.Struct, frozen=True):
     # future growth: the current placement was measured against the physical
     # budget and must not become retroactively infeasible after a rollback.
     planning_headroom_correction_bytes: int = 0
-    # Allocation ceilings fixed by the first successful calibration, kept
-    # apart from the card budget so a later probe cannot raise them.
-    peak_allocation_limit_bytes: int | None = None
-    phase_allocation_limit_bytes: dict[str, int] = {}
     target_workload_measured: bool = False
     observed_reserved_bytes: int = 0
     estimated_peak_bytes_by_phase: dict[str, int] = {}
@@ -304,7 +289,6 @@ class RankResidencyReport(msgspec.Struct, frozen=True):
     # must select a lower-memory complete target state instead of treating the
     # measured zero-delta placement as feasible.
     warmup_oom: bool = False
-    require_feasible_placement: bool = False
     # Free VRAM shrank after startup: enforce the live budget on measured
     # phases without adding synthetic full-weight phases for observed components.
     enforce_measured_budget: bool = False

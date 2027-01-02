@@ -39,11 +39,7 @@ logger = init_logger(__name__)
 def rank_candidates_by_h2d_savings(
     candidates: Iterable[ResidencyTarget],
 ) -> list[ResidencyTarget]:
-    """Biggest per-request H2D savings first; name breaks ties deterministically.
-
-    Shared by the placement plan and the post-request residency hint so both
-    use the same benefit ordering.
-    """
+    """Biggest per-request H2D savings first; name breaks ties deterministically."""
     return sorted(
         candidates,
         key=lambda candidate: (
@@ -127,62 +123,9 @@ def current_placement_reserve_deficit_bytes(
     return max(0, max(shortfalls, default=0))
 
 
-def current_placement_allocation_limit_shortfall_bytes(
-    reports: Iterable[RankResidencyReport],
-) -> int:
-    """Return the largest violation of frozen peak or per-phase allocation limits."""
-    shortfalls = []
-    for report in reports:
-        if report.estimated_peak_bytes is None:
-            continue
-        measured_peak = max(
-            [
-                report.estimated_peak_bytes,
-                *report.estimated_peak_bytes_by_phase.values(),
-            ]
-        )
-        if report.peak_allocation_limit_bytes is not None:
-            shortfalls.append(measured_peak - report.peak_allocation_limit_bytes)
-        for phase_name, phase_peak in report.estimated_peak_bytes_by_phase.items():
-            phase_limit = report.phase_allocation_limit_bytes.get(
-                _phase_base_name(phase_name)
-            )
-            if phase_limit is not None:
-                shortfalls.append(phase_peak - phase_limit)
-    return max(0, max(shortfalls, default=0))
-
-
-def current_placement_reserve_shortfall_bytes(
-    reports: Iterable[RankResidencyReport],
-) -> int:
-    """Return the largest allocation or reserve deficit of the measured placement.
-
-    This checks the placement that just executed without regenerating a
-    candidate frontier or running the optimizer. It is therefore suitable for
-    the single post-adjustment validation pass.
-    """
-    reports = list(reports)
-    return max(
-        current_placement_reserve_deficit_bytes(reports),
-        current_placement_allocation_limit_shortfall_bytes(reports),
-    )
-
-
-def _phase_base_name(phase_name: str) -> str:
-    return phase_name.split(":layout:", 1)[0]
-
-
-def _phase_allocation_limit(report: RankResidencyReport, phase_name: str) -> int | None:
-    return report.phase_allocation_limit_bytes.get(
-        _phase_base_name(phase_name), report.peak_allocation_limit_bytes
-    )
-
-
 def _binding_phase_constraints(
     report: RankResidencyReport,
     candidate_component_names: set[str],
-    *,
-    reserve_bytes: int,
 ) -> list[
     tuple[
         str,
@@ -197,11 +140,9 @@ def _binding_phase_constraints(
     """Keep the binding measured and conservative unobserved phases.
 
     Every candidate has the same device delta in phases with the same active
-    component set, so only the phase with the least remaining budget binds;
-    removing the others reduces the exact optimizer's resource dimension
-    without changing its feasible placements. The remaining budget includes a
-    frozen allocation limit, so a smaller peak can still bind. A short
-    calibration may not reach a later
+    component set, so only the phase with the largest peak binds; removing the
+    others reduces the exact optimizer's resource dimension without changing
+    its feasible placements. A short calibration may not reach a later
     timestep-routed component (for example the second DiT in a two-stage
     denoiser), so give each unobserved candidate a synthetic phase at the
     measured request peak. This prevents permanent residents from being
@@ -221,13 +162,6 @@ def _binding_phase_constraints(
     )
     current_device_bytes = dict(report.current_device_weight_bytes_by_component)
     current_active_bytes = dict(report.current_active_weight_bytes_by_component)
-
-    def tightness(phase_name: str, peak: int) -> tuple[int, str]:
-        limit = report.budget_bytes - reserve_bytes
-        allocation_limit = _phase_allocation_limit(report, phase_name)
-        if allocation_limit is not None:
-            limit = min(limit, allocation_limit)
-        return peak - limit, phase_name
 
     for candidate in report.candidates:
         if (
@@ -316,7 +250,7 @@ def _binding_phase_constraints(
         measured = tuple(sorted(measured_components & candidate_component_names))
         layout = (present, measured, used, prefetched, full_weight_transitions)
         current = binding.get(layout)
-        if current is None or tightness(phase_name, phase_peak) > tightness(*current):
+        if current is None or (phase_peak, phase_name) > (current[1], current[0]):
             binding[layout] = (phase_name, phase_peak)
     observed_components = {
         component_name
@@ -336,7 +270,7 @@ def _binding_phase_constraints(
     )
     synthetic_components = (
         candidate_component_names
-        if report.warmup_oom or report.require_feasible_placement
+        if report.warmup_oom
         else candidate_component_names - observed_components
     )
     for component_name in sorted(synthetic_components):
@@ -360,7 +294,7 @@ def _binding_phase_constraints(
             ),
         )
         current = binding.get(layout)
-        if current is None or tightness(*synthetic)[0] > tightness(*current)[0]:
+        if current is None or synthetic[1] > current[1]:
             binding[layout] = synthetic
     return [
         (
@@ -427,14 +361,6 @@ def _consensus_candidates(
             or len(current) != 1
         ):
             continue
-        concurrent_prefetch_delta = None
-        if any(
-            candidate.concurrent_prefetch_device_delta_bytes is not None
-            for candidate in rank_candidates
-        ):
-            concurrent_prefetch_delta = max(
-                candidate.concurrent_prefetch_delta() for candidate in rank_candidates
-            )
         merged.append(
             ResidencyTarget(
                 component_name=component_names.pop(),
@@ -474,7 +400,6 @@ def _consensus_candidates(
                     candidate.present_device_delta_bytes
                     for candidate in rank_candidates
                 ),
-                concurrent_prefetch_device_delta_bytes=concurrent_prefetch_delta,
                 inactive_device_delta_bytes=max(
                     candidate.inactive_device_delta_bytes
                     for candidate in rank_candidates
@@ -561,14 +486,8 @@ def candidate_phase_device_delta_bytes(
         # on the device. Layerwise offload must materialize every layer for the
         # same update, including non-resident ones.
         return full_device_weight_bytes
-    if name in used_components:
+    if name in used_components or name in prefetched_components:
         return candidate.active_device_delta_bytes
-    if name in prefetched_components:
-        return (
-            candidate.concurrent_prefetch_delta()
-            if used_components
-            else candidate.active_device_delta_bytes
-        )
     if name in present_components:
         return candidate.present_device_delta_bytes
     if candidate.permanent_residency:
@@ -635,11 +554,7 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
 
     candidate_component_names = {candidate.component_name for candidate in candidates}
     phase_constraints = {
-        report.rank: _binding_phase_constraints(
-            report,
-            candidate_component_names,
-            reserve_bytes=reserves_by_rank[report.rank],
-        )
+        report.rank: _binding_phase_constraints(report, candidate_component_names)
         for report in reports
     }
     current_placement_reserve_shortfall = max(
@@ -672,24 +587,12 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
                 - reserves_by_rank[report.rank]
                 - report.planning_headroom_correction_bytes
             )
-            allocation_limit = _phase_allocation_limit(
-                report, resource_name.removeprefix(f"gpu:rank{report.rank}:")
-            )
-            if allocation_limit is not None:
-                available = min(
-                    available,
-                    allocation_limit
-                    - phase_peak
-                    - report.planning_headroom_correction_bytes,
-                )
             # A successful measured placement remains a feasible zero-delta
             # baseline even when it consumed the reserve. An OOM placement is
             # different: preserving the negative shortfall forces the complete
             # target-state solve to release enough memory before retrying.
             enforce_rank_feasibility = (
-                report.warmup_oom
-                or report.require_feasible_placement
-                or report.enforce_measured_budget
+                report.warmup_oom or report.enforce_measured_budget
             )
             resource_budgets[resource_name] = (
                 available if enforce_rank_feasibility else max(0, available)
@@ -700,10 +603,6 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
     if has_device_transition_options:
         for report in reports:
             transition_limit = report.budget_bytes - reserves_by_rank[report.rank]
-            if report.peak_allocation_limit_bytes is not None:
-                transition_limit = min(
-                    transition_limit, report.peak_allocation_limit_bytes
-                )
             resource_budgets[f"gpu:rank{report.rank}:placement-transition"] = max(
                 0, transition_limit - report.device_transition_allocated_bytes
             )

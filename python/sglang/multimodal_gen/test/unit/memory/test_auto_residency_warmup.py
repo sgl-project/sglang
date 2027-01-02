@@ -248,7 +248,6 @@ def _record(
     layerwise_layer_uses_by_stage: (
         dict[str, dict[str, dict[str, tuple[int, ...]]]] | None
     ) = None,
-    stage_iterations: dict[str, tuple[int, int]] | None = None,
 ) -> WarmupMemoryRecord:
     return WarmupMemoryRecord(
         width=width,
@@ -263,7 +262,6 @@ def _record(
         phase_used_components=phase_used_components or {},
         layerwise_layer_uses=layerwise_layer_uses or {},
         layerwise_layer_uses_by_stage=layerwise_layer_uses_by_stage or {},
-        stage_iterations=stage_iterations or {},
     )
 
 
@@ -557,14 +555,14 @@ def test_undeclared_video_model_fits_calls_and_timing_from_blackbox_probe():
 
 
 def test_single_iteration_probe_counts_repeated_stage_layers_per_iteration():
-    """A 2-step probe that runs steps-1=1 iteration sees each layer once; in a
-    repeated stage that count scales to the target iterations, not one-shot."""
+    """A 1-step probe sees each layer once; in a repeated stage that count
+    scales to the target iterations, not one-shot."""
     stage = "CustomDenoisingStage"
     record = _record(
         width=864,
         height=480,
         num_frames=124,
-        num_inference_steps=2,
+        num_inference_steps=1,
         phase_used_components={
             f"7:{stage}:use:transformer": ("transformer",),
             "2:TextEncodingStage:use:text_encoder": ("text_encoder",),
@@ -577,14 +575,13 @@ def test_single_iteration_probe_counts_repeated_stage_layers_per_iteration():
             stage: {"transformer": {"blocks": (1, 1, 1)}},
             "TextEncodingStage": {"text_encoder": {"layers": (1, 1)}},
         },
-        stage_iterations={stage: (1, 19)},
     )
     uses = estimate_layerwise_layer_uses(
         records=[record],
         target_units=None,
         target_num_inference_steps=20,
     )
-    assert uses["transformer"] == {"blocks": (19, 19, 19)}
+    assert uses["transformer"] == {"blocks": (20, 20, 20)}
     assert uses["text_encoder"] == {"layers": (1, 1)}
 
 

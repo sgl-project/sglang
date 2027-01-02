@@ -1135,7 +1135,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             else None
         )
         warmup_baseline_allocated_bytes = 0
-        warmup_baseline_reserved_bytes = 0
         warmup_budget_bytes = 0
         layerwise_usage_tracker: LayerwiseUsageTracker | None = None
         try:
@@ -1150,9 +1149,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             if measure_server_warmup:
                 warmup_baseline_allocated_bytes = (
                     torch.get_device_module().memory_allocated()
-                )
-                warmup_baseline_reserved_bytes = (
-                    torch.get_device_module().memory_reserved()
                 )
                 warmup_budget_bytes = self._auto_residency_budget_bytes()
                 layerwise_usage_tracker = self._layerwise_usage_tracker(req)
@@ -1362,7 +1358,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                     req=req,
                     workload=warmup_workload,
                     baseline_allocated_bytes=warmup_baseline_allocated_bytes,
-                    baseline_reserved_bytes=warmup_baseline_reserved_bytes,
                     succeeded=output_batch is not None and output_batch.error is None,
                     layerwise_layer_uses=layerwise_layer_uses,
                     layerwise_layer_uses_by_stage=layerwise_layer_uses_by_stage,
@@ -1534,7 +1529,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         req: Req,
         workload: tuple[int, int, int, int],
         baseline_allocated_bytes: int,
-        baseline_reserved_bytes: int,
         succeeded: bool,
         layerwise_layer_uses: dict[str, dict[str, tuple[int, ...]]] | None = None,
         layerwise_layer_uses_by_stage: (
@@ -1595,7 +1589,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 baseline_allocated_bytes=int(baseline_allocated_bytes),
                 peak_allocated_bytes=request_allocated_peak,
                 succeeded=succeeded,
-                baseline_reserved_bytes=int(baseline_reserved_bytes),
                 peak_reserved_bytes=request_reserved_peak,
                 phase_peak_allocated_bytes={
                     phase: peak.allocated_bytes for phase, peak in phase_peaks.items()
@@ -1831,16 +1824,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             server_args=self.server_args,
             constant_weight_bytes=weight_floor_bytes,
         )
-        requested_units = (
-            max(1, int(req.width or 1))
-            * max(1, int(req.height or 1))
-            * max(1, int(req.num_frames or 1))
-        )
-        estimate = estimate_default_workload_peak_bytes(
-            records=probe_records,
-            target_units=requested_units,
-            constant_weight_bytes=weight_floor_bytes,
-        )
         # Ranks see different free memory and hold different records; the
         # forward must run one shape everywhere, so the most cautious rank wins.
         agreed = torch.tensor([steps], dtype=torch.int64, device=device)
@@ -1857,6 +1840,11 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 break
             fitted = lighter
         if self.is_output_rank:
+            estimate = estimate_default_workload_peak_bytes(
+                records=probe_records,
+                target_units=_probe_workload_units(req),
+                constant_weight_bytes=weight_floor_bytes,
+            )
             logger.warning(
                 "Auto residency probe %s would not fit: extrapolated peak %.1f GiB "
                 "against %.1f GiB budget; probing at %s instead",
@@ -2657,11 +2645,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         measured_component_stages: Mapping[str, tuple[str, ...]],
     ) -> set[str]:
         successful = [record for record in records if record.succeeded]
-        explicitly_repeated_stages = {
-            stage_name
-            for record in successful
-            for stage_name in record.stage_iterations
-        }
         repeated_components = {
             component_name
             for component_name in layerwise_layer_uses
@@ -2671,11 +2654,8 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             component_name
             for component_name, stage_names in measured_component_stages.items()
             if any(
-                stage_name in explicitly_repeated_stages
-                or (
-                    stage_name.endswith("DenoisingStage")
-                    and not stage_name.endswith("BeforeDenoisingStage")
-                )
+                stage_name.endswith("DenoisingStage")
+                and not stage_name.endswith("BeforeDenoisingStage")
                 for stage_name in stage_names
             )
         )

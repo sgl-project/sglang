@@ -9,7 +9,6 @@ from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import msgspec
 import torch
 
 from sglang.multimodal_gen.configs.pipeline_configs import minimax_h3 as video_config
@@ -260,8 +259,6 @@ def _shared_pool_worker(
     worker.is_output_rank = True
     worker._auto_residency_reference_request_duration_ns = None
     worker._auto_residency_reference_probe_duration_ns = None
-    worker._auto_residency_reference_peak_bytes = None
-    worker._auto_residency_reference_phase_peaks = {}
     worker._auto_residency_reference_stage_duration_ns = {}
     worker._auto_residency_reference_component_stages = {}
     worker._auto_residency_repeated_components = set()
@@ -581,22 +578,13 @@ def test_worker_report_reconciles_cache_reservation_credit_and_gb10_promotion(
         assert permanent_by_name["video_vae"].released_cache_bytes == 4 * GIB_BYTES
         assert permanent_by_name["text_encoder"].released_cache_bytes == 0
 
-        plan = plan_auto_residency(
-            reports=[
-                msgspec.structs.replace(
-                    report,
-                    peak_allocation_limit_bytes=None,
-                    phase_allocation_limit_bytes={},
-                )
-            ]
-        )
+        plan = plan_auto_residency(reports=[report])
         chosen = {c.component_name: c.target_residency_mode for c in plan.changes}
         assert chosen.get("transformer") == RESIDENT
         assert "text_encoder" not in chosen
 
-        # Even with the worker's frozen initial allocation limit intact, a fully
-        # mapped component whose released cache covers its weight promotes with zero
-        # net allocation growth directly from the unmodified worker report.
+        # A fully mapped component whose released cache covers its weight promotes
+        # with zero net allocation growth directly from the worker report.
         zero_growth_modules = dict(modules)
         zero_growth_modules["transformer"] = _PoolModule(
             {i: 50 * GIB_BYTES // 50 for i in range(50)}, 50 * GIB_BYTES
@@ -760,15 +748,7 @@ def test_shared_pool_direct_read_vs_page_cache_fallback(monkeypatch):
             direct_dit.h2d_bytes_per_request
             == 50 * DISK_MISS_COST_MULTIPLIER * 50 * GIB_BYTES
         )
-        direct_plan = plan_auto_residency(
-            reports=[
-                msgspec.structs.replace(
-                    direct_report,
-                    peak_allocation_limit_bytes=None,
-                    phase_allocation_limit_bytes={},
-                )
-            ]
-        )
+        direct_plan = plan_auto_residency(reports=[direct_report])
         assert any(
             c.component_name == "transformer" and c.target_mode() == RESIDENT
             for c in direct_plan.changes

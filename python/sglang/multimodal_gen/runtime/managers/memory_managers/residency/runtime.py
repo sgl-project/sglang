@@ -226,9 +226,9 @@ def prepare_runtime_report(
 ) -> RankResidencyReport:
     """Adapt a warmup-derived report for runtime demotion planning.
 
-    Rebases startup phase peaks through prior runtime rounds, drops startup
-    peak caps, enforces the live physical budget, and raises the constrained
-    phase(s) once to cover ``measured_need_bytes`` and ``required_savings_bytes``.
+    Rebases startup phase peaks through prior runtime rounds, enforces the live
+    physical budget, and raises the constrained phase(s) once to cover
+    ``measured_need_bytes`` and ``required_savings_bytes``.
     """
     estimated_peak, phase_peaks, active_by_phase = _rebase_runtime_report(
         report,
@@ -276,8 +276,6 @@ def prepare_runtime_report(
         estimated_peak_bytes_by_phase=phase_peaks,
         active_components_by_phase=active_by_phase,
         enforce_measured_budget=True,
-        peak_allocation_limit_bytes=None,
-        phase_allocation_limit_bytes={},
     )
 
 

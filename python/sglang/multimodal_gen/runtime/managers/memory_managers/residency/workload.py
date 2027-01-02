@@ -222,19 +222,6 @@ def estimate_layerwise_layer_uses(
                             source_steps,
                             target_num_inference_steps,
                         )
-                        for stage_name in component_stages.get(component_name, ()):
-                            if stage_name in record.stage_iterations:
-                                measured_iterations, target_iterations = (
-                                    _stage_iterations(
-                                        record,
-                                        stage_name,
-                                        repeated_stages=repeated_stages,
-                                        target_num_inference_steps=(
-                                            target_num_inference_steps
-                                        ),
-                                    )
-                                )
-                                break
                         if (
                             component_is_repeated
                             and (count > 1 or (count == 1 and measured_iterations <= 1))
@@ -489,10 +476,7 @@ def _two_point_stage_step_behavior(
             lo, hi = min(calls_by_steps), max(calls_by_steps)
             if calls_by_steps[hi] > calls_by_steps[lo]:
                 growing_stages.add(stage_name)
-            elif (
-                calls_by_steps[hi] == calls_by_steps[lo] > 0
-                and stage_name not in representative.stage_iterations
-            ):
+            elif calls_by_steps[hi] == calls_by_steps[lo] > 0:
                 rep_calls = _stage_total_calls(
                     representative, stage_name, stage_components
                 )
@@ -535,7 +519,6 @@ def _repeated_stages(
         if is_dit_component_name(component_name)
         for stage_name in stage_names
     }
-    stages.update(record.stage_iterations)
     stages.update(
         stage_name
         for stage_name in set(record.stage_duration_ms).union(
@@ -554,9 +537,6 @@ def _stage_iterations(
     repeated_stages: set[str],
     target_num_inference_steps: int,
 ) -> tuple[int, int]:
-    explicit = record.stage_iterations.get(stage_name)
-    if explicit is not None:
-        return max(1, explicit[0]), max(1, explicit[1])
     measured = max(1, record.num_inference_steps)
     target = (
         max(1, target_num_inference_steps)

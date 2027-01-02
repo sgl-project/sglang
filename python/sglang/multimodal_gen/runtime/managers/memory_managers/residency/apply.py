@@ -727,7 +727,7 @@ def _rollback_layerwise_change(
     elif not previous_enabled and current_enabled:
         module.disable_offload()
     _restore_auto_residency_mode(adjustment, server_args=server_args)
-    module.restore_layerwise_residency_layout(
+    module.set_layerwise_residency_layout(
         adjustment.previous_layerwise_resident_layers,
         adjustment.previous_layerwise_residency_policies
         or module.layerwise_residency_policies(),
@@ -736,6 +736,6 @@ def _rollback_layerwise_change(
         raise RuntimeError("lost previous layerwise host placement")
     previous_pins = adjustment.previous_layerwise_pinned_layers
     if not restore_pins:
-        return lambda: module.restore_layerwise_pinned_layers(previous_pins)
-    module.restore_layerwise_pinned_layers(previous_pins)
+        return lambda: module.set_layerwise_pinned_layers(previous_pins)
+    module.set_layerwise_pinned_layers(previous_pins)
     return None

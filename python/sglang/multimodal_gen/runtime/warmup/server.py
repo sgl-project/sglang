@@ -15,8 +15,18 @@ from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.nomas import NomasPipelineConfig
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
+    AutoResidencyReq,
+)
 from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
     has_realtime_model_adapter,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
+    PLACEMENT_STATUS_ADJUSTED,
+    PLACEMENT_STATUS_CACHE_HIT,
+    PLACEMENT_STATUS_ROLLBACK_FAILED,
+    PLACEMENT_STATUS_ROLLED_BACK,
+    PLACEMENT_STATUS_VALIDATED,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
     OutputBatch,
@@ -161,13 +171,6 @@ async def _rollback_auto_residency_and_rewarm(
     *,
     context: str = "Post-adjustment calibration failed",
 ) -> None:
-    from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
-        AutoResidencyReq,
-    )
-    from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
-        PLACEMENT_STATUS_ROLLED_BACK,
-    )
-
     logger.warning("%s (%s); rolling back auto residency", context, error)
     rollback = await forward(AutoResidencyReq(action="rollback"))
     if (
@@ -192,16 +195,6 @@ async def maybe_apply_auto_residency(
     fails, the workers roll back and retain the original placement; only a
     failed rollback or fatal device error raises and aborts startup.
     """
-    from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
-        AutoResidencyReq,
-    )
-    from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
-        PLACEMENT_STATUS_ADJUSTED,
-        PLACEMENT_STATUS_ROLLBACK_FAILED,
-        PLACEMENT_STATUS_ROLLED_BACK,
-        PLACEMENT_STATUS_VALIDATED,
-    )
-
     skip_reason = auto_residency_skip_reason(server_args)
     if skip_reason is not None:
         log = logger.info if server_args.performance_mode == "auto" else logger.debug
@@ -212,13 +205,10 @@ async def maybe_apply_auto_residency(
         "Server warmup complete; adjusting component residency for the "
         "default workload (--performance-mode auto)."
     )
-    fail_open = allows_explicit_warmup_residency_calibration(server_args)
 
     try:
         response = await forward(AutoResidencyReq(action="apply"))
     except Exception as error:
-        if not fail_open:
-            raise
         # Fan-out applies sequentially across DP replicas, so an RPC failure
         # on a later replica may leave earlier replicas adjusted. Roll back
         # every replica and rewarm before continuing on the original strategy.
@@ -458,13 +448,6 @@ def _should_check_calibration_cache(
 async def _calibration_cache_hit(
     forward: Callable[..., Awaitable[OutputBatch]],
 ) -> bool:
-    from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
-        AutoResidencyReq,
-    )
-    from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
-        PLACEMENT_STATUS_CACHE_HIT,
-    )
-
     try:
         response = await forward(AutoResidencyReq(action="check_cache"))
     except Exception as error:
