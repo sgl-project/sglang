@@ -551,6 +551,8 @@ The following checks were run on H100 GPUs with the native SGLang Pi0.5 path:
 
 Run a full HTTP or websocket smoke test in your robot deployment environment before using the policy in a closed-loop controller.
 
+To compare server options on identical closed-loop episodes, use [`benchmark/maniskill`](https://github.com/sgl-project/sglang/tree/main/benchmark/maniskill). It pins the episodes and the initial noise of every request and reports the paired success-rate difference with a confidence interval. With `RLinf/RLinf-Pi05-ManiSkill-25Main-SFT` on 2,000 paired ManiSkill episodes on one RTX PRO 6000 Blackwell, the default server succeeded on 57.7%, FP8 prefix projections on 59.1%, `prompt_token_buckets` on 57.1%, `--batching-max-size 8` on 57.9%, and `materialize_dtype` `fp32` on 57.3%, all within 3 points of the default. With three, two, and one denoising steps instead of the checkpoint's four, success fell to 51.9%, 53.4%, and 35.9%.
+
 ## 9. Run in ComfyUI
 
 import { ComfyUISupport } from "/src/snippets/diffusion/comfyui-support.jsx";
