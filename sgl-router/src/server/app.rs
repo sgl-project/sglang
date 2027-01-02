@@ -341,6 +341,14 @@ pub fn build_router_with_body_limit(ctx: Arc<AppContext>, max_body_bytes: usize)
             "/health_generate",
             get(crate::server::routes::worker_info::health_generate),
         );
+    let router = if ctx.config.model.policy == crate::config::PolicyKind::MediaAffinity {
+        router.merge(
+            crate::server::routes::media::routes(max_body_bytes)
+                .layer(middleware::from_fn(log_413)),
+        )
+    } else {
+        router
+    };
     let router = crate::server::routes::unsupported::UNSUPPORTED_PATHS
         .iter()
         .fold(router, |router, path| {

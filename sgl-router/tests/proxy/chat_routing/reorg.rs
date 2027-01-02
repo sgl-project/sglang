@@ -13,6 +13,7 @@ use sgl_router::policies_reorg::{Pick, PickError, PickRequest, Policy, Rejection
 use sgl_router::server::app_context::ChatRouting;
 use std::sync::Mutex;
 
+mod media;
 mod session_aware;
 mod slo;
 

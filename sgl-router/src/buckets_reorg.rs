@@ -332,6 +332,7 @@ impl Bucket {
             cache_namespace: request.cache_namespace,
             session_key: request.session_key,
             routing_key: request.routing_key,
+            media: None,
         };
         group
             .pick_from(engines, &request)

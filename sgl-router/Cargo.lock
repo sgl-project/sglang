@@ -3926,6 +3926,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "memchr",
+ "moka",
  "opentelemetry",
  "opentelemetry-http",
  "opentelemetry-otlp",

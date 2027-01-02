@@ -185,6 +185,9 @@ pub enum PolicyKind {
     /// Selects cache-affine prefill candidates from the configured prefix provider.
     #[value(name = "cache_aware")]
     CacheAware,
+    /// Route media generation by recent shapes and conditioning hashes.
+    #[value(name = "media_affinity")]
+    MediaAffinity,
     /// Pin a request-header routing key to a worker.
     #[value(name = "sticky")]
     Sticky,
