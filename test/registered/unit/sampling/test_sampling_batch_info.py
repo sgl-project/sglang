@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
+from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject, GrammarMask
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.sampling.custom_logit_processor import (
@@ -543,6 +543,144 @@ class TestStepBuilds(CustomTestCase):
         self.assertEqual(entry.rows.tolist(), entry.rows_host)
         self.assertEqual(entry.rows.dtype, torch.long)
         self.assertEqual(len(info.custom_params), 2)
+
+
+class TestMinNewTokensGrammarRescue(CustomTestCase):
+    """Completed grammars must finish cleanly when min_new_tokens masks stop tokens (#57643)."""
+
+    @staticmethod
+    def _mask_grammar(allowed_by_row, call_log=None):
+        """A grammar whose apply_vocab_mask masks every token outside allowed_by_row."""
+        num_rows = len(allowed_by_row)
+        mask = torch.ones((num_rows, VOCAB_SIZE), dtype=torch.bool)
+        for row, allowed in enumerate(allowed_by_row):
+            if allowed is None:
+                mask[row] = False
+            else:
+                for token_id in allowed:
+                    mask[row, token_id] = False
+
+        def on_apply(logits, vocab_mask):
+            if call_log is not None:
+                call_log.append("apply")
+            logits.masked_fill_(vocab_mask, float("-inf"))
+
+        return _StepGrammar(mask, on_apply)
+
+    def test_completed_grammar_rescues_stop_token_below_min_new_tokens(self):
+        eos_id = 3
+        req = make_sampling_req(
+            output_ids=[10, 11],
+            min_new_tokens=10,
+            eos_token_ids={eos_id},
+        )
+        grammar = self._mask_grammar([[eos_id]])
+        info = _make_info(penalties=_real_penalties([req]), grammars=[grammar])
+        logits = torch.full((1, VOCAB_SIZE), 1.5)
+
+        _adjust_before_watermark(logits, info)
+
+        finite = torch.isfinite(logits[0]).nonzero().flatten().tolist()
+        self.assertEqual(finite, [eos_id])
+
+    def test_extendable_grammar_still_enforces_min_new_tokens(self):
+        eos_id = 3
+        ext_id = 7
+        req = make_sampling_req(
+            output_ids=[10, 11],
+            min_new_tokens=10,
+            eos_token_ids={eos_id},
+        )
+        grammar = self._mask_grammar([[eos_id, ext_id]])
+        info = _make_info(penalties=_real_penalties([req]), grammars=[grammar])
+        logits = torch.arange(VOCAB_SIZE, dtype=torch.float32).unsqueeze(0)
+
+        _adjust_before_watermark(logits, info)
+
+        finite = torch.isfinite(logits[0]).nonzero().flatten().tolist()
+        self.assertEqual(finite, [ext_id])
+        self.assertEqual(logits[0, ext_id].item(), float(ext_id))
+
+    def test_mixed_batch_rescues_only_conflicting_row(self):
+        eos_id = 3
+        ext_id = 9
+        req_done = make_sampling_req(
+            output_ids=[10], min_new_tokens=8, eos_token_ids={eos_id}
+        )
+        req_ext = make_sampling_req(
+            output_ids=[10], min_new_tokens=8, eos_token_ids={eos_id}
+        )
+        grammar = self._mask_grammar([[eos_id], [eos_id, ext_id]])
+        info = _make_info(
+            penalties=_real_penalties([req_done, req_ext]),
+            grammars=[grammar, grammar],
+        )
+        logits = torch.full((2, VOCAB_SIZE), 2.5)
+
+        _adjust_before_watermark(logits, info)
+
+        self.assertEqual(
+            torch.isfinite(logits[0]).nonzero().flatten().tolist(), [eos_id]
+        )
+        self.assertEqual(
+            torch.isfinite(logits[1]).nonzero().flatten().tolist(), [ext_id]
+        )
+        self.assertEqual(logits[1, ext_id].item(), 2.5)
+
+    def test_disjoint_grammar_and_min_new_tokens_rows_skip_rescue(self):
+        """A grammar on row 0 and min_new_tokens on row 1 must not trigger a
+        second grammar_mask.apply pass."""
+        eos_id = 3
+        calls = []
+        req_grammar = make_sampling_req(output_ids=[10], eos_token_ids={eos_id})
+        req_min = make_sampling_req(
+            output_ids=[10], min_new_tokens=8, eos_token_ids={eos_id}
+        )
+        grammar = self._mask_grammar([[5], None], call_log=calls)
+        info = _make_info(
+            penalties=_real_penalties([req_grammar, req_min]),
+            grammars=[grammar, None],
+        )
+        logits = torch.ones((2, VOCAB_SIZE))
+
+        _adjust_before_watermark(logits, info)
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(torch.isfinite(logits[0]).nonzero().flatten().tolist(), [5])
+        self.assertTrue(torch.isneginf(logits[1, eos_id]))
+
+    def test_verify_rows_rescues_conflicting_draft_position(self):
+        eos_id = 3
+        ext_id = 6
+        req = make_sampling_req(
+            output_ids=[10], min_new_tokens=8, eos_token_ids={eos_id}
+        )
+        # Position 0 can still extend; position 1 has completed the grammar.
+        grammar = self._mask_grammar([[eos_id, ext_id], [eos_id]])
+        mask = GrammarMask(grammar, grammar._vocab_mask)
+        info = _make_info(penalties=_real_penalties([req]), grammars=[grammar])
+        rows = VerifyRows.block(torch.tensor([[ext_id, eos_id]], dtype=torch.long))
+        logits = torch.full((2, VOCAB_SIZE), 1.0)
+
+        _adjust_before_watermark(logits, info, rows=rows, grammar_mask=mask)
+
+        self.assertEqual(
+            torch.isfinite(logits[0]).nonzero().flatten().tolist(), [ext_id]
+        )
+        self.assertEqual(
+            torch.isfinite(logits[1]).nonzero().flatten().tolist(), [eos_id]
+        )
+
+    def test_no_rescue_without_min_new_tokens(self):
+        calls = []
+        grammar = self._mask_grammar([[4]], call_log=calls)
+        info = _make_info(grammars=[grammar])
+        logits = torch.ones((1, VOCAB_SIZE))
+
+        _adjust_before_watermark(logits, info)
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(torch.isfinite(logits[0]).nonzero().flatten().tolist(), [4])
 
 
 if __name__ == "__main__":

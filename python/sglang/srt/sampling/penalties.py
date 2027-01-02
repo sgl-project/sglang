@@ -377,9 +377,14 @@ class PenaltyRows(msgspec.Struct, eq=False):
     rows: torch.Tensor
     penalty_indices: torch.Tensor
     kinds: int
+    min_new_tokens_rows_host: Tuple[int, ...] = ()
     _logit_penalties: Optional[
         Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]
     ] = None
+
+    @property
+    def has_min_new_tokens(self) -> bool:
+        return bool(self.kinds & _MIN_NEW_TOKENS)
 
     @classmethod
     def build(
@@ -390,10 +395,22 @@ class PenaltyRows(msgspec.Struct, eq=False):
     ) -> Optional[PenaltyRows]:
         """From each batch row's penalty index ([bs] on the device and its host
         copy, -1 for a row without one), without a copy or a sync."""
-        penalized = penalty_indices_host[penalty_indices_host >= 0]
+        penalized_mask = penalty_indices_host >= 0
+        penalized = penalty_indices_host[penalized_mask]
         if penalized.size == 0:
             return None
-        kinds = int(np.bitwise_or.reduce(pool.kinds[penalized]))
+        row_kinds = pool.kinds[penalized]
+        kinds = int(np.bitwise_or.reduce(row_kinds))
+        min_new_tokens_rows_host = (
+            tuple(
+                int(r)
+                for r in np.flatnonzero(penalized_mask)[
+                    (row_kinds & _MIN_NEW_TOKENS) != 0
+                ]
+            )
+            if kinds & _MIN_NEW_TOKENS
+            else ()
+        )
         rows = rows_where(penalty_indices >= 0, penalized.size)
         return cls(
             pool=pool,
@@ -401,6 +418,7 @@ class PenaltyRows(msgspec.Struct, eq=False):
             rows=rows,
             penalty_indices=penalty_indices[rows].long(),
             kinds=kinds,
+            min_new_tokens_rows_host=min_new_tokens_rows_host,
         )
 
     def for_another_launch(self) -> PenaltyRows:
@@ -412,6 +430,7 @@ class PenaltyRows(msgspec.Struct, eq=False):
             self.rows,
             self.penalty_indices,
             self.kinds,
+            self.min_new_tokens_rows_host,
         )
 
     def _params(self, tables: PenaltyTables) -> _PenaltyParams:
