@@ -2534,11 +2534,37 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         is_leaf = self._is_cascade_evict_leaf(node, target) and (
             target != EvictLayer.DEVICE or trigger.collapses_leaves()
         )
+        trigger_internal = trigger.eviction_priority(is_leaf=False)
+        peer_device_locked = EvictLayer.DEVICE in target and any(
+            other is not trigger
+            and other.eviction_priority(is_leaf=False) == trigger_internal
+            and node.component_data[other.component_type].lock_ref != 0
+            for other in self.components
+        )
+        peer_host_locked = EvictLayer.HOST in target and any(
+            other is not trigger
+            and other.eviction_priority(is_leaf=False) == trigger_internal
+            and node.component_data[other.component_type].host_lock_ref != 0
+            for other in self.components
+        )
+        peer_session_pinned = trigger.session_ref(node) == 0 and any(
+            other is not trigger
+            and other.eviction_priority(is_leaf=False) == trigger_internal
+            and node.component_data[other.component_type].session_ref > 0
+            for other in self.components
+        )
         base_evicted = False
 
         for comp in self.components:
             if self._should_cascade_evict_component(
-                node, trigger, comp, target, is_leaf
+                node,
+                trigger,
+                comp,
+                target,
+                is_leaf,
+                peer_device_locked=peer_device_locked,
+                peer_host_locked=peer_host_locked,
+                peer_session_pinned=peer_session_pinned,
             ):
                 self._evict_component_and_detach_lru(
                     node,
@@ -2580,6 +2606,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         comp: TreeComponent,
         target: EvictLayer,
         is_leaf: bool,
+        *,
+        peer_device_locked: bool = False,
+        peer_host_locked: bool = False,
+        peer_session_pinned: bool = False,
     ) -> bool:
         """Return whether a component is an unlocked cascade-eviction target."""
         trigger_priority = trigger.eviction_priority(is_leaf)
@@ -2589,23 +2619,30 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             return False
 
         cd = node.component_data[comp.component_type]
-        # A comp whose TRUE internal priority outranks the trigger is only a
-        # candidate because leaf-collapse flattened priorities; a lock on it is
-        # a legitimate pin and must be spared. A lock on a strictly-lower-
-        # priority tier is a real strand and must trip the assertions below.
-        if comp.eviction_priority(is_leaf=False) >= trigger.eviction_priority(
-            is_leaf=False
-        ):
-            if EvictLayer.DEVICE in target and cd.lock_ref != 0:
+        comp_internal = comp.eviction_priority(is_leaf=False)
+        trigger_internal = trigger.eviction_priority(is_leaf=False)
+        # A comp whose TRUE internal priority is >= the trigger is only a
+        # candidate via leaf-collapse or peer-tier cascade; a lock on it is a
+        # legitimate pin and must be spared. A strictly-lower-priority tier
+        # (e.g. Mamba below windows) is also legitimately pinned while a peer
+        # component at the trigger's internal priority still holds a lock on
+        # the node (multi-window early release defers dec_locks_below_windows
+        # until every window releases). Without a peer lock, a lock on a
+        # strictly-lower tier is a real strand and must trip the assertions.
+        if EvictLayer.DEVICE in target and cd.lock_ref != 0:
+            if comp_internal >= trigger_internal or peer_device_locked:
                 return False
-            if EvictLayer.HOST in target and cd.host_lock_ref != 0:
-                return False
-            if cd.session_ref > 0 and trigger.session_ref(node) == 0:
-                return False
-        if EvictLayer.DEVICE in target:
             assert cd.lock_ref == 0
-        if EvictLayer.HOST in target:
+        if EvictLayer.HOST in target and cd.host_lock_ref != 0:
+            if comp_internal >= trigger_internal or peer_host_locked:
+                return False
             assert cd.host_lock_ref == 0
+        if (
+            (comp_internal >= trigger_internal or peer_session_pinned)
+            and cd.session_ref > 0
+            and trigger.session_ref(node) == 0
+        ):
+            return False
         return True
 
     def _remove_leaf_from_parent(self, node: UnifiedTreeNode):
