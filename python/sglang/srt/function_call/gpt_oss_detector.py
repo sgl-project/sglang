@@ -11,7 +11,7 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
-from sglang.srt.parser.harmony_parser import HarmonyParser
+from sglang.srt.parser.harmony_parser import HarmonyParser, prefix_hold
 
 logger = logging.getLogger(__name__)
 
@@ -77,15 +77,15 @@ class GptOssDetector(BaseFormatDetector):
         self, new_text: str, tools: List[Tool]
     ) -> StreamingParseResult:
         """Parse incremental streaming text for TypeScript-style function calls."""
+        if not new_text:
+            return StreamingParseResult()
         self._buffer += new_text
 
         # Always use HarmonyParser for parsing to ensure proper filtering
         events = self.harmony_parser.parse(new_text)
 
-        # If there are no parsed events and the chunk contains no Harmony structural
-        # markers, treat it as plain text and pass it through. This fixes a bug where
-        # normal content was held in the buffer when tools were provided but not used.
-        if not events:
+        # Once a strategy is active, an empty event list can mean a held marker.
+        if not events and self.harmony_parser.strategy is None:
             has_harmony_markers = any(
                 marker in self._buffer
                 for marker in (
@@ -193,6 +193,20 @@ class GptOssDetector(BaseFormatDetector):
         self._buffer = ""
 
         return StreamingParseResult(normal_text=normal_text, calls=calls)
+
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        """Release a partial marker held at stream end; it can only be literal text."""
+        strategy = self.harmony_parser.strategy
+        if strategy is None:
+            # parse_streaming_increment already emitted the parser's buffer.
+            return StreamingParseResult()
+        # Anything longer than a partial marker is an incomplete Harmony block.
+        rest, held = prefix_hold(self.harmony_parser._buffer, strategy.guard_tokens)
+        if rest or not held:
+            return StreamingParseResult()
+        self._buffer = ""
+        self.harmony_parser._buffer = ""
+        return StreamingParseResult(normal_text=held)
 
     def _extract_tool_call_from_event(
         self, content: str, tool_indices: dict, tool_index: int
