@@ -41,7 +41,15 @@ def _plain_id_spaces():
 class _DraftWidthModelRunner:
     decode_num_tokens_per_req = ModelRunner.decode_num_tokens_per_req
 
-    def __init__(self, *, algorithm, is_draft_worker, sample_from_anchor, page_size=1):
+    def __init__(
+        self,
+        *,
+        algorithm,
+        is_draft_worker,
+        sample_from_anchor,
+        page_size=1,
+        row_width=128,
+    ):
         self.is_draft_worker = is_draft_worker
         self.spec_algorithm = algorithm
         self.model_config = SimpleNamespace(
@@ -58,7 +66,8 @@ class _DraftWidthModelRunner:
         )
         self.device = "cpu"
         self.req_to_token_pool = SimpleNamespace(
-            row_width=128, req_to_token=torch.zeros((3, 128), dtype=torch.int32)
+            row_width=row_width,
+            req_to_token=torch.zeros((3, row_width), dtype=torch.int32),
         )
         self.token_to_kv_pool = SimpleNamespace(
             layer_router=SimpleNamespace(routes_to=lambda _kind: False)
@@ -99,6 +108,7 @@ class TestFlashAttentionDraftWidth(CustomTestCase):
         sample_from_anchor,
         fa_impl_ver,
         page_size=1,
+        row_width=128,
     ):
         spec = SimpleNamespace(
             speculative_algorithm=algorithm.name,
@@ -110,6 +120,7 @@ class TestFlashAttentionDraftWidth(CustomTestCase):
             is_draft_worker=is_draft_worker,
             sample_from_anchor=sample_from_anchor,
             page_size=page_size,
+            row_width=row_width,
         )
         parallel = SimpleNamespace(
             attn_cp_size=1,
@@ -253,15 +264,16 @@ class TestFlashAttentionDraftWidth(CustomTestCase):
             seq_lens = args[3]
             cache_seqlens[: seq_lens.numel()].copy_(seq_lens)
 
-        # 48 divides neither the row width nor the live lengths, so the paged
-        # table is wider than both.
-        for page_size in (1, 48):
+        # Neither the 200-token row nor the live lengths fill whole 128-token
+        # pages, so the paged table is wider than both.
+        for page_size in (1, 128):
             backend = self._make_backend(
                 algorithm=SpeculativeAlgorithm.EAGLE,
                 is_draft_worker=False,
                 sample_from_anchor=False,
                 fa_impl_ver=3,
                 page_size=page_size,
+                row_width=200,
             )
             backend._get_scheduler_metadata = plan
             backend.runner_ids = RunnerIds(
