@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fused Triton kernels for MAGI-2-Base mHC (_HyperConnection) and attention gating.
 
-All kernels are portable across NVIDIA CUDA and AMD ROCm (HIP/CDNA4) and preserve
-the exact FP32 accumulation and BF16 rounding boundaries of ``magi2_base.py``:
+All kernels are portable across NVIDIA CUDA, AMD ROCm (HIP/CDNA4), and Ascend NPU
+(for pre-mix, pre-mix+RMSNorm, and post-mix) and preserve the exact FP32 accumulation
+and BF16 rounding boundaries of ``magi2_base.py``:
   - ``magi2_mhc_pre_mix``: single-pass RMSNorm + FP32 modality projection (via
     exact 3-term BF16 decomposition on tensor cores for BF16 streams) + bias +
     20-iteration row-softmax Sinkhorn + ``pre``-weighted stream contraction.
@@ -21,6 +22,39 @@ if torch.version.cuda is not None or torch.version.hip is not None:
     from triton.language.extra.cuda import libdevice
 else:
     libdevice = None
+
+_NPU_VECTORCORE_CACHE: dict[int, int] = {}
+_ACL_FORMAT_ND = 2
+
+
+def _is_npu_nd(t: torch.Tensor) -> bool:
+    import torch_npu
+
+    return int(torch_npu.get_npu_format(t)) == _ACL_FORMAT_ND
+
+
+def _ensure_npu_nd(t: torch.Tensor) -> torch.Tensor:
+    import torch_npu
+
+    if int(torch_npu.get_npu_format(t)) != _ACL_FORMAT_ND:
+        return torch_npu.npu_format_cast(t, _ACL_FORMAT_ND).contiguous()
+    return t if t.is_contiguous() else t.contiguous()
+
+
+def _npu_num_vectorcore(device_index: int) -> int:
+    cached = _NPU_VECTORCORE_CACHE.get(device_index)
+    if cached is not None:
+        return cached
+    try:
+        import triton.runtime.driver as driver
+
+        props = driver.active.utils.get_device_properties(device_index)
+        val = max(1, int(props.get("num_vectorcore", 48)))
+        _NPU_VECTORCORE_CACHE[device_index] = val
+        return val
+    except Exception:
+        return 48
+
 
 _IS_HIP = torch.version.hip is not None
 
@@ -973,12 +1007,302 @@ def _mhc_post_mix_kernel(
                 )
 
 
+@triton.jit(do_not_specialize=["T", "num_programs"])
+def _mhc_pre_mix_rmsnorm_2pass_npu_kernel(
+    streams_ptr,
+    pre_ptr,
+    w_ptr,
+    ids_ptr,
+    out_ptr,
+    T,
+    eps,
+    num_programs,
+    C: tl.constexpr,
+    NUM_STREAM: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    NUM_MODALITY: tl.constexpr,
+    IDS_SCALAR: tl.constexpr,
+):
+    """Persistent-grid 2-pass mHC pre-mix + ModalityRMSNorm for Ascend NPU (A2 & A5)."""
+    pid = tl.program_id(0).to(tl.int64)
+    in_dtype = streams_ptr.dtype.element_ty
+    c_step = tl.arange(0, BLOCK_C)
+    t = pid
+    while t < T:
+        base_s = streams_ptr + t * (NUM_STREAM * C)
+        base_p = pre_ptr + t * NUM_STREAM
+        if NUM_STREAM == 4:
+            p0 = tl.load(base_p + 0).to(tl.float32)
+            p1 = tl.load(base_p + 1).to(tl.float32)
+            p2 = tl.load(base_p + 2).to(tl.float32)
+            p3 = tl.load(base_p + 3).to(tl.float32)
+
+        sum_sq = 0.0
+        for c_off in tl.static_range(0, C, BLOCK_C):
+            c = c_off + c_step
+            m = c < C
+            if NUM_STREAM == 4:
+                s0 = tl.load(base_s + 0 * C + c, mask=m, other=0.0).to(tl.float32)
+                s1 = tl.load(base_s + 1 * C + c, mask=m, other=0.0).to(tl.float32)
+                s2 = tl.load(base_s + 2 * C + c, mask=m, other=0.0).to(tl.float32)
+                s3 = tl.load(base_s + 3 * C + c, mask=m, other=0.0).to(tl.float32)
+                x = (p0 * s0 + p1 * s1 + p2 * s2 + p3 * s3).to(in_dtype).to(tl.float32)
+            else:
+                acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
+                for i in tl.static_range(NUM_STREAM):
+                    pi = tl.load(base_p + i).to(tl.float32)
+                    si = tl.load(base_s + i * C + c, mask=m, other=0.0).to(tl.float32)
+                    acc += pi * si
+                x = acc.to(in_dtype).to(tl.float32)
+            x = tl.where(m, x, 0.0)
+            sum_sq += tl.sum(x * x, axis=0)
+        rstd = tl.rsqrt(sum_sq * (1.0 / C) + eps)
+
+        if NUM_MODALITY == 1:
+            w_row = w_ptr
+        elif IDS_SCALAR:
+            w_row = w_ptr + tl.load(ids_ptr).to(tl.int64) * C
+        else:
+            w_row = w_ptr + tl.load(ids_ptr + t).to(tl.int64) * C
+
+        out_row = out_ptr + t * C
+        for c_off in tl.static_range(0, C, BLOCK_C):
+            c = c_off + c_step
+            m = c < C
+            if NUM_STREAM == 4:
+                s0 = tl.load(base_s + 0 * C + c, mask=m, other=0.0).to(tl.float32)
+                s1 = tl.load(base_s + 1 * C + c, mask=m, other=0.0).to(tl.float32)
+                s2 = tl.load(base_s + 2 * C + c, mask=m, other=0.0).to(tl.float32)
+                s3 = tl.load(base_s + 3 * C + c, mask=m, other=0.0).to(tl.float32)
+                x = (p0 * s0 + p1 * s1 + p2 * s2 + p3 * s3).to(in_dtype).to(tl.float32)
+            else:
+                acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
+                for i in tl.static_range(NUM_STREAM):
+                    pi = tl.load(base_p + i).to(tl.float32)
+                    si = tl.load(base_s + i * C + c, mask=m, other=0.0).to(tl.float32)
+                    acc += pi * si
+                x = acc.to(in_dtype).to(tl.float32)
+            w = tl.load(w_row + c, mask=m, other=0.0).to(tl.float32)
+            tl.store(out_row + c, ((x * rstd) * w).to(out_ptr.dtype.element_ty), mask=m)
+        t += num_programs
+
+
+@triton.jit(do_not_specialize=["T", "num_programs"])
+def _mhc_pre_mix_npu_kernel(
+    streams_ptr,
+    pre_ptr,
+    out_ptr,
+    T,
+    num_programs,
+    C: tl.constexpr,
+    NUM_STREAM: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    NUM_C: tl.constexpr,
+):
+    """Persistent-grid mHC stream contraction for Ascend NPU."""
+    pid = tl.program_id(0).to(tl.int64)
+    total = T.to(tl.int64) * NUM_C
+    c_step = tl.arange(0, BLOCK_C)
+    idx = pid
+    while idx < total:
+        t = idx // NUM_C
+        ci = (idx % NUM_C).to(tl.int32)
+        c = ci * BLOCK_C + c_step
+        m = c < C
+        base_s = streams_ptr + t * (NUM_STREAM * C)
+        base_p = pre_ptr + t * NUM_STREAM
+        if NUM_STREAM == 4:
+            p0 = tl.load(base_p + 0).to(tl.float32)
+            p1 = tl.load(base_p + 1).to(tl.float32)
+            p2 = tl.load(base_p + 2).to(tl.float32)
+            p3 = tl.load(base_p + 3).to(tl.float32)
+            s0 = tl.load(base_s + 0 * C + c, mask=m, other=0.0).to(tl.float32)
+            s1 = tl.load(base_s + 1 * C + c, mask=m, other=0.0).to(tl.float32)
+            s2 = tl.load(base_s + 2 * C + c, mask=m, other=0.0).to(tl.float32)
+            s3 = tl.load(base_s + 3 * C + c, mask=m, other=0.0).to(tl.float32)
+            acc = p0 * s0 + p1 * s1 + p2 * s2 + p3 * s3
+        else:
+            acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
+            for i in tl.static_range(NUM_STREAM):
+                pi = tl.load(base_p + i).to(tl.float32)
+                si = tl.load(base_s + i * C + c, mask=m, other=0.0).to(tl.float32)
+                acc += pi * si
+        tl.store(out_ptr + t * C + c, acc.to(out_ptr.dtype.element_ty), mask=m)
+        idx += num_programs
+
+
+@triton.jit(do_not_specialize=["T", "num_programs"])
+def _mhc_post_mix_npu_kernel(
+    streams_ptr,
+    y_ptr,
+    add1_ptr,
+    add2_ptr,
+    post_ptr,
+    mix_ptr,
+    out_ptr,
+    T,
+    num_programs,
+    C: tl.constexpr,
+    NUM_STREAM: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    NUM_C: tl.constexpr,
+    HAS_ADDENDS: tl.constexpr = False,
+):
+    """Persistent-grid mHC post-mix residual update for Ascend NPU (A2 & A5)."""
+    pid = tl.program_id(0).to(tl.int64)
+    total = T.to(tl.int64) * NUM_C
+    c_step = tl.arange(0, BLOCK_C)
+    idx = pid
+    while idx < total:
+        t = idx // NUM_C
+        ci = (idx % NUM_C).to(tl.int32)
+        c = ci * BLOCK_C + c_step
+        m = c < C
+        base_s = streams_ptr + t * (NUM_STREAM * C)
+        base_o = out_ptr + t * (NUM_STREAM * C)
+        base_m = mix_ptr + t * (NUM_STREAM * NUM_STREAM)
+        base_p = post_ptr + t * NUM_STREAM
+
+        y_val = tl.load(y_ptr + t * C + c, mask=m, other=0.0).to(tl.float32)
+        if HAS_ADDENDS:
+            a1 = tl.load(add1_ptr + t * C + c, mask=m, other=0.0).to(tl.float32)
+            a2 = tl.load(add2_ptr + t * C + c, mask=m, other=0.0).to(tl.float32)
+            s12 = (a1 + a2).to(y_ptr.dtype.element_ty).to(tl.float32)
+            y_val = (y_val + s12).to(y_ptr.dtype.element_ty).to(tl.float32)
+
+        if NUM_STREAM == 4:
+            s0 = tl.load(base_s + 0 * C + c, mask=m, other=0.0).to(tl.float32)
+            s1 = tl.load(base_s + 1 * C + c, mask=m, other=0.0).to(tl.float32)
+            s2 = tl.load(base_s + 2 * C + c, mask=m, other=0.0).to(tl.float32)
+            s3 = tl.load(base_s + 3 * C + c, mask=m, other=0.0).to(tl.float32)
+            for i in tl.static_range(4):
+                m0 = tl.load(base_m + i * 4 + 0).to(tl.float32)
+                m1 = tl.load(base_m + i * 4 + 1).to(tl.float32)
+                m2 = tl.load(base_m + i * 4 + 2).to(tl.float32)
+                m3 = tl.load(base_m + i * 4 + 3).to(tl.float32)
+                p_i = tl.load(base_p + i).to(tl.float32)
+                acc = m0 * s0 + m1 * s1 + m2 * s2 + m3 * s3 + p_i * y_val
+                tl.store(base_o + i * C + c, acc.to(out_ptr.dtype.element_ty), mask=m)
+        else:
+            for i in tl.static_range(NUM_STREAM):
+                p_i = tl.load(base_p + i).to(tl.float32)
+                acc = p_i * y_val
+                for j in tl.static_range(NUM_STREAM):
+                    m_ij = tl.load(base_m + i * NUM_STREAM + j).to(tl.float32)
+                    s_j = tl.load(base_s + j * C + c, mask=m, other=0.0).to(tl.float32)
+                    acc += m_ij * s_j
+                tl.store(base_o + i * C + c, acc.to(out_ptr.dtype.element_ty), mask=m)
+        idx += num_programs
+
+
+def magi2_mhc_pre_mix_rmsnorm_npu(
+    streams: torch.Tensor,
+    pre_w: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_ids: torch.Tensor | None,
+    *,
+    num_modality: int = 1,
+    eps: float = 1e-6,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """UB-safe persistent-grid fused mHC pre-mix + ModalityRMSNorm for Ascend NPU."""
+    streams = _ensure_npu_nd(streams)
+    pre_w = _ensure_npu_nd(pre_w)
+    norm_weight = _ensure_npu_nd(norm_weight)
+    tokens, num_stream, hidden = streams.shape
+    x_out = (
+        out
+        if out is not None
+        else torch.empty((tokens, hidden), dtype=streams.dtype, device=streams.device)
+    )
+    if tokens == 0 or hidden == 0:
+        return x_out
+    if out is not None:
+        if (
+            not out.is_contiguous()
+            or not _is_npu_nd(out)
+            or out.shape != (tokens, hidden)
+            or out.device != streams.device
+        ):
+            raise ValueError(
+                f"Expected contiguous plain-ND out with shape {(tokens, hidden)} on "
+                f"{streams.device}, got shape {tuple(out.shape)} on {out.device}"
+            )
+    if pre_w.numel() != tokens * num_stream:
+        raise ValueError(
+            f"Expected pre_w with {tokens * num_stream} elements, got {pre_w.numel()}"
+        )
+    if num_modality > 1:
+        if norm_ids is None:
+            raise ValueError("norm_ids is required when num_modality > 1")
+        if norm_ids.numel() not in (1, tokens):
+            raise ValueError(
+                f"Expected norm_ids with 1 or {tokens} elements, got {norm_ids.numel()}"
+            )
+        norm_ids = _ensure_npu_nd(norm_ids)
+        ids_scalar = norm_ids.numel() == 1
+    else:
+        ids_scalar = False
+    block_c = 2048 if hidden >= 2048 else max(16, triton.next_power_of_2(hidden))
+    dev_idx = (
+        streams.device.index
+        if streams.device.index is not None
+        else torch.npu.current_device()
+    )
+    num_programs = min(_npu_num_vectorcore(dev_idx) * 8, tokens, 65535)
+    with torch.npu.device(dev_idx):
+        _mhc_pre_mix_rmsnorm_2pass_npu_kernel[(num_programs,)](
+            streams,
+            pre_w,
+            norm_weight,
+            norm_ids if num_modality > 1 else streams,
+            x_out,
+            tokens,
+            float(eps),
+            num_programs,
+            C=hidden,
+            NUM_STREAM=num_stream,
+            BLOCK_C=block_c,
+            NUM_MODALITY=num_modality,
+            IDS_SCALAR=ids_scalar,
+        )
+    return x_out
+
+
 def _launch_pre_mix_1d(
     streams: torch.Tensor,
     pre_w: torch.Tensor,
     x_out: torch.Tensor,
 ) -> None:
     tokens, num_stream, hidden = streams.shape
+    if tokens == 0 or hidden == 0:
+        return
+    if streams.device.type == "npu":
+        if not _is_npu_nd(x_out):
+            raise ValueError("x_out must use plain ND storage format on NPU")
+        streams = _ensure_npu_nd(streams)
+        pre_w = _ensure_npu_nd(pre_w)
+        block_c = 2048 if hidden >= 2048 else max(16, triton.next_power_of_2(hidden))
+        num_c = triton.cdiv(hidden, block_c)
+        dev_idx = (
+            streams.device.index
+            if streams.device.index is not None
+            else torch.npu.current_device()
+        )
+        num_programs = min(_npu_num_vectorcore(dev_idx) * 8, tokens * num_c, 65535)
+        with torch.npu.device(dev_idx):
+            _mhc_pre_mix_npu_kernel[(num_programs,)](
+                streams,
+                pre_w,
+                x_out,
+                tokens,
+                num_programs,
+                C=hidden,
+                NUM_STREAM=num_stream,
+                BLOCK_C=block_c,
+                NUM_C=num_c,
+            )
+        return
     if _IS_HIP:
         if hidden >= 1024:
             block_c = 512 if tokens > 8192 else 1024
@@ -1584,8 +1908,54 @@ def magi2_mhc_post_mix(
     mix_w = mix_w.contiguous()
 
     tokens, num_stream, hidden = streams.shape
+    if streams.device.type == "npu":
+        if inplace and not _is_npu_nd(streams):
+            raise ValueError(
+                "In-place mHC on NPU requires plain ND storage format (ACL_FORMAT_ND)"
+            )
+        streams_nd = _ensure_npu_nd(streams)
+        y = _ensure_npu_nd(y)
+        post_w = _ensure_npu_nd(post_w)
+        mix_w = _ensure_npu_nd(mix_w)
+        if has_addends:
+            add1 = _ensure_npu_nd(add1)
+            add2 = _ensure_npu_nd(add2)
+        launch_out = (
+            streams_nd
+            if inplace
+            else torch.empty(streams.shape, dtype=streams.dtype, device=streams.device)
+        )
+        if tokens == 0 or hidden == 0:
+            return launch_out
+        block_c = 2048 if hidden >= 2048 else max(16, triton.next_power_of_2(hidden))
+        num_c = triton.cdiv(hidden, block_c)
+        dev_idx = (
+            streams.device.index
+            if streams.device.index is not None
+            else torch.npu.current_device()
+        )
+        num_programs = min(_npu_num_vectorcore(dev_idx) * 8, tokens * num_c, 65535)
+        with torch.npu.device(dev_idx):
+            _mhc_post_mix_npu_kernel[(num_programs,)](
+                streams_nd,
+                y,
+                add1 if has_addends else y,
+                add2 if has_addends else y,
+                post_w,
+                mix_w,
+                launch_out,
+                tokens,
+                num_programs,
+                C=hidden,
+                NUM_STREAM=num_stream,
+                BLOCK_C=block_c,
+                NUM_C=num_c,
+                HAS_ADDENDS=has_addends,
+            )
+        return launch_out
+
     out = streams if inplace else torch.empty_like(streams)
-    if tokens == 0:
+    if tokens == 0 or hidden == 0:
         return out
 
     if _IS_HIP:
@@ -1653,6 +2023,7 @@ __all__ = [
     "magi2_mhc_post_mix",
     "magi2_mhc_pre_mix",
     "magi2_mhc_pre_mix_rmsnorm",
+    "magi2_mhc_pre_mix_rmsnorm_npu",
     "magi2_mhc_sinkhorn_pre_mix",
     "magi2_unmerge_perm_head_gate",
 ]

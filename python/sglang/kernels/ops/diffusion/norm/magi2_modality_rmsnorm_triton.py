@@ -19,6 +19,272 @@ import triton.language as tl
 
 _IS_HIP = torch.version.hip is not None
 _PRENORM_BYPASS = threading.local()
+_NPU_VECTORCORE_CACHE: dict[int, int] = {}
+_ACL_FORMAT_ND = 2
+
+
+def _ensure_npu_nd(t: torch.Tensor, *, allow_strided_nd: bool = False) -> torch.Tensor:
+    import torch_npu
+
+    if int(torch_npu.get_npu_format(t)) != _ACL_FORMAT_ND:
+        return torch_npu.npu_format_cast(t, _ACL_FORMAT_ND).contiguous()
+    if allow_strided_nd and t.stride(-1) == 1:
+        return t
+    return t if t.is_contiguous() else t.contiguous()
+
+
+def _npu_num_vectorcore(device_index: int) -> int:
+    cached = _NPU_VECTORCORE_CACHE.get(device_index)
+    if cached is not None:
+        return cached
+    try:
+        import triton.runtime.driver as driver
+
+        props = driver.active.utils.get_device_properties(device_index)
+        val = max(1, int(props.get("num_vectorcore", 48)))
+        _NPU_VECTORCORE_CACHE[device_index] = val
+        return val
+    except Exception:
+        return 48
+
+
+@triton.jit(
+    do_not_specialize=[
+        "T",
+        "H",
+        "C",
+        "x_stride_t",
+        "x_stride_h",
+        "out_stride_t",
+        "out_stride_h",
+        "num_programs",
+    ]
+)
+def _magi2_modality_rmsnorm_small_npu_kernel(
+    x_ptr,
+    w_ptr,
+    ids_ptr,
+    out_ptr,
+    T,
+    H,
+    C,
+    x_stride_t,
+    x_stride_h,
+    out_stride_t,
+    out_stride_h,
+    eps,
+    num_programs,
+    NUM_MODALITY: tl.constexpr,
+    IDS_SCALAR: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """Persistent-grid Ascend NPU kernel for small widths (``C <= 256``).
+
+    Each tile owns ``BLOCK_H`` heads of a single token ``t`` so ``ids_ptr[t]`` is
+    a scalar load and ``w_ptr + mod * C`` is a single contiguous 1D vector load,
+    avoiding 2D indirect gathers and int64 vector div/mod on Ascend vector cores.
+    """
+    pid = tl.program_id(0).to(tl.int64)
+    T64 = T.to(tl.int64)
+    H64 = H.to(tl.int64)
+    C64 = C.to(tl.int64)
+    num_h_tiles = tl.cdiv(H64, BLOCK_H)
+    total_tiles = T64 * num_h_tiles
+    c_offs = tl.arange(0, BLOCK_C)
+    c_mask = c_offs < C
+    h_step = tl.arange(0, BLOCK_H)
+
+    if NUM_MODALITY == 1:
+        w_vec = tl.load(w_ptr + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+    elif IDS_SCALAR:
+        mod0 = tl.load(ids_ptr).to(tl.int64)
+        w_vec = tl.load(w_ptr + mod0 * C64 + c_offs, mask=c_mask, other=0.0).to(
+            tl.float32
+        )
+
+    tile = pid
+    while tile < total_tiles:
+        t = tile // num_h_tiles
+        h_tile = (tile % num_h_tiles).to(tl.int32)
+        h_offs = h_tile * BLOCK_H + h_step
+        h_mask = h_offs < H
+        mask = h_mask[:, None] & c_mask[None, :]
+        x_base = x_ptr + t * x_stride_t
+        x = tl.load(
+            x_base + h_offs[:, None] * x_stride_h + c_offs[None, :],
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        sum_sq = tl.sum(x * x, axis=1)
+        rstd = tl.rsqrt(sum_sq / C.to(tl.float32) + eps)
+        if NUM_MODALITY == 1 or IDS_SCALAR:
+            y = (x * rstd[:, None]) * w_vec[None, :]
+        else:
+            mod = tl.load(ids_ptr + t).to(tl.int64)
+            w = tl.load(w_ptr + mod * C64 + c_offs, mask=c_mask, other=0.0).to(
+                tl.float32
+            )
+            y = (x * rstd[:, None]) * w[None, :]
+        out_base = out_ptr + t * out_stride_t
+        tl.store(
+            out_base + h_offs[:, None] * out_stride_h + c_offs[None, :],
+            y.to(out_ptr.dtype.element_ty),
+            mask=mask,
+        )
+        tile += num_programs
+
+
+@triton.jit(
+    do_not_specialize=[
+        "n_rows",
+        "H",
+        "C",
+        "x_stride_t",
+        "x_stride_h",
+        "out_stride_t",
+        "out_stride_h",
+        "num_programs",
+    ]
+)
+def _magi2_modality_rmsnorm_small_2d_npu_kernel(
+    x_ptr,
+    w_ptr,
+    ids_ptr,
+    out_ptr,
+    n_rows,
+    H,
+    C,
+    x_stride_t,
+    x_stride_h,
+    out_stride_t,
+    out_stride_h,
+    eps,
+    num_programs,
+    NUM_MODALITY: tl.constexpr,
+    IDS_SCALAR: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """Persistent-grid Ascend NPU kernel for 2D small widths (``H == 1, C <= 256``)."""
+    pid = tl.program_id(0).to(tl.int64)
+    n_rows64 = n_rows.to(tl.int64)
+    n_tiles = tl.cdiv(n_rows64, BLOCK_R)
+    C64 = C.to(tl.int64)
+    c_offs = tl.arange(0, BLOCK_C)
+    c_mask = c_offs < C
+    if NUM_MODALITY == 1:
+        w_vec = tl.load(w_ptr + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+    elif IDS_SCALAR:
+        mod0 = tl.load(ids_ptr).to(tl.int64)
+        w_vec = tl.load(w_ptr + mod0 * C64 + c_offs, mask=c_mask, other=0.0).to(
+            tl.float32
+        )
+
+    tile = pid
+    while tile < n_tiles:
+        rows = tile * BLOCK_R + tl.arange(0, BLOCK_R)
+        r_mask = rows < n_rows64
+        mask = r_mask[:, None] & c_mask[None, :]
+        x = tl.load(
+            x_ptr + rows[:, None] * x_stride_t + c_offs[None, :],
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        sum_sq = tl.sum(x * x, axis=1)
+        rstd = tl.rsqrt(sum_sq / C.to(tl.float32) + eps)
+        y = (x * rstd[:, None]) * w_vec[None, :]
+        tl.store(
+            out_ptr + rows[:, None] * out_stride_t + c_offs[None, :],
+            y.to(out_ptr.dtype.element_ty),
+            mask=mask,
+        )
+        tile += num_programs
+
+
+@triton.jit(
+    do_not_specialize=[
+        "n_rows",
+        "H",
+        "C",
+        "x_stride_t",
+        "x_stride_h",
+        "out_stride_t",
+        "out_stride_h",
+        "num_programs",
+    ]
+)
+def _magi2_modality_rmsnorm_2pass_npu_kernel(
+    x_ptr,
+    w_ptr,
+    ids_ptr,
+    out_ptr,
+    n_rows,
+    H,
+    C,
+    x_stride_t,
+    x_stride_h,
+    out_stride_t,
+    out_stride_h,
+    eps,
+    num_programs,
+    NUM_MODALITY: tl.constexpr,
+    IDS_SCALAR: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """Persistent-grid Ascend NPU kernel (1-pass if ``C <= BLOCK_C``, else 2-pass)."""
+    pid = tl.program_id(0).to(tl.int64)
+    n_rows64 = n_rows.to(tl.int64)
+    C64 = C.to(tl.int64)
+    c_step = tl.arange(0, BLOCK_C)
+    row = pid
+    while row < n_rows64:
+        t = row // H
+        h = row % H
+        x_row = x_ptr + t * x_stride_t + h * x_stride_h
+        out_row = out_ptr + t * out_stride_t + h * out_stride_h
+        if NUM_MODALITY == 1:
+            w_base = w_ptr
+        elif IDS_SCALAR:
+            w_base = w_ptr + tl.load(ids_ptr).to(tl.int64) * C64
+        else:
+            w_base = w_ptr + tl.load(ids_ptr + t).to(tl.int64) * C64
+
+        if C <= BLOCK_C:
+            c_mask = c_step < C
+            x = tl.load(x_row + c_step, mask=c_mask, other=0.0).to(tl.float32)
+            rstd = tl.rsqrt(tl.sum(x * x, axis=0) / C.to(tl.float32) + eps)
+            w = tl.load(w_base + c_step, mask=c_mask, other=0.0).to(tl.float32)
+            tl.store(
+                out_row + c_step,
+                ((x * rstd) * w).to(out_ptr.dtype.element_ty),
+                mask=c_mask,
+            )
+        else:
+            sum_sq = 0.0
+            c_cur = 0
+            while c_cur < C:
+                c_offs = c_cur + c_step
+                c_mask = c_offs < C
+                x = tl.load(x_row + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+                sum_sq += tl.sum(x * x, axis=0)
+                c_cur += BLOCK_C
+
+            rstd = tl.rsqrt(sum_sq / C.to(tl.float32) + eps)
+
+            c_cur = 0
+            while c_cur < C:
+                c_offs = c_cur + c_step
+                c_mask = c_offs < C
+                x = tl.load(x_row + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+                w = tl.load(w_base + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+                tl.store(
+                    out_row + c_offs,
+                    ((x * rstd) * w).to(out_ptr.dtype.element_ty),
+                    mask=c_mask,
+                )
+                c_cur += BLOCK_C
+        row += num_programs
 
 
 @contextmanager
@@ -384,10 +650,102 @@ def magi2_modality_rmsnorm(
             ids_scalar = True
             if not eff_ids.is_contiguous():
                 eff_ids = eff_ids.contiguous()
-        elif not eff_ids.is_contiguous():
-            eff_ids = eff_ids.contiguous()
+        else:
+            if eff_ids.numel() != tokens:
+                raise ValueError(
+                    f"Expected modality_ids with 1 or {tokens} elements, "
+                    f"got {eff_ids.numel()}"
+                )
+            if not eff_ids.is_contiguous():
+                eff_ids = eff_ids.contiguous()
 
     n_rows = tokens * heads
+    if x.device.type == "npu":
+        x = _ensure_npu_nd(x, allow_strided_nd=True)
+        x_stride_t = x.stride(0)
+        x_stride_h = 0 if x.ndim == 2 else x.stride(1)
+        eff_weight = _ensure_npu_nd(eff_weight)
+        if eff_mod > 1 and eff_ids is not None:
+            eff_ids = _ensure_npu_nd(eff_ids)
+        dev_idx = (
+            x.device.index if x.device.index is not None else torch.npu.current_device()
+        )
+        num_vec = _npu_num_vectorcore(dev_idx)
+        with torch.npu.device(dev_idx):
+            if width <= 256 and heads > 1:
+                block_c = max(16, triton.next_power_of_2(width))
+                block_h = max(
+                    1, min(16, 2048 // block_c, triton.next_power_of_2(heads))
+                )
+                total_tiles = tokens * triton.cdiv(heads, block_h)
+                num_programs = min(num_vec * 8, total_tiles, 65535)
+                _magi2_modality_rmsnorm_small_npu_kernel[(num_programs,)](
+                    x,
+                    eff_weight,
+                    eff_ids if eff_mod > 1 else x,
+                    out,
+                    tokens,
+                    heads,
+                    width,
+                    x_stride_t,
+                    x_stride_h,
+                    out_stride_t,
+                    out_stride_h,
+                    float(eps),
+                    num_programs,
+                    NUM_MODALITY=eff_mod,
+                    IDS_SCALAR=ids_scalar,
+                    BLOCK_H=block_h,
+                    BLOCK_C=block_c,
+                )
+            elif width <= 256 and (eff_mod == 1 or ids_scalar):
+                block_c = max(16, triton.next_power_of_2(width))
+                block_r = max(1, min(32, 4096 // block_c))
+                num_programs = min(num_vec * 8, triton.cdiv(n_rows, block_r), 65535)
+                _magi2_modality_rmsnorm_small_2d_npu_kernel[(num_programs,)](
+                    x,
+                    eff_weight,
+                    eff_ids if eff_mod > 1 else x,
+                    out,
+                    n_rows,
+                    heads,
+                    width,
+                    x_stride_t,
+                    x_stride_h,
+                    out_stride_t,
+                    out_stride_h,
+                    float(eps),
+                    num_programs,
+                    NUM_MODALITY=eff_mod,
+                    IDS_SCALAR=ids_scalar,
+                    BLOCK_R=block_r,
+                    BLOCK_C=block_c,
+                )
+            else:
+                block_c = (
+                    max(16, triton.next_power_of_2(width)) if width <= 2048 else 2048
+                )
+                num_programs = min(num_vec * 8, n_rows, 65535)
+                _magi2_modality_rmsnorm_2pass_npu_kernel[(num_programs,)](
+                    x,
+                    eff_weight,
+                    eff_ids if eff_mod > 1 else x,
+                    out,
+                    n_rows,
+                    heads,
+                    width,
+                    x_stride_t,
+                    x_stride_h,
+                    out_stride_t,
+                    out_stride_h,
+                    float(eps),
+                    num_programs,
+                    NUM_MODALITY=eff_mod,
+                    IDS_SCALAR=ids_scalar,
+                    BLOCK_C=block_c,
+                )
+        return out
+
     if width <= 256:
         block_c = triton.next_power_of_2(width)
         block_r = max(1, min(16, 1024 // block_c))

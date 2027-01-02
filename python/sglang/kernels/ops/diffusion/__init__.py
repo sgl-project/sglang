@@ -735,14 +735,21 @@ _register("magi2_route_tokens", KernelBackend.TRITON, spec.CUDA_OR_HIP)
 _register("magi2_sink_perm_head_gate", KernelBackend.TRITON)
 for _symbol in (
     "magi2_modality_rmsnorm",
+    "magi2_mhc_post_mix",
+    "magi2_swiglu7_contiguous",
+):
+    _register(
+        _symbol,
+        KernelBackend.TRITON,
+        spec.CUDA_OR_HIP | frozenset({CapabilityRequirement.NPU}),
+    )
+for _symbol in (
     "magi2_mhc_pre_mix",
     "magi2_mhc_pre_mix_rmsnorm",
     "magi2_mhc_sinkhorn_pre_mix",
-    "magi2_mhc_post_mix",
     "magi2_unmerge_perm_head_gate",
     "magi2_unmerge_perm_head_gate_from_sdma_fp8",
     "magi2_qkv_norm_rope_perm",
-    "magi2_swiglu7_contiguous",
     "magi2_swiglu7_contiguous_fp8",
     "magi2_moe_unpack_scatter_head_major_fp8",
 ):
