@@ -5,7 +5,8 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.speculative.spec_utils import fast_sample
+from sglang.kernels.ops.sampling.murmur_hash import murmur_hash32
+from sglang.srt.speculative.spec_utils import _DRAFT_GUMBEL_SEED_SALT, fast_sample
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -139,11 +140,40 @@ class TestDeterministicFastSample(CustomTestCase):
             f"Expected frequencies near {expected.tolist()}, got {observed.tolist()}",
         )
 
+    def test_fused_draw_matches_float64_scores(self):
+        # The hash of (seed 12345, position, column 3000) is 0, then 0xFFFFFFFF.
+        seeds = [12345, 12345, *range(62)]
+        positions = [3261568361, 3188260363, *range(100, 162)]
+        logits = torch.randn((64, 151936), device="cuda")
+        hashed = murmur_hash32(
+            (torch.tensor(seeds, device="cuda") + _DRAFT_GUMBEL_SEED_SALT).to(
+                torch.uint64
+            ),
+            torch.tensor(positions, device="cuda"),
+            torch.arange(151936, device="cuda"),
+        )
+        race_times = -torch.log((hashed.to(torch.float64) + 0.5) / 2**32)
+        cases = {
+            "flat": torch.softmax(logits * 0, dim=-1),
+            "sampled": torch.softmax(logits, dim=-1),
+            "mostly underflowed": torch.softmax(logits * 60, dim=-1),
+            # Every score ties up to FP32 rounding, so FP32 alone picks wrong columns.
+            "near ties": (race_times / race_times.sum(-1, keepdim=True)).float(),
+        }
+        for name, probs in cases.items():
+            for draft_step in (0, 1):
+                with self.subTest(case=name, draft_step=draft_step):
+                    _, fused = _sample(probs, seeds, positions, draft_step=draft_step)
+                    _, expected = _sample(
+                        probs.double(), seeds, positions, draft_step=draft_step
+                    )
+                    self.assertTrue(torch.equal(fused, expected))
+
     def test_hash_endpoints_produce_finite_ordering(self):
         probs = torch.tensor(
             [[0.01, 0.09, 0.90], [0.80, 0.15, 0.05]],
             device="cuda",
-            dtype=torch.float32,
+            dtype=torch.float64,  # the path that calls murmur_hash32
         )
 
         for hash_value in (0, torch.iinfo(torch.uint32).max):

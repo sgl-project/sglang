@@ -54,6 +54,12 @@ register_op("speculative.simulated_accept", KernelBackend.TRITON, spec.CUDA_ONLY
 register_op("speculative.dflash_simulated_accept", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op("speculative.div_argmax", KernelBackend.TRITON, module="row_argmax")
 register_op(
+    "speculative.seeded_race_argmax",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="seeded_race",
+)
+register_op(
     "speculative.pack_verify_mask_into", KernelBackend.TRITON, module="pack_verify_mask"
 )
 register_op(

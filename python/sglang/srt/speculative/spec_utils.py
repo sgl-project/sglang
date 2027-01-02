@@ -78,6 +78,7 @@ if TYPE_CHECKING:
 if _is_cuda:
     from sglang.kernels.ops.sampling.argmax_jit import can_argmax
     from sglang.kernels.ops.speculative.row_argmax import div_argmax
+    from sglang.kernels.ops.speculative.seeded_race import seeded_race_argmax
     from sglang.kernels.ops.speculative.simulated_accept import simulated_accept
 
 
@@ -169,6 +170,17 @@ def fast_sample(
         # Encode (draft_step, token_id) in the uint32 column block instead of
         # altering the request seed; step zero retains its established stream.
         salted_seed = sampling_seeds + _DRAFT_GUMBEL_SEED_SALT
+        if (
+            num_samples == 1
+            and _is_cuda
+            and probs.dtype == torch.float32
+            and probs.stride(-1) == 1
+        ):
+            # Same index as the float64 scores below.
+            sample_index = seeded_race_argmax(
+                probs, salted_seed, positions, col_offset
+            ).unsqueeze(-1)
+            return probs.gather(1, sample_index), sample_index
         col_indices = torch.arange(
             col_offset,
             col_offset + vocab_size,
