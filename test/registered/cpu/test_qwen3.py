@@ -110,14 +110,26 @@ def test_fused_input_proj():
     torch.testing.assert_close(ba, ba_ref, atol=atol, rtol=rtol)
 
 
-def test_fused_qkvzba_split_reshape_cat():
-    mixed_qkvz = torch.rand(1024, 12288, dtype=torch.bfloat16)
-    mixed_ba = torch.rand(1024, 64, dtype=torch.bfloat16)
-    head_k_dim = 128
-    head_v_dim = 128
-    num_v_heads = 32
-    num_k_heads = 16
+@pytest.mark.parametrize(
+    "batch,num_k_heads,num_v_heads,head_k_dim,head_v_dim,dtype",
+    [
+        (1024, 16, 32, 128, 128, torch.bfloat16),
+        (16, 4, 8, 128, 64, torch.bfloat16),
+        (16, 4, 8, 64, 128, torch.bfloat16),
+        (8, 4, 4, 96, 64, torch.float16),
+    ],
+)
+def test_fused_qkvzba_split_reshape_cat(
+    batch, num_k_heads, num_v_heads, head_k_dim, head_v_dim, dtype
+):
+    """Split/reshape/cat outputs match reference for equal and unequal head_k_dim and head_v_dim."""
     attn_tp_size = 1
+    num_heads_qk = num_k_heads // attn_tp_size
+    num_heads_v = num_v_heads // attn_tp_size
+    qkvz_dim = num_heads_qk * head_k_dim * 2 + num_heads_v * head_v_dim * 2
+    ba_dim = num_heads_v * 2
+    mixed_qkvz = torch.rand(batch, qkvz_dim, dtype=dtype)
+    mixed_ba = torch.rand(batch, ba_dim, dtype=dtype)
     mixed_qkv_ref, z_ref, b_ref, a_ref = fix_query_key_value_ordering_reshape_cat(
         mixed_qkvz,
         mixed_ba,
@@ -127,8 +139,6 @@ def test_fused_qkvzba_split_reshape_cat():
         head_k_dim,
         head_v_dim,
     )
-    num_heads_qk = num_k_heads // attn_tp_size
-    num_heads_v = num_v_heads // attn_tp_size
     mixed_qkv, z, b, a = torch.ops.sgl_kernel.fused_qkvzba_split_reshape_cat_cpu(
         mixed_qkvz, mixed_ba, num_heads_qk, num_heads_v, head_k_dim, head_v_dim
     )
