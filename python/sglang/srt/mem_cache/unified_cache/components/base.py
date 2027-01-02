@@ -99,7 +99,7 @@ def _uuid_range_start(component_type: ComponentType) -> int:
     return (index + 1) * _COMPONENT_UUID_RANGE_SIZE
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class ComponentData:
     value: Optional[torch.Tensor] = None
     lock_ref: int = 0
@@ -114,6 +114,8 @@ class _AbsentComponentData(ComponentData):
     """The record of a component id the tree does not hold. One instance is
     shared by every node, so it reads as an empty record and refuses writes."""
 
+    __slots__ = ()
+
     def __setattr__(self, name: str, value: Any) -> None:
         raise AttributeError(
             f"cannot set {name!r}: the tree holds no component for this record"
@@ -127,8 +129,9 @@ class _AbsentComponentData(ComponentData):
 
 def _absent_component_data() -> ComponentData:
     record = object.__new__(_AbsentComponentData)
-    for name, value in vars(ComponentData()).items():
-        object.__setattr__(record, name, value)
+    sample = ComponentData()
+    for field in dataclasses.fields(ComponentData):
+        object.__setattr__(record, field.name, getattr(sample, field.name))
     object.__setattr__(record, "metadata", MappingProxyType({}))
     return record
 

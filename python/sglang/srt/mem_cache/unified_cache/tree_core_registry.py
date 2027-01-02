@@ -67,6 +67,8 @@ def non_native_slots(tree_slots) -> list:
 
 
 def _rust_fallback_reason(params: CacheInitParams) -> Optional[str]:
+    if params.eviction_policy.lower() == "flash_gdsf":
+        return "--radix-eviction-policy flash_gdsf requires the Python TreeCore"
     if params.enable_session_radix_cache:
         return "session-aware caching requires the Python TreeCore"
     if params.tree_slots is not None and several_window_slots(params.tree_slots):
