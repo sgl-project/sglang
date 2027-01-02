@@ -113,12 +113,10 @@ def _cuda_kernels(t: torch.Tensor) -> bool:
 
 
 def _e8m0_to_float(raw: torch.Tensor) -> torch.Tensor:
-    """Decode Engram's uint8 E8M0 scales directly into FP32 bit patterns."""
     bits = raw.to(torch.int32, copy=True)
-    # Put the exponent in bits 30:23 without an int64 tensor shift on Ascend.
+    # Place the exponent in FP32 bits 30:23 without an int64 shift on Ascend.
     bits.mul_(1 << 23)
-    # Byte 0 encodes 2**-127 (only fraction bit 22 set). Every other byte
-    # already gives at least 1 << 23, so this only corrects byte 0.
+    # Only byte zero falls below this floor. FP32 bit 22 alone encodes 2**-127.
     bits.clamp_min_(1 << 22)
     return bits.view(torch.float32)
 
