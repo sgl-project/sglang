@@ -1,5 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
+import argparse
+import json
+import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -86,6 +92,66 @@ class TestSpectrumForecaster(unittest.TestCase):
         t = torch.tensor([10.0])
         self.assertAlmostEqual(f50._taus(t).item(), -0.6, places=5)
         self.assertAlmostEqual(f20._taus(t).item(), 0.0, places=5)
+
+
+class TestSpectrumCLI(unittest.TestCase):
+    def test_cli_spectrum_overrides_preserve_config(self) -> None:
+        """CLI Spectrum overrides must keep unrelated config fields."""
+        from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+        from sglang.multimodal_gen.runtime.entrypoints.cli import (
+            generate as cli_generate,
+        )
+
+        config = {
+            "enable_spectrum": True,
+            "spectrum_params": {"window_size": 4.0, "warmup_steps": 7, "w": 0.6},
+        }
+        parser = SamplingParams.add_cli_args(argparse.ArgumentParser())
+        server_args = SimpleNamespace(model_path="dummy")
+        generated = []
+
+        def capture_generation(*, sampling_params_kwargs):
+            generated.append(sampling_params_kwargs["spectrum_params"])
+            return [object()]
+
+        generator = SimpleNamespace(generate=capture_generation, shutdown=lambda: None)
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch.object(
+                cli_generate.ServerArgs, "from_cli_args", return_value=server_args
+            ),
+            patch.object(
+                cli_generate,
+                "_resolve_cli_sampling_params_cls",
+                return_value=SamplingParams,
+            ),
+            patch.object(
+                cli_generate,
+                "DiffGenerator",
+                SimpleNamespace(from_pretrained=lambda **kwargs: generator),
+            ),
+        ):
+            config_path = Path(tmpdir) / "config.json"
+            config_path.write_text(json.dumps(config))
+            for flags, expected in (
+                ([], config["spectrum_params"]),
+                (
+                    ["--spectrum-window-size", "3", "--history-size", "64"],
+                    {
+                        "window_size": 3.0,
+                        "warmup_steps": 7,
+                        "w": 0.6,
+                        "history_size": 64,
+                    },
+                ),
+            ):
+                with self.subTest(flags=flags):
+                    args = parser.parse_args(flags)
+                    args.config = str(config_path)
+                    args.output_file_path = None
+                    args.perf_dump_path = None
+                    cli_generate.generate_cmd(args)
+                    self.assertEqual(generated.pop(), expected)
 
 
 if __name__ == "__main__":

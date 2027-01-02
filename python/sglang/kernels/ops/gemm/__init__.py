@@ -693,7 +693,15 @@ register_op(
     spec.CUDA_SM90_ONLY,
     module="codebook_projection",
 )
-register_op("gemm.hopper_fp8_block_gemv", KernelBackend.JIT, spec.CUDA_SM90_ONLY)
+register_op("gemm.hopper_fp8_block_gemv", KernelBackend.JIT, spec.CUDA_SM89_PLUS)
+for _fn in ("hopper_fp8_block32_gemv_bf16", "hopper_fp8_block32_gemv_fp8"):
+    register_op(
+        f"gemm.{_fn}",
+        KernelBackend.JIT,
+        spec.CUDA_SM90_ONLY,
+        module="hopper_fp8_block32_gemv",
+    )
+del _fn
 register_op("gemm.blackwell_fp8_block_gemv", KernelBackend.JIT, spec.CUDA_SM10X)
 register_op("gemm.hopper_bf16_tiny_gemv", KernelBackend.JIT, spec.CUDA_SM90_ONLY)
 register_op("gemm.router_gate_matvec_cuda", KernelBackend.JIT, spec.CUDA_SM90_ONLY)

@@ -74,6 +74,7 @@ from sglang.srt.mem_cache.allocator.swa import (
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4TokenToKVPool,
+    dsv4_main_kv_is_bf16,
     select_dsv4_kv_layout,
 )
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
@@ -257,6 +258,32 @@ def mm_runtime_reservation_gb(
             reserved_mb / 1024,
         )
     return reserved_mb / 1024
+
+
+def symm_mem_runtime_reservation_gb(*, enable_symm_mem: bool) -> float:
+    """Symmetric-memory pool allocated after the KV pool is sized.
+
+    ``prealloc_symmetric_memory_pool`` runs in ``finalize_cuda_graph_capture``,
+    after the KV budget is already committed. Leave that prealloc out of the
+    KV budget so it does not have to fit in ``--mem-fraction-static`` leftover
+    slack. See issue #44106.
+
+    The caller skips this when post-capture KV sizing is on, because free
+    memory is measured after the pool already exists, and when ``tp_size`` is
+    1, because ``use_symmetric_memory`` then returns a ``nullcontext`` and the
+    block is freed immediately.
+    """
+    if not enable_symm_mem:
+        return 0.0
+    prealloc_gb = envs.SGLANG_SYMM_MEM_PREALLOC_GB_SIZE.get()
+    if prealloc_gb <= 0:
+        return 0.0
+    logger.info(
+        "Reserving %.2f GB of the KV budget for the post-sizing symmetric-"
+        "memory prealloc (SGLANG_SYMM_MEM_PREALLOC_GB_SIZE).",
+        float(prealloc_gb),
+    )
+    return float(prealloc_gb)
 
 
 # base ratio of mamba pool size to max_running_requests. Under
@@ -469,6 +496,14 @@ class KVCacheConfigurator:
             get_bool_env_var("SGLANG_NPU_USE_FLASH_MLA", "False")
             and self.spec_algorithm.is_dspark()
             and not self.is_draft_worker
+        )
+
+    @property
+    def dsv4_main_kv_bf16(self) -> bool:
+        # The one resolution of the DeepSeek-V4 main-KV row format: the pool
+        # planner prices it and the pool builder allocates it.
+        return dsv4_main_kv_is_bf16(
+            kv_cache_dtype=self.kv_cache_dtype, hf_config=self.model_config.hf_config
         )
 
     @property
@@ -2428,7 +2463,9 @@ class KVCacheConfigurator:
             pool_cls = DeepSeekV4TokenToKVPool
             kv_layout, compressed_kv_layout = select_dsv4_kv_layout()
             kv_layout_kwargs = dict(
-                kv_layout=kv_layout, compressed_kv_layout=compressed_kv_layout
+                kv_layout=kv_layout,
+                compressed_kv_layout=compressed_kv_layout,
+                main_kv_bf16=self.dsv4_main_kv_bf16,
             )
             if self.model_config.mla_layer_ids:
                 from sglang.srt.mem_cache.ernie55_memory_pool import (
@@ -3956,7 +3993,18 @@ class KVCacheConfigurator:
             is_multimodal=self.model_config.is_multimodal,
             mm_feature_transport=get_mm().mm_feature_transport,
         )
-        rest_memory = available_gpu_memory - slack_gb - mm_reservation_gb
+        # Post-capture sizing runs init_all_cuda_graphs() (which preallocates
+        # the pool) before measuring free memory, so the pool is already in
+        # that measurement. TP=1 makes use_symmetric_memory() a nullcontext,
+        # and the caching allocator frees the block before the run starts.
+        symm_reservation_gb = 0.0
+        if not self.post_capture_kv_active and get_parallel().tp_size > 1:
+            symm_reservation_gb = symm_mem_runtime_reservation_gb(
+                enable_symm_mem=get_exec().comm.enable_symm_mem,
+            )
+        rest_memory = (
+            available_gpu_memory - slack_gb - mm_reservation_gb - symm_reservation_gb
+        )
         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
             rest_memory = self._handle_max_mamba_cache(rest_memory)
             # The KV pool is backed after capture; keep the slack in its bound.
@@ -3967,11 +4015,14 @@ class KVCacheConfigurator:
 
         # Loaded weights (target + draft) can exceed the static budget
         if rest_memory <= 0:
-            # The multimodal reservation and fixed draft overhead come out of
-            # the budget at any fraction, so the fraction has to leave room for
-            # them as well as for the weights.
+            # The multimodal and symmetric-memory reservations and fixed draft
+            # overhead come out of the budget at any fraction, so the fraction
+            # has to leave room for them as well as for the weights.
             reserved_gb = (
-                mm_reservation_gb + draft_fixed_overhead_gb + hy4_flash_indexpool_gb
+                mm_reservation_gb
+                + symm_reservation_gb
+                + draft_fixed_overhead_gb
+                + hy4_flash_indexpool_gb
             )
             minimum_mem_fraction_static = (
                 1 - (available_gpu_memory - reserved_gb) / pre_model_load_memory
@@ -3986,8 +4037,8 @@ class KVCacheConfigurator:
                 f"{suggested_mem_fraction_static:.3f} "
                 f"(minimum viable = 1 - (available - reserved)/pre = "
                 f"{minimum_mem_fraction_static:.4f}, with {reserved_gb:.2f} GB "
-                f"reserved for multimodal allocations, the draft KV ring, and "
-                f"DFLY buffers). "
+                f"reserved for multimodal allocations, symmetric memory, the "
+                f"draft KV ring, and DFLY buffers). "
                 f"If using speculative decoding, draft weights are now counted."
             )
 

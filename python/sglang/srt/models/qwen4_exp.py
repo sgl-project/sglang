@@ -2365,14 +2365,21 @@ class Qwen4ExpLayerExtensionMixin:
             and not get_attn_tp_context().input_scattered
             and not torch.compiler.is_compiling()
         ):
-            from sglang.srt.layers.moe.qwen4_decode import qwen4_decode_moe
+            # The lease was cached at construction and the mode is a process global
+            # a caller can enable later, so the run mode is re-read here.
+            from sglang.srt.layers.communication.ar_fusion import (
+                fused_push_plane_allowed,
+            )
 
-            hidden_states = qwen4_decode_moe(
-                hidden_states, self.mlp, self._decode_moe_comm
-            )
-            return self.ffn_boundary.complete_now(
-                hidden_states, forward_batch, already_reduced=True
-            )
+            if fused_push_plane_allowed():
+                from sglang.srt.layers.moe.qwen4_decode import qwen4_decode_moe
+
+                hidden_states = qwen4_decode_moe(
+                    hidden_states, self.mlp, self._decode_moe_comm
+                )
+                return self.ffn_boundary.complete_now(
+                    hidden_states, forward_batch, already_reduced=True
+                )
         with self.ffn_boundary.exit(forward_batch) as ffn_exit:
             if isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
                 if get_forward().sp_active:
@@ -3451,8 +3458,10 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 continue
             if load_qwen4_exp_ple_shard(name, loaded_weight):
                 continue
-            if ".ple.ple_embedding.ngram_embedding." in name and name.endswith(
-                ".weight"
+            if (
+                ".ple.ple_embedding.ngram_embedding." in name
+                and name.endswith(".weight")
+                and name not in params_dict
             ):
                 raise ValueError(
                     f"unsupported PLE weight layout (expected shard_N shards): {name}"
@@ -3621,12 +3630,12 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 if not partial_update:
                     w_rows = loaded_ple_rows.get(w_key, 0)
                     s_rows = loaded_ple_rows.get(s_key, 0)
-                    if w_rows != org_vocab_size:
+                    if w_param not in loaded_params and w_rows != org_vocab_size:
                         raise ValueError(
                             f"Incomplete or missing NVFP4 PLE weight shards for {w_param}: "
                             f"loaded {w_rows}/{org_vocab_size} rows"
                         )
-                    if s_rows != org_vocab_size:
+                    if s_param not in loaded_params and s_rows != org_vocab_size:
                         raise ValueError(
                             f"Incomplete or missing NVFP4 PLE scale shards for {s_param}: "
                             f"loaded {s_rows}/{org_vocab_size} rows"

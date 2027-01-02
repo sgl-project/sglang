@@ -40,7 +40,7 @@ export const config = {
       id: "attention", title: "Attention", scope: "serve", default: "platform",
       description: "Exact attention backends can differ in floating-point reduction order.",
       options: [
-        { id: "platform", label: "Platform default", flags: (s) => [`--attention-backend ${s.hw === "h200" ? "fa" : s.hw === "rtx5090" ? "torch_cudnn_sdpa" : s.hw === "xeon" ? "amx_attn" : "torch_sdpa"}`], recommended: true },
+        { id: "platform", label: "Platform default", flags: (s) => s.hw === "rtx5090" ? ["--attention-backend torch_cudnn_sdpa"] : s.hw === "arc_b" ? ["--attention-backend torch_sdpa"] : [], recommended: true },
         { id: "amx", label: "AMX Attention", flags: ["--attention-backend amx_attn"], showWhen: (s) => s.hw === "xeon" },
         { id: "fa", label: "FlashAttention", flags: ["--attention-backend fa"], soft: (s) => s.hw !== "h200", softReason: "On RTX 5090, Spark, and Xeon, this selector falls back to another backend." },
         { id: "sdpa", label: "Torch SDPA", flags: ["--attention-backend torch_sdpa"] },
@@ -119,7 +119,10 @@ export const config = {
       const vaeVerified = tiled || (s.hw !== "xeon" && s.execution === "compile" && attention === (s.hw === "h200" ? "fa" : "sdpa"));
       const verified = !!recipe && attentions.includes(attention) && vaeVerified && Number(s.outputs) <= (multiOutput ? 2 : 1) && errors.length === 0;
       const flags = ["--model-path {{MODEL_NAME}}"];
-      if (world > 1) flags.push(`--num-gpus ${world}`, `--tp-size ${t.tp_size}`, `--ulysses-degree ${t.ulysses_degree}`, `--ring-degree ${t.ring_degree}`);
+      if (world > 1) flags.push(`--num-gpus ${world}`);
+      if (t.tp_size > 1) flags.push(`--tp-size ${t.tp_size}`);
+      if (t.ulysses_degree > 1) flags.push(`--ulysses-degree ${t.ulysses_degree}`);
+      if (t.ring_degree > 1) flags.push(`--ring-degree ${t.ring_degree}`);
       if (cfg > 1) flags.push("--enable-cfg-parallel");
       if (!tiled) flags.push("--vae-tiling false", "--vae-sp false");
       flags.push("--host {{HOST_IP}}", "--port {{PORT}}");
@@ -130,7 +133,7 @@ export const config = {
           topology: t, topologySummary: `CFG ${cfg} / TP ${t.tp_size} / Ulysses ${t.ulysses_degree} / Ring ${t.ring_degree}`,
           errors, warnings: verified ? [] : ["This exact HTTP recipe has not been verified."],
           verification: { serve: verified ? "verified" : "unverified", request: verified ? "verified" : "unverified" },
-          resolvedSettings: { attention: s.attention === "platform" ? ({ fa: "FlashAttention", sdpa: "Torch SDPA", cudnn: "cuDNN SDPA", amx: "AMX Attention" }[attention]) : undefined, cfg: cfg > 1 ? "2-way CFG" : "Off", vae: tiled ? "Tiled" : "Untiled" },
+          resolvedSettings: { attention: s.attention === "platform" ? ({ fa: "FlashAttention", sdpa: "Torch SDPA", cudnn: "cuDNN SDPA", amx: "Auto (AMX / Torch SDPA)" }[attention]) : undefined, cfg: cfg > 1 ? "2-way CFG" : "Off", vae: tiled ? "Tiled" : "Untiled" },
         },
       };
     },

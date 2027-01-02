@@ -271,6 +271,42 @@ class TestQwen4ExpNvFp4Ple(CustomTestCase):
             got.reshape(-1, head_dim).float(), expected.float(), rtol=0, atol=0
         )
 
+    def test_load_weights_unsharded_nvfp4_ple(self):
+        cfg = _make_ple_text_config(split_ngram_parts=4)
+        qcfg = _make_mixed_precision_config("NVFP4", group_size=16)
+        ple_mod = self._make_ple_module(cfg, quant_config=qcfg)
+        num_rows = ple_mod.ngram_embedding.org_vocab_size
+        head_dim = ple_mod.head_dim_per_ngram
+
+        full_w, full_s, scale_2, _ = self._make_sharded_weights(
+            num_rows, head_dim, num_shards=1
+        )
+        unsharded = [
+            (f"{_CKPT_NGRAM_PREFIX}.weight", full_w),
+            (f"{_CKPT_NGRAM_PREFIX}.weight_scale", full_s),
+            (f"{_CKPT_NGRAM_PREFIX}.weight_scale_2", scale_2),
+        ]
+        loaded = _DummyQwen4Model(cfg, ple_mod).load_weights(unsharded)
+        for suffix in ("weight", "weight_scale", "weight_scale_2"):
+            self.assertIn(f"{_NGRAM_PREFIX}.{suffix}", loaded)
+
+        ids = torch.tensor([[0, 17], [num_rows - 1, 63]], dtype=torch.long)
+        got = ple_mod.ngram_embedding(ids)
+        expected = reference_dequant(
+            full_w[ids.reshape(-1)],
+            full_s[ids.reshape(-1)].float(),
+            float(scale_2),
+        ).to(torch.bfloat16)
+        torch.testing.assert_close(
+            got.reshape(-1, head_dim).float(), expected.float(), rtol=0, atol=0
+        )
+
+        # Missing weight_scale in an unsharded checkpoint still raises ValueError.
+        with self.assertRaisesRegex(ValueError, "scale"):
+            _DummyQwen4Model(
+                cfg, self._make_ple_module(cfg, quant_config=qcfg)
+            ).load_weights([unsharded[0], unsharded[2]])
+
     def test_load_weights_tp2_shard_slicing(self):
         cfg = _make_ple_text_config(split_ngram_parts=5)
         qcfg = _make_mixed_precision_config("NVFP4", group_size=16)

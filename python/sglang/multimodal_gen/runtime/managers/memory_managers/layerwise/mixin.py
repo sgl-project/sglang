@@ -19,6 +19,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
     HOST_PIN_RELEASE_MIN_BYTES,
+    LORA_ADAPTER_PARAM_SUFFIXES,
     PARK_SIGNIFICANCE,
     LayerwiseOffloadManager,
     detach_host_resident_tables,
@@ -99,7 +100,9 @@ class LayerwiseOffloadableModuleMixin:
         resident = [
             (name, parameter)
             for name, parameter in self.named_parameters()
-            if name not in managed and parameter.device.type != "cpu"
+            if name not in managed
+            and not name.endswith(LORA_ADAPTER_PARAM_SUFFIXES)
+            and parameter.device.type != "cpu"
         ]
         holds = sum(p.numel() * p.element_size() for _, p in resident)
         if not force and holds <= self._device_headroom_bytes() * PARK_SIGNIFICANCE:
@@ -132,7 +135,7 @@ class LayerwiseOffloadableModuleMixin:
         host = parameter.detach().to("cpu", copy=True)
         if not self._should_pin_parked_weights():
             return host
-        if host.is_pinned:
+        if host.is_pinned():
             return host
         try:
             return host.pin_memory()
@@ -193,7 +196,7 @@ class LayerwiseOffloadableModuleMixin:
                     continue
                 # Pinned host copies DMA directly. Pageable copies still stage
                 # through the driver's bounce buffer and stay synchronous.
-                if host_tensor.is_pinned:
+                if host_tensor.is_pinned():
                     parameter.data = host_tensor.to(device, non_blocking=True)
                     issued_async = True
                 else:
@@ -441,6 +444,15 @@ class LayerwiseOffloadableModuleMixin:
             for manager in enabled_managers:
                 manager._finalize_initialization()
 
+        from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback import (
+            bind_layerwise_lora_views,
+        )
+
+        # Startup --lora-path wraps layers before offload is configured; bind
+        # those wrappers to the new manager CPU stores so unmerge/switch works
+        # after blocks are released.
+        bind_layerwise_lora_views(self)
+
         managers = self.layerwise_offload_managers
         prefetch_sizes = ", ".join(
             str(value)
@@ -527,13 +539,6 @@ class LayerwiseOffloadableModuleMixin:
             tuple(policy for _, policy in previous),
         )
 
-    def restore_layerwise_residency_layout(
-        self,
-        resident_layers: Sequence[int],
-        residency_policies: Sequence[str],
-    ) -> None:
-        self.set_layerwise_residency_layout(resident_layers, residency_policies)
-
     def layerwise_pinned_layers(self) -> tuple[tuple[int, ...], ...]:
         return tuple(
             manager.pinned_layer_indices()
@@ -589,11 +594,6 @@ class LayerwiseOffloadableModuleMixin:
                 self._apply_layerwise_pinned_layers(tuple(map(set, previous)))
                 raise
             return previous
-
-    def restore_layerwise_pinned_layers(
-        self, pinned_layers: Sequence[Sequence[int]]
-    ) -> None:
-        self.set_layerwise_pinned_layers(pinned_layers)
 
     def prefetch_layerwise_attr(
         self, layers_attr: str, layer_idx: int, *, non_blocking: bool = True
@@ -678,7 +678,14 @@ class LayerwiseOffloadableModuleMixin:
                         manager.remove_forward_hooks()
                         manager.enabled = False
                     for name, host_tensor in manager.iter_cpu_weights():
-                        parameter = parameters.get(name)
+                        parameter = next(
+                            (
+                                parameters[alias]
+                                for alias in offload_param_name_aliases(name)
+                                if alias in parameters
+                            ),
+                            None,
+                        )
                         if parameter is None:
                             raise RuntimeError(
                                 f"layerwise parameter {name!r} disappeared"
@@ -702,6 +709,11 @@ class LayerwiseOffloadableModuleMixin:
         self.layerwise_offload_managers = []
         self._parked_non_layer_weights.clear()
         self._park_placeholders.clear()
+        from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback import (
+            unbind_layerwise_lora_views,
+        )
+
+        unbind_layerwise_lora_views(self)
 
     def finalize_resident_layerwise_placement(self) -> None:
         """Discard offload stores once a resident placement has passed validation."""
@@ -720,6 +732,11 @@ class LayerwiseOffloadableModuleMixin:
         self.layerwise_offload_managers = []
         self._parked_non_layer_weights.clear()
         self._park_placeholders.clear()
+        from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback import (
+            unbind_layerwise_lora_views,
+        )
+
+        unbind_layerwise_lora_views(self)
         if released_pinned_bytes >= HOST_PIN_RELEASE_MIN_BYTES:
             release_unused_pinned_memory()
 

@@ -58,7 +58,6 @@ if _HAS_TRITON:
         eps,
         HAS_MOD: tl.constexpr,
         SINGLE_MOD: tl.constexpr,
-        single_mod_id,
         BLOCK_C: tl.constexpr,
     ):
         row = tl.program_id(0)
@@ -66,7 +65,7 @@ if _HAS_TRITON:
             return
         if HAS_MOD:
             if SINGLE_MOD:
-                mod = single_mod_id
+                mod = tl.load(mod_ptr)
             else:
                 tok = row // rows_per_token
                 mod = tl.load(mod_ptr + tok)
@@ -114,7 +113,6 @@ if _HAS_TRITON:
         eps,
         HAS_MOD: tl.constexpr,
         SINGLE_MOD: tl.constexpr,
-        single_mod_id,
         OUT_DIM: tl.constexpr,
         OUT_PAD: tl.constexpr,
         DOT_PRECISION: tl.constexpr,
@@ -132,8 +130,11 @@ if _HAS_TRITON:
         o_offs = tl.arange(0, OUT_PAD)
         o_mask = o_offs < OUT_DIM
 
-        if HAS_MOD and not SINGLE_MOD:
-            mods = tl.load(mod_ptr + t_offs, mask=t_mask, other=0)
+        if HAS_MOD:
+            if SINGLE_MOD:
+                single_mod = tl.load(mod_ptr)
+            else:
+                mods = tl.load(mod_ptr + t_offs, mask=t_mask, other=0)
 
         acc_ss = tl.zeros((BLOCK_T,), dtype=tl.float32)
         acc_out = tl.zeros((BLOCK_T, OUT_PAD), dtype=tl.float32)
@@ -156,7 +157,7 @@ if _HAS_TRITON:
             if HAS_MOD:
                 if SINGLE_MOD:
                     w = tl.load(
-                        w_ptr + single_mod_id.to(tl.int64) * width + k_offs,
+                        w_ptr + single_mod.to(tl.int64) * width + k_offs,
                         mask=k_mask,
                         other=0.0,
                     ).to(tl.float32)
@@ -309,7 +310,6 @@ if _HAS_TRITON:
         k_eps,
         HAS_MOD: tl.constexpr,
         SINGLE_MOD: tl.constexpr,
-        single_mod_id,
         Q_HEADS: tl.constexpr,
         KV_HEADS: tl.constexpr,
         HEAD_DIM: tl.constexpr,
@@ -332,8 +332,11 @@ if _HAS_TRITON:
         w_ptr = qw_ptr if is_q else kw_ptr
         eps = q_eps if is_q else k_eps
 
-        if HAS_MOD and not SINGLE_MOD:
-            mods = tl.load(mod_ptr + t_offs, mask=t_mask, other=0)
+        if HAS_MOD:
+            if SINGLE_MOD:
+                single_mod = tl.load(mod_ptr)
+            else:
+                mods = tl.load(mod_ptr + t_offs, mask=t_mask, other=0)
 
         # Load full HEAD_DIM = 128 in 3 slices: [0:ROT_HALF], [ROT_HALF:2*ROT_HALF], [2*ROT_HALF:HEAD_DIM]
         # Note ROT_HALF=48 (not power of 2 -> pad to 64!), PASS_DIM=32 (power of 2!)
@@ -366,7 +369,7 @@ if _HAS_TRITON:
         # Load weights
         if HAS_MOD:
             if SINGLE_MOD:
-                wb = w_ptr + single_mod_id.to(tl.int64) * HEAD_DIM
+                wb = w_ptr + single_mod.to(tl.int64) * HEAD_DIM
                 w1 = tl.load(wb + r_offs, mask=r_mask, other=0.0).to(tl.float32)[
                     None, :
                 ]
@@ -504,16 +507,16 @@ if _HAS_TRITON:
 
 def _select_modality(
     ids: torch.Tensor | None, has_mod: bool, n_tokens: int
-) -> tuple[torch.Tensor | None, bool, int] | None:
+) -> tuple[torch.Tensor | None, bool] | None:
     if not has_mod:
-        return None, False, 0
+        return None, False
     if ids is None or not ids.is_cuda:
         return None
     if ids.numel() == 1:
-        return None, True, int(ids.item())
+        return ids, True
     if ids.shape[0] != n_tokens:
         return None
-    return ids.contiguous(), False, 0
+    return ids if ids.is_contiguous() else ids.contiguous(), False
 
 
 def fused_modality_rmsnorm(
@@ -525,7 +528,7 @@ def fused_modality_rmsnorm(
     eps: float,
     out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor | None:
-    if not (_can_use_triton(x) and x.is_contiguous() and weight.is_contiguous()):
+    if not (_can_use_triton(x) and x.is_contiguous()):
         return None
     dtype = out_dtype or x.dtype
     if dtype not in (torch.bfloat16, torch.float16, torch.float32):
@@ -538,7 +541,7 @@ def fused_modality_rmsnorm(
     selection = _select_modality(modality_ids, has_mod, x.shape[0])
     if selection is None:
         return None
-    modality_ids, single_mod, single_mod_id = selection
+    modality_ids, single_mod = selection
     rows_per_token = n_rows // x.shape[0] if has_mod and not single_mod else 1
     out = torch.empty(x.shape, device=x.device, dtype=dtype)
     block_c = min(4096, triton.next_power_of_2(width))
@@ -546,7 +549,7 @@ def fused_modality_rmsnorm(
     _modality_rmsnorm_kernel[(n_rows,)](
         x,
         weight,
-        modality_ids if (has_mod and not single_mod) else out,
+        modality_ids if has_mod else out,
         out,
         width,
         width,
@@ -556,7 +559,6 @@ def fused_modality_rmsnorm(
         eps,
         HAS_MOD=has_mod,
         SINGLE_MOD=single_mod,
-        single_mod_id=single_mod_id,
         BLOCK_C=block_c,
         num_warps=num_warps,
     )
@@ -575,15 +577,7 @@ def fused_mhc_norm_project(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
     """Fuses ``mhc_norm(streams_flat, out_dtype=fp32)`` + ``Magi2MHC.project``."""
     out_dim = 2 * num_stream + num_stream * num_stream
-    if not (
-        _can_use_triton(streams)
-        and streams.ndim == 3
-        and streams.is_contiguous()
-        and norm_weight.is_contiguous()
-        and phi_fused.is_contiguous()
-        and phi_fused.shape == (streams.shape[1] * streams.shape[2], out_dim)
-        and out_dim <= 32
-    ):
+    if not (_can_use_triton(streams) and streams.is_contiguous() and out_dim <= 32):
         return None
     n_tokens = streams.shape[0]
     width = streams.shape[1] * streams.shape[2]
@@ -591,23 +585,22 @@ def fused_mhc_norm_project(
     selection = _select_modality(modality_ids, has_mod, n_tokens)
     if selection is None:
         return None
-    modality_ids, single_mod, single_mod_id = selection
+    modality_ids, single_mod = selection
     fused = torch.empty((n_tokens, out_dim), device=streams.device, dtype=torch.float32)
-    out_pad = triton.next_power_of_2(out_dim)
+    out_pad = max(16, triton.next_power_of_2(out_dim))
     block_t = 128
     block_k = 64
     _mhc_norm_project_kernel[(triton.cdiv(n_tokens, block_t),)](
         streams,
         norm_weight,
         phi_fused,
-        modality_ids if (has_mod and not single_mod) else fused,
+        modality_ids if has_mod else fused,
         fused,
         n_tokens,
         width,
         eps,
         HAS_MOD=has_mod,
         SINGLE_MOD=single_mod,
-        single_mod_id=single_mod_id,
         OUT_DIM=out_dim,
         OUT_PAD=out_pad,
         DOT_PRECISION="ieee" if torch.version.hip else "tf32x3",
@@ -628,13 +621,7 @@ def fused_mhc_mix_input(
     bias_pre: torch.Tensor,
     scale: float,
 ) -> torch.Tensor | None:
-    if not (
-        _can_use_triton(streams)
-        and streams.ndim == 3
-        and streams.is_contiguous()
-        and h_pre.ndim == 2
-        and h_pre.stride(-1) == 1
-    ):
+    if not (_can_use_triton(streams) and streams.is_contiguous()):
         return None
     n_tokens, num_stream, hidden = streams.shape
     out = torch.empty((n_tokens, hidden), device=streams.device, dtype=streams.dtype)
@@ -668,12 +655,7 @@ def fused_mhc_post_sinkhorn_4x4(
     num_iters: int,
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    if not (
-        _can_use_triton(h_res)
-        and h_res.ndim == 3
-        and h_res.shape[1:] == (4, 4)
-        and h_post.shape == (h_res.shape[0], 4)
-    ):
+    if not (_can_use_triton(h_res) and h_res.shape[1:] == (4, 4)):
         return None
     n_tokens = h_res.shape[0]
     post_out = torch.empty((n_tokens, 4), device=h_res.device, dtype=torch.float32)
@@ -689,9 +671,9 @@ def fused_mhc_post_sinkhorn_4x4(
         hp_c,
         hr_2d,
         alpha_post,
-        bias_post.contiguous(),
+        bias_post,
         alpha_res,
-        bias_res.contiguous(),
+        bias_res,
         post_out,
         res_out,
         hp_c.stride(0),
@@ -724,18 +706,11 @@ def fused_qkv_qk_norm_partial_rope(
     pass_dim = head_dim - 2 * rot_half
     if not (
         _can_use_triton(qkv)
-        and qkv.ndim == 2
         and qkv.stride(-1) == 1
         and qkv.dtype in (torch.bfloat16, torch.float16)
-        and rope.is_cuda
-        and rope.ndim == 2
-        and rope.shape[0] == qkv.shape[0]
-        and rope.shape[1] % 2 == 0
         and rot_half <= 64
         and pass_dim > 0
         and (pass_dim & (pass_dim - 1)) == 0
-        and q_weight.is_contiguous()
-        and k_weight.is_contiguous()
     ):
         return None
     n_tokens = qkv.shape[0]
@@ -743,7 +718,7 @@ def fused_qkv_qk_norm_partial_rope(
     selection = _select_modality(modality_ids, has_mod, n_tokens)
     if selection is None:
         return None
-    modality_ids, single_mod, single_mod_id = selection
+    modality_ids, single_mod = selection
     rope_c = rope if rope.stride(-1) == 1 else rope.contiguous()
     q_out = torch.empty(
         (n_tokens, num_heads, head_dim), device=qkv.device, dtype=qkv.dtype
@@ -758,7 +733,7 @@ def fused_qkv_qk_norm_partial_rope(
         rope_c,
         q_weight,
         k_weight,
-        modality_ids if (has_mod and not single_mod) else q_out,
+        modality_ids if has_mod else q_out,
         q_out,
         k_out,
         qkv.stride(0),
@@ -768,7 +743,6 @@ def fused_qkv_qk_norm_partial_rope(
         k_eps,
         HAS_MOD=has_mod,
         SINGLE_MOD=single_mod,
-        single_mod_id=single_mod_id,
         Q_HEADS=num_heads,
         KV_HEADS=num_kv_heads,
         HEAD_DIM=head_dim,
@@ -783,10 +757,7 @@ def fused_qkv_qk_norm_partial_rope(
 def fused_attn_head_gate(out: torch.Tensor, gate: torch.Tensor) -> torch.Tensor | None:
     if not (
         _can_use_triton(out)
-        and out.ndim == 3
         and out.is_contiguous()
-        and gate.is_cuda
-        and gate.shape == out.shape[:2]
         and (out.shape[2] & (out.shape[2] - 1)) == 0
     ):
         return None
@@ -795,7 +766,7 @@ def fused_attn_head_gate(out: torch.Tensor, gate: torch.Tensor) -> torch.Tensor 
     block_t = 32
     _attn_head_gate_kernel[(triton.cdiv(n_tokens, block_t), num_heads)](
         out,
-        gate.contiguous(),
+        gate if gate.is_contiguous() else gate.contiguous(),
         dst,
         n_tokens,
         NUM_HEADS=num_heads,
@@ -809,13 +780,13 @@ def fused_attn_head_gate(out: torch.Tensor, gate: torch.Tensor) -> torch.Tensor 
 def fused_swiglu7_interleaved(
     x: torch.Tensor, *, alpha: float = 1.702, limit: float = 7.0
 ) -> torch.Tensor | None:
-    if not (
-        _can_use_triton(x) and x.ndim == 2 and x.is_contiguous() and x.shape[1] % 2 == 0
-    ):
+    if not (_can_use_triton(x) and x.ndim == 2 and x.is_contiguous()):
         return None
     n_rows, in_cols = x.shape
     out_cols = in_cols // 2
     out = torch.empty((n_rows, out_cols), device=x.device, dtype=x.dtype)
+    if n_rows == 0:
+        return out
     block_c = min(1024, triton.next_power_of_2(out_cols))
     _swiglu7_interleaved_kernel[(n_rows, triton.cdiv(out_cols, block_c))](
         x,
