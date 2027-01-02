@@ -105,14 +105,12 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.weight_snapshot impo
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.warmup.request_builder import (
+    AUTO_RESIDENCY_TIMING_STEPS,
     SERVER_WARMUP_MAX_VIDEO_FRAMES,
-    SERVER_WARMUP_VIDEO_STEPS,
     _resolve_auto_residency_warmup_shape,
     _resolve_warmup_num_frames,
     build_warmup_reqs,
 )
-
-PLANNER_UNAVAILABLE = "residency planner not available"
 
 
 def _record(
@@ -4712,7 +4710,7 @@ class TestAutoResidencySkipReason:
         monkeypatch.delenv("SGLANG_CACHE_DIT_ENABLED", raising=False)
         monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
         reason = self._skip_reason(self._base_args(**overrides))
-        assert reason == PLANNER_UNAVAILABLE
+        assert reason is None
 
     @pytest.mark.parametrize(
         "overrides, fixed",
@@ -4758,17 +4756,16 @@ class TestAutoResidencySkipReason:
         monkeypatch.delenv("SGLANG_CACHE_DIT_ENABLED", raising=False)
         monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
         reason = self._skip_reason(self._base_args(**overrides))
-        assert reason == PLANNER_UNAVAILABLE
+        assert reason is None
 
     def test_eligible_path_reaches_planner_gate(self, monkeypatch):
         monkeypatch.delenv("SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY", raising=False)
         monkeypatch.delenv("SGLANG_CACHE_DIT_ENABLED", raising=False)
         monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
         reason = self._skip_reason(self._base_args())
-        assert reason == PLANNER_UNAVAILABLE
+        assert reason is None
 
-    def test_eligible_server_warmup_runs_no_probe_or_step_floor(self, monkeypatch):
-        # no calibration consumer yet: one bounded warmup, not probe + 4-step floor
+    def test_eligible_server_warmup_runs_probe_and_step_floor(self, monkeypatch):
         monkeypatch.delenv("SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY", raising=False)
         monkeypatch.delenv("SGLANG_CACHE_DIT_ENABLED", raising=False)
         monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
@@ -4800,9 +4797,20 @@ class TestAutoResidencySkipReason:
         reqs = build_warmup_reqs(
             args, warmup_resolutions=None, server_based_warmup=True
         )
-        assert len(reqs) == 1
-        assert not reqs[0].extra.get("auto_residency_full_shape_probe")
-        assert reqs[0].num_inference_steps == SERVER_WARMUP_VIDEO_STEPS
+        assert [
+            (
+                (req.width, req.height, req.num_frames),
+                req.num_inference_steps,
+                bool(req.extra.get("auto_residency_full_shape_probe")),
+            )
+            for req in reqs
+        ] == [
+            ((832, 480, 17), AUTO_RESIDENCY_TIMING_STEPS, False),
+            ((1280, 720, 81), AUTO_RESIDENCY_TIMING_STEPS, True),
+            ((832, 480, 17), 2, False),
+        ]
+        assert all(req.metrics.auto_residency_calibration for req in reqs)
+        assert all(not req.metrics.suppress_stage_breakdown for req in reqs)
 
 
 class TestEstimateAllocatorHeadroom:

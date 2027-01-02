@@ -133,6 +133,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.targets im
     layerwise_pinned_host_bytes,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
+    ACTIVATION_EXTRAPOLATION_MARGIN,
     DEFAULT_H2D_BANDWIDTH,
     GIB_BYTES,
     PLACEMENT_STATUS_SKIPPED,
@@ -475,14 +476,13 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         # per-rank memory measurements of server warmup forwards; consumed by
         # the auto-residency placement decision before the server turns ready
         self._auto_residency_warmup_records: list[WarmupMemoryRecord] = []
+        self._auto_residency_last_round_records: list[WarmupMemoryRecord] = []
         self._update_lora_metrics()
         # Keep the serving solve and its validation on one objective. The
         # measured candidate layout may be accepted or rolled back, but does
         # not rewrite utility and start another search.
         self._auto_residency_reference_request_duration_ns: int | None = None
         self._auto_residency_reference_probe_duration_ns: int | None = None
-        self._auto_residency_reference_peak_bytes: int | None = None
-        self._auto_residency_reference_phase_peaks: dict[str, int] = {}
         self._auto_residency_reference_stage_duration_ns: dict[str, int] = {}
         self._auto_residency_reference_component_stages: dict[str, tuple[str, ...]] = {}
         self._auto_residency_repeated_components: set[str] = set()
@@ -1736,21 +1736,67 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         )
         return np.asarray(materialized.frames)
 
+    def _rewarm_probe_fit_records(
+        self, req: Req, records: list[WarmupMemoryRecord]
+    ) -> list[WarmupMemoryRecord]:
+        """Anchor prior two-point workload growth onto the current rewarm peak."""
+        if not req.extra.get("server_warmup_rewarm"):
+            return records
+        prev = [r for r in self._auto_residency_last_round_records if r.succeeded]
+        if len({r.workload_units() for r in prev}) < 2:
+            return records
+        anchor = records[-1]
+        anchor_units = anchor.workload_units()
+        prev_at_anchor = [
+            r.peak_allocated_bytes for r in prev if r.workload_units() == anchor_units
+        ]
+        if not prev_at_anchor:
+            return records
+        prev_anchor_min = min(prev_at_anchor)
+        prev_anchor_max = max(prev_at_anchor)
+        shifted = list(records)
+        for record in prev:
+            units = record.workload_units()
+            if units == anchor_units:
+                continue
+            if units > anchor_units:
+                growth = max(0, record.peak_allocated_bytes - prev_anchor_min)
+                peak = anchor.peak_allocated_bytes + int(
+                    growth * ACTIVATION_EXTRAPOLATION_MARGIN
+                )
+            else:
+                shift = anchor.peak_allocated_bytes - prev_anchor_max
+                peak = max(0, record.peak_allocated_bytes + shift)
+            shifted.append(
+                WarmupMemoryRecord(
+                    width=record.width,
+                    height=record.height,
+                    num_frames=record.num_frames,
+                    baseline_allocated_bytes=anchor.baseline_allocated_bytes,
+                    peak_allocated_bytes=peak,
+                    succeeded=True,
+                )
+            )
+        return shifted
+
     def _fit_auto_residency_probe(self, req: Req) -> None:
         """Size the full-shape probe to what the card has left, on every rank alike."""
         records = [r for r in self._auto_residency_warmup_records if r.succeeded]
         if not records or not current_platform.is_cuda():
             return
         device = current_platform.get_device(self.local_rank)
-        free_bytes = int(
-            current_platform.get_available_gpu_memory(empty_cache=True) * (1 << 30)
-        )
+        # Reclaim unused blocks first; _auto_residency_budget_bytes includes
+        # this process's live allocations so resident weights are not
+        # subtracted twice against the total-peak estimate.
+        torch.cuda.empty_cache()
+        available_bytes = self._auto_residency_budget_bytes()
         total_bytes = int(torch.cuda.get_device_properties(device).total_memory)
         weight_floor_bytes = self._probe_weight_floor_bytes()
+        probe_records = self._rewarm_probe_fit_records(req, records)
         _, _, steps = fit_auto_residency_probe(
             req,
-            records=records,
-            free_bytes=free_bytes,
+            records=probe_records,
+            free_bytes=available_bytes,
             total_bytes=total_bytes,
             server_args=self.server_args,
             constant_weight_bytes=weight_floor_bytes,
@@ -1761,7 +1807,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             * max(1, int(req.num_frames or 1))
         )
         estimate = estimate_default_workload_peak_bytes(
-            records=records,
+            records=probe_records,
             target_units=requested_units,
             constant_weight_bytes=weight_floor_bytes,
         )
@@ -1783,10 +1829,10 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         if self.is_output_rank:
             logger.warning(
                 "Auto residency probe %s would not fit: extrapolated peak %.1f GiB "
-                "against %.1f GiB free; probing at %s instead",
+                "against %.1f GiB budget; probing at %s instead",
                 _shape_label(req),
                 (estimate or 0) / (1 << 30),
-                free_bytes / (1 << 30),
+                available_bytes / (1 << 30),
                 _shape_label(fitted),
             )
         req.sampling_params = fitted.sampling_params
@@ -2339,6 +2385,8 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         # Each round describes one placement; clearing prevents intersecting
         # phase ownership across old and newly adjusted layouts.
         self._auto_residency_warmup_records.clear()
+        if not validate_only:
+            self._auto_residency_last_round_records = list(records)
         result = self._auto_residency.apply_round(records, validate_only=validate_only)
         status = (
             result.output.get("status") if isinstance(result.output, dict) else None
@@ -2351,6 +2399,10 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
 
     def rollback_auto_residency(self) -> OutputBatch:
         """Undo pending adjustments after calibration or apply failed."""
+        # Discard measurements from the rejected candidate placement before the
+        # restored layout rewarms and initializes the runtime governor. Keep
+        # _auto_residency_last_round_records intact for rewarm probe sizing.
+        self._auto_residency_warmup_records.clear()
         return self._auto_residency.rollback_round()
 
     def _auto_residency_all_gather(self, obj: Any) -> list[Any]:
@@ -2502,35 +2554,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             prefetched_components_by_phase,
             full_weight_transition_components_by_phase,
         )
-
-    def _record_reference_peak_limits(
-        self,
-        *,
-        estimated_peak_bytes: int | None,
-        estimated_phase_peaks: Mapping[str, int],
-        warmup_oom: bool,
-    ) -> None:
-        if (
-            warmup_oom
-            or estimated_peak_bytes is None
-            or self._auto_residency_reference_peak_bytes is not None
-        ):
-            return
-        self._auto_residency_reference_peak_bytes = max(
-            estimated_peak_bytes, max(estimated_phase_peaks.values(), default=0)
-        )
-        for phase_name, peak in estimated_phase_peaks.items():
-            base_phase = phase_name.split(":layout:", 1)[0]
-            self._auto_residency_reference_phase_peaks[base_phase] = max(
-                peak,
-                self._auto_residency_reference_phase_peaks.get(base_phase, 0),
-            )
-        if self.is_output_rank:
-            logger.info(
-                "Auto residency: preserving the initial allocated peak of "
-                "%.2f GiB and its phase budgets",
-                self._auto_residency_reference_peak_bytes / GIB_BYTES,
-            )
 
     @staticmethod
     def _repeated_residency_components(
@@ -2752,11 +2775,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             runtime_weights_by_component=peak_weights_by_component,
             warmup_oom=warmup_oom,
         )
-        self._record_reference_peak_limits(
-            estimated_peak_bytes=estimated_peak_bytes,
-            estimated_phase_peaks=estimated_phase_peaks,
-            warmup_oom=warmup_oom,
-        )
         measured_used_components = {
             component_name
             for component_names in used_components_by_phase.values()
@@ -2864,10 +2882,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             budget_bytes=budget_bytes,
             estimated_peak_bytes=estimated_peak_bytes,
             planning_headroom_correction_bytes=allocator_headroom_bytes,
-            peak_allocation_limit_bytes=self._auto_residency_reference_peak_bytes,
-            phase_allocation_limit_bytes=dict(
-                self._auto_residency_reference_phase_peaks
-            ),
             target_workload_measured=bool(target_records),
             observed_reserved_bytes=max(
                 (record.peak_reserved_bytes for record in target_records), default=0

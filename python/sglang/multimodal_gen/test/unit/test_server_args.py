@@ -2076,6 +2076,26 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         self.assertEqual(args.layerwise_offload_components, ["dit"])
         self.assertEqual(args.residency_mode("transformer"), LAYERWISE_OFFLOAD)
 
+    def test_server_no_warmup_and_realtime_keep_high_memory_residency_fallback(self):
+        """Auto calibration refines the model's threshold placement without
+        lowering startup defaults for server warmup, no-warmup, or realtime."""
+        for warmup_mode in ("server", "off"):
+            with self.subTest(model="cosmos3", warmup_mode=warmup_mode):
+                args = self._from_dict_with_pipeline_config(
+                    Cosmos3Config(),
+                    memory_gb=140,
+                    kwargs={"performance_mode": "auto", "warmup_mode": warmup_mode},
+                )
+                self.assertEqual(args.residency_mode("transformer"), RESIDENT)
+                self.assertEqual(args.residency_mode("vae"), RESIDENT)
+
+        realtime_args = self._from_dict_with_pipeline_config(
+            SanaWMRealtimeConfig(),
+            memory_gb=140,
+            kwargs={"performance_mode": "auto", "warmup_mode": "server"},
+        )
+        self.assertEqual(realtime_args.residency_mode("transformer"), RESIDENT)
+
     def test_cosmos3_resident_threshold_follows_checkpoint_size(self):
         def threshold(**kwargs):
             deployment = Cosmos3Config(**kwargs).get_model_deployment_config()
