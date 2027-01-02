@@ -29,6 +29,7 @@ from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
     vae_fast_path_state,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.utils.common import get_bool_env_var
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.utils import is_device_stream_capturing
 from sglang.srt.utils.media_wire import encode_media
@@ -71,6 +72,9 @@ def register_conditioning_container(cls):
     """Opt in a tensor-only posterior container whose fields can be copied."""
     _container_types.add(cls)
     return cls
+
+
+_CACHE_MISS = object()
 
 
 class Uncacheable(TypeError):
@@ -676,10 +680,59 @@ class ConditioningCache:
         cross_request=True,
         keep_on_device=False,
     ):
-        group_entries = self._group_entries.get()
         cross_request = cross_request and _cross_request_cache.get()
-        if not cross_request and group_entries is None:
+        if not cross_request and self._group_entries.get() is None:
             return compute()
+        key = self._cache_key(
+            model,
+            method,
+            args,
+            kwargs,
+            namespace=namespace,
+            cross_request=cross_request,
+            share_in_group=share_in_group,
+        )
+        hit = self._lookup(
+            model,
+            method,
+            key,
+            group=group,
+            cross_request=cross_request,
+            share_in_group=share_in_group,
+            keep_on_device=keep_on_device,
+        )
+        if hit is not _CACHE_MISS:
+            return hit
+        if key is None:
+            self.bypasses += 1
+            return compute()
+        self.misses += 1
+        # A VLM may reuse image features even when its joint text/image key
+        # misses. VAE delegates share one outer posterior entry instead.
+        with self.scope(enabled=nested):
+            output = compute()
+        return self._store(
+            model,
+            method,
+            key,
+            output,
+            cross_request=cross_request,
+            share_in_group=share_in_group,
+            keep_on_device=keep_on_device,
+        )
+
+    def _cache_key(
+        self,
+        model,
+        method,
+        args,
+        kwargs,
+        *,
+        namespace=None,
+        cross_request=True,
+        share_in_group=False,
+    ):
+        group_entries = self._group_entries.get()
         try:
             if (not cross_request or not self.max_bytes) and group_entries is None:
                 raise Uncacheable("cache disabled")
@@ -700,9 +753,22 @@ class ConditioningCache:
                 _fingerprint(args),
                 _fingerprint(kwargs),
             )
-            key = hashlib.sha256(encode_media(key)).digest()
+            return hashlib.sha256(encode_media(key)).digest()
         except Uncacheable:
-            key = None
+            return None
+
+    def _lookup(
+        self,
+        model,
+        method,
+        key,
+        *,
+        group=None,
+        cross_request=True,
+        share_in_group=False,
+        keep_on_device=False,
+    ):
+        group_entries = self._group_entries.get()
         entry = self._entries.get(key) if cross_request else None
         group_entry = group_entries.get(key) if group_entries is not None else None
         hit = group_entry is not None or (
@@ -748,14 +814,19 @@ class ConditioningCache:
                 )
             self._remember_group(key, output, entry.owner, share_in_group)
             return output
-        if key is None:
-            self.bypasses += 1
-            return compute()
-        self.misses += 1
-        # A VLM may reuse image features even when its joint text/image key
-        # misses. VAE delegates share one outer posterior entry instead.
-        with self.scope(enabled=nested):
-            output = compute()
+        return _CACHE_MISS
+
+    def _store(
+        self,
+        model,
+        method,
+        key,
+        output,
+        *,
+        cross_request=True,
+        share_in_group=False,
+        keep_on_device=False,
+    ):
         try:
             size = 0
             seen = set()
@@ -917,6 +988,54 @@ def cached_conditioning(fn):
         )
 
     return wrapped
+
+
+def cached_image_features(model, encode, pixel_values, image_grid_thw):
+    """Cache individual packed images and encode all missing references together."""
+    cache = _inference_cache(model)
+    # Sharded encoders need the batch-wide hit vote. Changing ViT batch
+    # shapes can also change BF16 rounding in deterministic runs.
+    if (
+        cache is None
+        or image_grid_thw is None
+        or not cache.max_bytes
+        or torch.are_deterministic_algorithms_enabled()
+        or get_bool_env_var("SGLANG_ENABLE_DETERMINISTIC_INFERENCE")
+        or (model_parallel_is_initialized() and get_tp_group().world_size > 1)
+    ):
+        return encode(pixel_values, image_grid_thw)
+
+    grid = image_grid_thw.cpu()
+    images = pixel_values.split(grid.prod(-1).tolist())
+    method = encode.__name__ + ".image"
+    keys = [
+        cache._cache_key(model, method, (image, row), {})
+        for image, row in zip(images, grid, strict=True)
+    ]
+    if not keys or None in keys:
+        return encode(pixel_values, image_grid_thw)
+
+    features = {}
+    missing = []
+    for i, key in enumerate(keys):
+        if key in features:
+            continue
+        features[key] = cache._lookup(model, method, key)
+        if features[key] is _CACHE_MISS:
+            missing.append(i)
+
+    if missing:
+        if len(missing) == len(images):
+            pixels, layout = pixel_values, grid
+        else:
+            pixels = torch.cat([images[i] for i in missing])
+            layout = grid[missing]
+        cache.misses += len(missing)
+        with cache.scope(enabled=False):
+            outputs = encode(pixels, layout)
+        for i, output in zip(missing, outputs, strict=True):
+            features[keys[i]] = cache._store(model, method, keys[i], output)
+    return tuple(features[key] for key in keys)
 
 
 def cached_vae_encode(fn):
