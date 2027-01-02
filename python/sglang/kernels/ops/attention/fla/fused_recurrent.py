@@ -41,7 +41,8 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     IS_KDA: tl.constexpr,
 ):
     # Sequence-heads on grid axis 0: axes 1 and 2 stop at 65535.
-    i_nh, i_v, i_k = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    i_nh = tl.program_id(0).to(tl.int64)
+    i_v, i_k = tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
     if IS_VARLEN:
@@ -213,7 +214,8 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
 ):
     # Sequence-heads on grid axis 0: axis 1 stops at 65535.
-    i_nh, i_v = tl.program_id(0), tl.program_id(1)
+    i_nh = tl.program_id(0).to(tl.int64)
+    i_v = tl.program_id(1)
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
 
@@ -450,7 +452,9 @@ def fused_recurrent_kda_packed_decode_kernel(
     """KDA packed decode: same shape as the GDN packed decode kernel, but
     with a per-K gate (``a`` is ``[B, HV*K]`` and ``dt_bias`` is ``[HV*K]``),
     so the state decay is a per-K vector ``exp(g)`` rather than a scalar."""
-    i_v, i_n, i_hv = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    i_v = tl.program_id(0)
+    i_n = tl.program_id(1).to(tl.int64)
+    i_hv = tl.program_id(2).to(tl.int64)
     i_h = i_hv // (HV // H)
 
     o_k = tl.arange(0, BK)
@@ -957,7 +961,8 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
     HAS_EAGLE_TREE_CUSTOM_ATTN_MASK: tl.constexpr,
 ):
     # Sequence-heads on grid axis 0: axes 1 and 2 stop at 65535.
-    i_nh, i_v, i_k = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    i_nh = tl.program_id(0).to(tl.int64)
+    i_v, i_k = tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
     if IS_VARLEN:
@@ -1031,7 +1036,7 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
                 parent_step_idx = tl.sum(
                     tl.where(token_indices == step_idx, parent_idx_tokens, 0)
                 )
-                step_offset = parent_step_idx * HV * K * V
+                step_offset = parent_step_idx.to(tl.int64) * HV * K * V
                 cache_ptr = (
                     intermediate_states_buffer
                     + cache_idx * cache_steps * HV * K * V
@@ -1072,7 +1077,7 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
         if CACHE_INTERMEDIATE_STATES:
             if cache_idx >= 0:
                 # Compute cache pointer for this step
-                step_offset = step_idx * HV * K * V
+                step_offset = tl.cast(step_idx, tl.int64) * HV * K * V
                 cache_ptr = (
                     intermediate_states_buffer
                     + cache_idx * cache_steps * HV * K * V
