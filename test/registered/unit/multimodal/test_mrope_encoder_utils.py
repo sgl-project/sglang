@@ -326,5 +326,358 @@ class TestPerFrameVideoGrid(CustomTestCase):
         self.assertEqual(delta.flatten().tolist(), [12 - 16])
 
 
+def _reference_get_rope_index(
+    spatial_merge_size,
+    image_token_id,
+    video_token_id,
+    vision_start_token_id,
+    model_type,
+    tokens_per_second=None,
+    input_ids=None,
+    image_grid_thw=None,
+    video_grid_thw=None,
+    second_per_grid_ts=None,
+):
+    """Token-by-token PyTorch oracle matching the pre-vectorization contract."""
+    if (
+        model_type not in ("qwen2_vl", "qwen2_5_vl", "paddleocr_vl")
+        and video_grid_thw is not None
+    ):
+        video_grid_thw = torch.repeat_interleave(
+            video_grid_thw, video_grid_thw[:, 0], dim=0
+        )
+        video_grid_thw[:, 0] = 1
+
+    if input_ids is not None and (
+        image_grid_thw is not None or video_grid_thw is not None
+    ):
+        position_ids = torch.ones(
+            3,
+            input_ids.shape[0],
+            input_ids.shape[1],
+            dtype=input_ids.dtype,
+            device=input_ids.device,
+        )
+        deltas = []
+        image_index, video_index = 0, 0
+        for i, row in enumerate(input_ids):
+            vision_starts = torch.argwhere(row == vision_start_token_id).squeeze(1)
+            vision_tokens = row[vision_starts + 1]
+            remain_images = int((vision_tokens == image_token_id).sum())
+            remain_videos = int((vision_tokens == video_token_id).sum())
+            tokens = row.tolist()
+            chunks = []
+            st = 0
+            for _ in range(remain_images + remain_videos):
+                ed_image = (
+                    tokens.index(image_token_id, st)
+                    if image_token_id in tokens and remain_images > 0
+                    else len(tokens) + 1
+                )
+                ed_video = (
+                    tokens.index(video_token_id, st)
+                    if video_token_id in tokens and remain_videos > 0
+                    else len(tokens) + 1
+                )
+                if ed_image < ed_video:
+                    t, h, w = (int(x) for x in image_grid_thw[image_index])
+                    second_per_grid_t = 0
+                    image_index += 1
+                    remain_images -= 1
+                    ed = ed_image
+                else:
+                    t, h, w = (int(x) for x in video_grid_thw[video_index])
+                    second_per_grid_t = (
+                        second_per_grid_ts[video_index]
+                        if second_per_grid_ts is not None
+                        else 1.0
+                    )
+                    video_index += 1
+                    remain_videos -= 1
+                    ed = ed_video
+                llm_t, llm_h, llm_w = (
+                    t,
+                    h // spatial_merge_size,
+                    w // spatial_merge_size,
+                )
+                text_len = ed - st
+                st_idx = chunks[-1].max() + 1 if chunks else 0
+                chunks.append(torch.arange(text_len).view(1, -1).expand(3, -1) + st_idx)
+                if model_type in ("qwen2_5_vl", "paddleocr_vl"):
+                    t_index = (
+                        (
+                            torch.arange(llm_t).view(-1, 1).expand(-1, llm_h * llm_w)
+                            * second_per_grid_t
+                            * tokens_per_second
+                        )
+                        .long()
+                        .flatten()
+                    )
+                else:
+                    t_index = (
+                        torch.arange(llm_t)
+                        .view(-1, 1)
+                        .expand(llm_t, llm_h * llm_w)
+                        .reshape(-1)
+                    )
+                h_index = (
+                    torch.arange(llm_h)
+                    .view(1, -1, 1)
+                    .expand(llm_t, llm_h, llm_w)
+                    .reshape(-1)
+                )
+                w_index = (
+                    torch.arange(llm_w)
+                    .view(1, 1, -1)
+                    .expand(llm_t, llm_h, llm_w)
+                    .reshape(-1)
+                )
+                chunks.append(
+                    torch.stack([t_index, h_index, w_index]) + text_len + st_idx
+                )
+                st = ed + llm_t * llm_h * llm_w
+            if st < len(tokens):
+                st_idx = chunks[-1].max() + 1 if chunks else 0
+                chunks.append(
+                    torch.arange(len(tokens) - st).view(1, -1).expand(3, -1) + st_idx
+                )
+            llm_positions = torch.cat(chunks, dim=1).reshape(3, -1)
+            position_ids[..., i, :] = llm_positions.to(position_ids.device)
+            deltas.append(llm_positions.max() + 1 - len(row))
+        return position_ids, torch.tensor(deltas, device=input_ids.device).unsqueeze(1)
+
+    s = input_ids.shape[1]
+    position_ids = torch.arange(s).unsqueeze(0).expand(3, -1, -1).to(input_ids.device)
+    max_position_ids = position_ids.amax(dim=0, keepdim=False)
+    return position_ids, max_position_ids.amax(-1, keepdim=True) + 1 - s
+
+
+class TestGetRopeIndex(CustomTestCase):
+    """Exact parity and boundary invariants for vectorized get_rope_index."""
+
+    START, VIDEO, IMAGE, END = 10, 11, 12, 13
+
+    def _assert_matches_reference(self, **kwargs):
+        orig_inputs = {
+            k: v.clone() for k, v in kwargs.items() if isinstance(v, torch.Tensor)
+        }
+        positions, delta = get_rope_index(**kwargs)
+        expected_positions, expected_delta = _reference_get_rope_index(**kwargs)
+
+        self.assertTrue(torch.equal(positions, expected_positions))
+        self.assertTrue(torch.equal(delta, expected_delta))
+        self.assertEqual(positions.dtype, expected_positions.dtype)
+        self.assertEqual(positions.device, expected_positions.device)
+        self.assertEqual(delta.dtype, expected_delta.dtype)
+        self.assertEqual(delta.device, expected_delta.device)
+        for key, before in orig_inputs.items():
+            self.assertTrue(torch.equal(kwargs[key], before), f"mutated {key}")
+
+    def test_mixed_image_and_video_matches_reference_across_model_types(self):
+        """All supported M-RoPE model types match the reference on interleaved
+        image + multi-frame video prompts without mutating input grid tensors."""
+        all_models = (
+            "qwen2_vl",
+            "qwen2_5_vl",
+            "paddleocr_vl",
+            "qwen3_vl",
+            "qwen3_vl_moe",
+            "qwen3_5",
+            "qwen3_5_moe",
+            "qwen4_exp",
+            "intern_s2_preview",
+            "interns2_mobius",
+            "cosmos3_omni",
+            "cosmos3_edge",
+        )
+        for model_type in all_models:
+            with self.subTest(model_type=model_type):
+                img_block = [self.START] + [self.IMAGE] * 6 + [self.END]
+                if model_type in ("qwen2_vl", "qwen2_5_vl", "paddleocr_vl"):
+                    vid_part = [self.START] + [self.VIDEO] * 18 + [self.END]
+                    spg = (
+                        torch.tensor([0.3], dtype=torch.float32)
+                        if model_type in ("qwen2_5_vl", "paddleocr_vl")
+                        else None
+                    )
+                else:
+                    frame = [self.START] + [self.VIDEO] * 6 + [self.END]
+                    vid_part = [*frame, 20, *frame, 21, *frame]
+                    spg = None
+                ids = [1, *img_block, 2, *vid_part, 3, *img_block, 4]
+                self._assert_matches_reference(
+                    spatial_merge_size=2,
+                    image_token_id=self.IMAGE,
+                    video_token_id=self.VIDEO,
+                    vision_start_token_id=self.START,
+                    model_type=model_type,
+                    tokens_per_second=25,
+                    input_ids=torch.tensor([ids], dtype=torch.long),
+                    image_grid_thw=torch.tensor([[1, 4, 6], [1, 6, 4]]),
+                    video_grid_thw=torch.tensor([[3, 4, 6]]),
+                    second_per_grid_ts=spg,
+                )
+
+    def test_scaled_time_truncation_and_second_per_grid_ts_dtypes(self):
+        """Fractional second_per_grid_ts truncation matches PyTorch's exact
+        dtype promotion and tracks max(t_offsets) even when t_offsets collapse to 0."""
+        # Block 0: t=2, h=1, w=1 after merge (2 video tokens); 0.4 * 2 -> [0, 0]
+        # so next_pos must advance by 1, not t=2.
+        # Block 1: t=3, h=2, w=2 after merge (12 video tokens); exercises
+        # float32 vs float64 boundary values (0.3 * 25, 1/3 * 3, 0.7 * 2).
+        ids = (
+            [1, self.START]
+            + [self.VIDEO] * 2
+            + [self.END, 2, self.START]
+            + [self.VIDEO] * 12
+            + [self.END, 3]
+        )
+        input_ids = torch.tensor([ids], dtype=torch.long)
+        video_grid = torch.tensor([[2, 2, 2], [3, 4, 4]], dtype=torch.long)
+
+        for model_type in ("qwen2_5_vl", "paddleocr_vl"):
+            for spg, tps in (
+                (None, 2),
+                ([0.4, 0.3], 25),
+                ([0.4, 1.0 / 3.0], 3),
+                (torch.tensor([0.4, 0.7], dtype=torch.float32), 2),
+                (torch.tensor([0.4, 0.3], dtype=torch.float64), 25),
+                (torch.tensor([0.4, 0.7], dtype=torch.float16), 2),
+                (torch.tensor([0.4, 0.7], dtype=torch.bfloat16), 2),
+                (torch.tensor([2, 3], dtype=torch.int64), 2),
+            ):
+                with self.subTest(
+                    model_type=model_type,
+                    spg=getattr(spg, "dtype", type(spg).__name__),
+                    tps=tps,
+                ):
+                    self._assert_matches_reference(
+                        spatial_merge_size=2,
+                        image_token_id=self.IMAGE,
+                        video_token_id=self.VIDEO,
+                        vision_start_token_id=self.START,
+                        model_type=model_type,
+                        tokens_per_second=tps,
+                        input_ids=input_ids,
+                        video_grid_thw=video_grid,
+                        second_per_grid_ts=spg,
+                    )
+
+    def test_multibatch_mixed_text_only_and_dtype_preservation(self):
+        """Multi-sample batches (B > 1) keep non-contiguous row writes intact,
+        handle text-only rows and trailing vision blocks, and preserve input dtype."""
+        row0 = [
+            1,
+            self.START,
+            self.IMAGE,
+            self.IMAGE,
+            self.END,
+            self.START,
+            self.VIDEO,
+            self.VIDEO,
+            self.VIDEO,
+            self.VIDEO,
+            self.END,
+            9,
+        ]
+        row1 = list(range(100, 112))  # text-only row inside a multimodal batch
+        row2 = [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            self.START,
+            self.VIDEO,
+            self.VIDEO,
+            self.VIDEO,
+            self.VIDEO,
+        ]  # ends directly on vision tokens (no trailing text)
+        for dtype in (torch.int64, torch.int32):
+            with self.subTest(dtype=dtype):
+                self._assert_matches_reference(
+                    spatial_merge_size=2,
+                    image_token_id=self.IMAGE,
+                    video_token_id=self.VIDEO,
+                    vision_start_token_id=self.START,
+                    model_type="qwen3_vl",
+                    input_ids=torch.tensor([row0, row1, row2], dtype=dtype),
+                    image_grid_thw=torch.tensor([[1, 2, 4]], dtype=dtype),
+                    video_grid_thw=torch.tensor([[1, 4, 4], [1, 4, 4]], dtype=dtype),
+                )
+
+    def test_text_only_and_edge_cases(self):
+        """Text-only fallback, zero-text-gap adjacent blocks, unprefixed token
+        cursor order, and unknown model_type RuntimeError all preserve contract."""
+        # 1. Text-only (both grids None)
+        self._assert_matches_reference(
+            spatial_merge_size=2,
+            image_token_id=self.IMAGE,
+            video_token_id=self.VIDEO,
+            vision_start_token_id=self.START,
+            model_type="qwen3_vl",
+            input_ids=torch.tensor([[1, 2, 3, 4, 5]], dtype=torch.long),
+        )
+
+        # 2. Adjacent vision blocks with zero separating text
+        ids_adjacent = [
+            self.START,
+            self.IMAGE,
+            self.IMAGE,
+            self.START,
+            self.VIDEO,
+            self.VIDEO,
+            self.VIDEO,
+            self.VIDEO,
+        ]
+        self._assert_matches_reference(
+            spatial_merge_size=2,
+            image_token_id=self.IMAGE,
+            video_token_id=self.VIDEO,
+            vision_start_token_id=self.START,
+            model_type="qwen3_vl",
+            input_ids=torch.tensor([ids_adjacent], dtype=torch.long),
+            image_grid_thw=torch.tensor([[1, 2, 4]]),
+            video_grid_thw=torch.tensor([[1, 4, 4]]),
+        )
+
+        # 3. Forward-cursor semantics when an image token appears before vision_start
+        ids_unprefixed = [
+            self.IMAGE,
+            self.IMAGE,
+            self.START,
+            self.IMAGE,
+            self.IMAGE,
+            self.END,
+        ]
+        self._assert_matches_reference(
+            spatial_merge_size=2,
+            image_token_id=self.IMAGE,
+            video_token_id=self.VIDEO,
+            vision_start_token_id=self.START,
+            model_type="qwen3_vl",
+            input_ids=torch.tensor([ids_unprefixed], dtype=torch.long),
+            image_grid_thw=torch.tensor([[1, 2, 4]]),
+        )
+
+        # 4. Unknown model_type raises RuntimeError
+        with self.assertRaisesRegex(
+            RuntimeError, "Unimplemented model type: unknown_vlm"
+        ):
+            get_rope_index(
+                spatial_merge_size=2,
+                image_token_id=self.IMAGE,
+                video_token_id=self.VIDEO,
+                vision_start_token_id=self.START,
+                model_type="unknown_vlm",
+                input_ids=torch.tensor(
+                    [[self.START, self.IMAGE, self.IMAGE, self.END]]
+                ),
+                image_grid_thw=torch.tensor([[1, 2, 4]]),
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
