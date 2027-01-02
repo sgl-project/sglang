@@ -174,6 +174,7 @@ class DeepseekMHARocmForwardMixin:
         kv_a, _ = latent_cache.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
         latent_cache = latent_cache.unsqueeze(1)
 
+        kv_a_quanted = None
         if _use_aiter_gfx95 and _is_block_scale_fp8(self.kv_b_proj):
             emit_transposed_scale = emit_transposed_bpreshuffle_scale(
                 kv_a.shape[0],
@@ -230,6 +231,9 @@ class DeepseekMHARocmForwardMixin:
             and sum(forward_batch.extend_prefix_lens_cpu) != 0
         )
         if kv_refetched:
+            # The fused quantization above only covers the new tokens. After
+            # restoring a prefix, project the full, already normalized KV below.
+            kv_a_quanted = None
             if (
                 self.use_dsa
                 and self.kv_cache_dtype == "fp8_e4m3"
@@ -272,13 +276,7 @@ class DeepseekMHARocmForwardMixin:
                 )
             )[0]
         else:
-            # kv_a_quanted holds only the extend tokens; a refetched kv_a also
-            # holds the cached prefix, so it must be projected unquantized.
-            if (
-                _use_aiter_gfx95
-                and _is_block_scale_fp8(self.kv_b_proj)
-                and not kv_refetched
-            ):
+            if kv_a_quanted is not None:
                 kv = self.kv_b_proj(kv_a_quanted)[0]
             else:
                 kv = self.kv_b_proj(kv_a)[0]
