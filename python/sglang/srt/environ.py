@@ -1421,6 +1421,7 @@ class Envs:
     # ROCm/AITER path. Requires GPU_MAX_HW_QUEUES>=5 to avoid HW-queue serialization.
     SGLANG_ROCM_USE_MULTI_STREAM = EnvBool(False)
     SGLANG_ROCM_SMALLM_MOE = EnvBool(True)
+    SGLANG_ROCM_SMALLM_MOE_GFX942 = EnvBool(False)
     SGLANG_ROCM_SMALLM_FP8_BS = EnvBool(True)
     # gfx950 GLM-5.3 prefill sparse attention reads the KV pool through a window below
     # 2 GiB so Triton keeps its buffer-op lowering (kernels/ops/attention/dsa/triton_sparse_mla)

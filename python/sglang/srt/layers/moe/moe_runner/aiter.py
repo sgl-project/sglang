@@ -301,6 +301,41 @@ class AiterRunnerCore(MoeRunnerCore):
 
         apply_aiter_small_moe_sort_patch()
 
+    def _try_smallm_gfx942(self, runner_input, quant_info, a1_scale, extra):
+        from aiter.ops.flydsl.moe_common import GateMode
+
+        from sglang.kernels.ops.moe.smallm_moe_gfx942 import try_smallm_moe_gfx942
+        from sglang.srt.runtime_context import get_parallel
+
+        if (
+            self.config.activation != "silu"
+            or runner_input.quant_type != AiterQuantType.PER_128X128
+            or a1_scale is not None
+            or runner_input.num_local_tokens is not None
+            or runner_input.output_dtype not in (None, torch.bfloat16)
+            or quant_info.doweight_stage1
+            or quant_info.b13 is not None
+            or quant_info.b2 is not None
+            or extra.get("no_combine")
+            or extra.get("output") is not None
+            or extra.get("gate_mode") != GateMode.SEPARATED.value
+        ):
+            return None
+        first_expert = 0
+        if quant_info.expert_mask is not None:
+            first_expert = get_parallel().moe_ep_rank * quant_info.w13_weight.shape[0]
+        return try_smallm_moe_gfx942(
+            runner_input.hidden_states,
+            quant_info.w13_weight,
+            quant_info.w2_weight,
+            runner_input.topk_weights,
+            runner_input.topk_ids,
+            quant_info.w13_scale,
+            quant_info.w2_scale,
+            first_expert,
+            quant_info.swiglu_limit,
+        )
+
     def run(
         self,
         runner_input: AiterRunnerInput,
@@ -421,6 +456,12 @@ class AiterRunnerCore(MoeRunnerCore):
             if output is not None:
                 extra["output"] = output
         extra["moe_sorting_dispatch_policy"] = _MOE_SORTING_DISPATCH_POLICY
+
+        # gfx942 fp8 kernels for decode batches (SGLANG_ROCM_SMALLM_MOE_GFX942=1 enables)
+        if envs.SGLANG_ROCM_SMALLM_MOE_GFX942.get():
+            out = self._try_smallm_gfx942(runner_input, quant_info, a1_scale, extra)
+            if out is not None:
+                return AiterRunnerOutput(hidden_states=out)
 
         # gfx950 small-M MXFP4 kernel (on by default, SGLANG_ROCM_SMALLM_MOE=0 disables): same layouts as aiter, bf16 activations.
         if (
