@@ -10,8 +10,7 @@ from typing import Iterator
 import numpy as np
 import torch
 
-from sglang.multimodal_gen.configs.pipeline_configs import WanI2V480PConfig
-from sglang.multimodal_gen.configs.pipeline_configs.mova import MOVAPipelineConfig
+from sglang.multimodal_gen.configs.pipeline_configs import is_config
 from sglang.multimodal_gen.configs.task_type import ModelTaskType, get_request_task_type
 from sglang.multimodal_gen.runtime.cache.conditioning import cached_condition_image
 from sglang.multimodal_gen.runtime.pipelines_core.request_utils import (
@@ -288,7 +287,7 @@ class InputValidationStage(PipelineStage):
             # TODO: should we store in a new field: pixel values?
             batch.condition_image = img
 
-        elif isinstance(server_args.pipeline_config, WanI2V480PConfig):
+        elif is_config(server_args.pipeline_config, "WanI2V480PConfig"):
             # TODO: could we merge with above?
             # resize image only, Wan2.1 I2V
             if isinstance(batch.condition_image, list):
@@ -332,7 +331,7 @@ class InputValidationStage(PipelineStage):
             batch.height = height
             batch.width = width
 
-        elif issubclass(type(server_args.pipeline_config), MOVAPipelineConfig):
+        elif is_config(server_args.pipeline_config, "MOVAPipelineConfig"):
             # resize image only, MOVA
             image = batch.condition_image
             if isinstance(image, list):

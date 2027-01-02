@@ -202,6 +202,9 @@ def test_a_deferred_pipeline_that_fails_to_import_is_resolved_again(
 
 
 def test_every_importable_builtin_pipeline_matches_the_index(undiscovered_pipelines):
+    registry.register_builtin_configs()
+    named_by_configs = dict(registry._PIPELINE_CONFIG_REGISTRY)
+    registry._PIPELINE_CONFIG_REGISTRY.clear()
     indexed = {
         name: (
             registry.get_pipeline_names(name),
@@ -210,6 +213,8 @@ def test_every_importable_builtin_pipeline_matches_the_index(undiscovered_pipeli
         for name in registry._BUILTIN_MODULES
     }
     assert not registry._PIPELINE_REGISTRY
+    for name in named_by_configs.keys() & indexed.keys():
+        assert indexed[name][1] == named_by_configs[name], name
     registry._PIPELINE_CONFIG_REGISTRY.clear()
     registry.get_registered_pipeline_names()
     builtins = {
@@ -1267,3 +1272,43 @@ assert not heavy, heavy
         [sys.executable, "-c", code], capture_output=True, text=True, timeout=600
     )
     assert result.returncode == 0, result.stderr[-2000:]
+
+
+def test_a_worker_imports_the_configs_of_its_model_only():
+    """A worker takes the launcher's answer about its model, and the modules that
+    serve every model do not import the configs of one."""
+    model_path = "black-forest-labs/FLUX.1-dev"
+    info = registry._get_config_info(model_path)
+    code = f"""
+import sys
+from sglang.multimodal_gen import registry
+from sglang.multimodal_gen.runtime.managers import gpu_worker, scheduler
+
+registry.use_resolved_config_names({registry.get_resolved_config_names(model_path)!r})
+info = registry._get_config_info({model_path!r})
+# A process that starts workers itself passes the answer on.
+assert registry.get_resolved_config_names({model_path!r})
+print(info.sampling_param_cls.__name__, info.pipeline_config_cls.__name__)
+package = "sglang.multimodal_gen.configs.pipeline_configs."
+print(*sorted(name[len(package):] for name in sys.modules if name.startswith(package)))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=600
+    )
+    assert result.returncode == 0, result.stderr[-2000:]
+    classes, modules = result.stdout.splitlines()[-2:]
+    assert classes.split() == [
+        info.sampling_param_cls.__name__,
+        info.pipeline_config_cls.__name__,
+    ]
+    assert modules.split() == ["base", "flux", "hunyuan", "model_deployment_config"]
+
+
+def test_is_config_names_the_defining_modules():
+    from sglang.multimodal_gen.configs import pipeline_configs
+
+    for name in pipeline_configs._EXPORTS:
+        config = object.__new__(getattr(pipeline_configs, name))
+        assert pipeline_configs.is_config(config, name), name
+        assert pipeline_configs.is_config(config, "PipelineConfig"), name
+    assert not pipeline_configs.is_config(config, "WanT2V480PConfig")

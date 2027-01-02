@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import zmq
 
-from sglang.multimodal_gen.configs.pipeline_configs.pi05 import Pi05PipelineConfig
+from sglang.multimodal_gen.configs.pipeline_configs import is_config
 from sglang.multimodal_gen.runtime.distributed.utils import broadcast_pyobj
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -34,7 +34,7 @@ class Pi05SegmentSchedulerMixin:
     def _pi05_segments_enabled(self) -> bool:
         config = self.server_args.pipeline_config
         return (
-            isinstance(config, Pi05PipelineConfig) and config.enable_segmented_actions
+            is_config(config, "Pi05PipelineConfig") and config.enable_segmented_actions
         )
 
     def _is_pi05_segment_request(self, req: Any) -> bool:

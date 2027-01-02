@@ -15,7 +15,6 @@ import msgspec
 import torch
 from diffusers.image_processor import VaeImageProcessor
 
-from sglang.multimodal_gen.configs.pipeline_configs.pi05 import _DEFAULT_TOKENIZER_NAME
 from sglang.srt.utils.media_wire import MediaDecoder, MediaEncoder
 
 
@@ -34,7 +33,7 @@ class ConfigEncoder(MediaEncoder):
         if type(obj) is addict.Dict:
             # attention options support attribute access in the worker
             return ["attention_options", self.pack(dict(obj))]
-        if type(obj) is type(_DEFAULT_TOKENIZER_NAME):
+        if type(obj).__qualname__ == "_DefaultTokenizerName":
             return ["default_tokenizer"]
         if type(obj) is VaeImageProcessor:
             return ["vae_processor", self.pack(dict(obj.config))]
@@ -90,6 +89,10 @@ class ConfigDecoder(MediaDecoder):
             (options,) = args
             return addict.Dict(self.unpack(options))
         if tag == "default_tokenizer":
+            from sglang.multimodal_gen.configs.pipeline_configs.pi05 import (
+                _DEFAULT_TOKENIZER_NAME,
+            )
+
             return _DEFAULT_TOKENIZER_NAME
         if tag == "vae_processor":
             return VaeImageProcessor.from_config(self.unpack(args[0]))

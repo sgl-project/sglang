@@ -74,6 +74,7 @@ CONFIG_CLASSES_BY_PIPELINE = {
     "Flux3ActionPipeline": ["sglang.multimodal_gen.configs.pipeline_configs.flux3_action:Flux3ActionPipelineConfig", "sglang.multimodal_gen.configs.sample.flux3_action:Flux3ActionSamplingParams"],
     "Flux3ImagePipeline": ["sglang.multimodal_gen.configs.pipeline_configs.flux3_image:Flux3ImagePipelineConfig", "sglang.multimodal_gen.configs.pipeline_configs.flux3_image:Flux3ImageSamplingParams"],
     "HiDreamO1ImagePipeline": ["sglang.multimodal_gen.configs.pipeline_configs.hidream_o1_image:HiDreamO1ImagePipelineConfig", "sglang.multimodal_gen.configs.sample.hidream_o1_image:HiDreamO1ImageSamplingParams"],
+    "JoyEchoPipeline": ["sglang.multimodal_gen.configs.pipeline_configs.joy_echo:JoyEchoPipelineConfig", "sglang.multimodal_gen.configs.sample.joy_echo:JoyEchoSamplingParams"],
     "Kandinsky6TI2VAPipeline": ["sglang.multimodal_gen.configs.pipeline_configs.kandinsky6:Kandinsky6TI2VAPipelineConfig", "sglang.multimodal_gen.configs.sample.kandinsky6:Kandinsky6TI2VASamplingParams"],
     "Kandinsky6SRPipeline": ["sglang.multimodal_gen.configs.pipeline_configs.kandinsky6_sr:Kandinsky6SRPipelineConfig", "sglang.multimodal_gen.configs.sample.kandinsky6_sr:Kandinsky6SRSamplingParams"],
     "Krea2Pipeline": ["sglang.multimodal_gen.configs.pipeline_configs.krea2:Krea2PipelineConfig", "sglang.multimodal_gen.configs.sample.krea2:Krea2SamplingParams"],

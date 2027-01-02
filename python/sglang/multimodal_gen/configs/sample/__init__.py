@@ -1,24 +1,22 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
-from sglang.multimodal_gen.configs.sample.action import ActionSamplingParams
-from sglang.multimodal_gen.configs.sample.diffusers_generic import (
-    DiffusersGenericSamplingParams,
-)
-from sglang.multimodal_gen.configs.sample.hidream_o1_image import (
-    HiDreamO1ImageSamplingParams,
-)
-from sglang.multimodal_gen.configs.sample.ideogram import Ideogram4SamplingParams
-from sglang.multimodal_gen.configs.sample.lingbot_video_moe import (
-    LingBotVideoMoESamplingParams,
-)
-from sglang.multimodal_gen.configs.sample.lingbot_vla_v2 import (
-    LingBotVLA2SamplingParams,
-)
-from sglang.multimodal_gen.configs.sample.pi05 import Pi05SamplingParams
-from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
-from sglang.multimodal_gen.configs.sample.sensenova_u1 import (
-    SenseNovaU1SamplingParams,
-)
+from sglang.multimodal_gen.configs.lazy_exports import lazy_exports
+
+# Every model's configs are here, and a process runs one model.
+_EXPORTS = {
+    "ActionSamplingParams": "action",
+    "DiffusersGenericSamplingParams": "diffusers_generic",
+    "HiDreamO1ImageSamplingParams": "hidream_o1_image",
+    "Ideogram4SamplingParams": "ideogram",
+    "LingBotVideoMoESamplingParams": "lingbot_video_moe",
+    "LingBotVLA2SamplingParams": "lingbot_vla_v2",
+    "Pi05SamplingParams": "pi05",
+    "SamplingParams": "sampling_params",
+    "SenseNovaU1SamplingParams": "sensenova_u1",
+}
+
+
+__getattr__, __dir__ = lazy_exports(globals(), _EXPORTS)
 
 __all__ = [
     "SamplingParams",

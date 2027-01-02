@@ -25,11 +25,8 @@ from sglang.multimodal_gen.configs.attention_roles import (
     AttentionRole,
     split_component_role_key,
 )
+from sglang.multimodal_gen.configs.pipeline_configs import is_config
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
-from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import (
-    LTX2PipelineConfig,
-    is_ltx23_native_variant,
-)
 from sglang.multimodal_gen.configs.quantization.nunchaku import NunchakuSVDQuantArgs
 from sglang.multimodal_gen.configs.quantization.qvg_kv import QVGKVQuantArgs
 from sglang.multimodal_gen.configs.sample.lora import parse_lora_paths
@@ -1263,9 +1260,14 @@ class ServerArgs(DisaggServerArgsMixin):
         )
 
     def _is_ltx23_two_stage_pipeline(self) -> bool:
-        return is_ltx2_two_stage_pipeline_name(self.pipeline_class_name) and (
-            self._is_ltx23_model_path(self.model_path)
-            or is_ltx23_native_variant(self.pipeline_config.vae_config.arch_config)
+        if not is_ltx2_two_stage_pipeline_name(self.pipeline_class_name):
+            return False
+        from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import (
+            is_ltx23_native_variant,
+        )
+
+        return self._is_ltx23_model_path(self.model_path) or is_ltx23_native_variant(
+            self.pipeline_config.vae_config.arch_config
         )
 
     def _uses_ltx23_high_memory_resident_two_stage_mode(self) -> bool:
@@ -1316,8 +1318,8 @@ class ServerArgs(DisaggServerArgsMixin):
                 self._parse_attention_backend_config(self.attention_backend_config)
             )
 
-        if self.backend != Backend.DIFFUSERS and isinstance(
-            self.pipeline_config, LTX2PipelineConfig
+        if self.backend != Backend.DIFFUSERS and is_config(
+            self.pipeline_config, "LTX2PipelineConfig"
         ):
             text_backend = self.component_attention_backends.get("text_encoder")
             if text_backend != "torch_sdpa":

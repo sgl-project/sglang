@@ -107,22 +107,30 @@ class ServerArgsPayload:
 
     data: bytes = field(repr=False)
     bindings: tuple[tuple[str, str], ...] = field(repr=False)
+    config_names: tuple = field(default=(), repr=False)
 
     @classmethod
     def capture(cls, server_args: ServerArgs) -> ServerArgsPayload:
+        from sglang.multimodal_gen import registry
         from sglang.multimodal_gen.runtime.managers.config_wire import ConfigEncoder
 
         encoder = ConfigEncoder()
         data = encoder.encode(server_args)
-        return cls(data, tuple(encoder.bindings))
+        config_names = registry.get_resolved_config_names(
+            getattr(server_args, "model_path", None),
+            (getattr(server_args, "component_paths", None) or {}).get("transformer"),
+        )
+        return cls(data, tuple(encoder.bindings), config_names)
 
     def materialize(self) -> ServerArgs:
+        from sglang.multimodal_gen import registry
         from sglang.multimodal_gen.runtime.managers.config_wire import ConfigDecoder
         from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
         server_args = ConfigDecoder(self.bindings).decode(self.data)
         if not isinstance(server_args, ServerArgs):
             raise TypeError("Bootstrap payload did not contain diffusion ServerArgs")
+        registry.use_resolved_config_names(self.config_names)
         return server_args
 
 

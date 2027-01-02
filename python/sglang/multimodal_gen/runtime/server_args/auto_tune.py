@@ -10,10 +10,8 @@ import sys
 from typing import TYPE_CHECKING, Iterable
 
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.pipeline_configs import is_config
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
-from sglang.multimodal_gen.configs.pipeline_configs.diffusers_generic import (
-    DiffusersGenericPipelineConfig,
-)
 from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config import (
     ModelDeploymentConfig,
 )
@@ -334,7 +332,7 @@ class ServerArgsAutoTuner:
 
         known_name = get_non_diffusers_pipeline_name(args.model_path)
         name = args.pipeline_class_name or known_name
-        if name is None or isinstance(config, DiffusersGenericPipelineConfig):
+        if name is None or is_config(config, "DiffusersGenericPipelineConfig"):
             return config.checkpoint_subfolder(args)
         # the config of an external pipeline may not state the rule
         pipeline_cls = get_imported_pipeline_class(name)
@@ -1144,8 +1142,8 @@ class ServerArgsAutoTuner:
 
     def _uses_diffusers_backend(self) -> bool:
         args = self.server_args
-        return args.backend == "diffusers" or isinstance(
-            args.pipeline_config, DiffusersGenericPipelineConfig
+        return args.backend == "diffusers" or is_config(
+            args.pipeline_config, "DiffusersGenericPipelineConfig"
         )
 
     def _effective_weight_tp_size(self) -> int:
@@ -1217,7 +1215,7 @@ class ServerArgsAutoTuner:
         # diffusers loads every component of the fallback pipeline in one dtype
         fallback_dtype = (
             resolve_precision(args, "dit", precision_attr="dit_precision")
-            if isinstance(args.pipeline_config, DiffusersGenericPipelineConfig)
+            if is_config(args.pipeline_config, "DiffusersGenericPipelineConfig")
             else None
         )
         has_fp8 = any(getattr(size, "fp8_params", 0) for size in sizes.values())

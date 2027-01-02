@@ -13,13 +13,7 @@ from sglang.multimodal_gen.configs.models.encoders.minimax_h3_qwen3vl import (
     MiniMaxH3Qwen3VLConfig,
 )
 from sglang.multimodal_gen.configs.models.encoders.qwen3 import Qwen3TextConfig
-from sglang.multimodal_gen.configs.pipeline_configs.longcat_image import (
-    LongCatImageEditPipelineConfig,
-    LongCatImagePipelineConfig,
-)
-from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
-    QwenImageEditPipelineConfig,
-)
+from sglang.multimodal_gen.configs.pipeline_configs import is_config
 from sglang.multimodal_gen.runtime.distributed import (
     get_encoder_data_parallel_group,
     get_local_torch_device,
@@ -776,13 +770,14 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
             model_cls, _ = ModelRegistry.resolve_model_cls(
                 model_config.arch_config.architectures
             )
-            model_config.enable_image_understanding = isinstance(
+            model_config.enable_image_understanding = is_config(
                 server_args.pipeline_config,
-                (QwenImageEditPipelineConfig, LongCatImageEditPipelineConfig),
+                "QwenImageEditPipelineConfig",
+                "LongCatImageEditPipelineConfig",
             )
             # longcat consumes the padded body without an attention cache
-            model_config.honor_cache_free_padding_mask = isinstance(
-                server_args.pipeline_config, LongCatImagePipelineConfig
+            model_config.honor_cache_free_padding_mask = is_config(
+                server_args.pipeline_config, "LongCatImagePipelineConfig"
             )
             keep_mapping = component_starts_on_cpu and (
                 current_platform.is_mps()

@@ -1,67 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
 """Serving contract for the original Robbyant LingBot-VLA-2.0 releases."""
 
-import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
 
+from sglang.multimodal_gen.configs.checkpoint_detection import (  # noqa: F401
+    LINGBOT_VLA2_HF_PATHS as LINGBOT_VLA2_HF_PATHS,
+)
+from sglang.multimodal_gen.configs.checkpoint_detection import (
+    ROBOTWIN_REPO as ROBOTWIN_REPO,
+)
+from sglang.multimodal_gen.configs.checkpoint_detection import (
+    ROBOTWIN_SUBDIR as ROBOTWIN_SUBDIR,
+)
+from sglang.multimodal_gen.configs.checkpoint_detection import (
+    is_lingbot_vla2_package,
+)
+from sglang.multimodal_gen.configs.checkpoint_detection import (
+    local_checkpoint_layout as local_checkpoint_layout,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 
-ROBOTWIN_REPO = "robbyant/lingbot-vla-v2-6b-robotwin"
-ROBOTWIN_SUBDIR = "checkpoints/global_step_50000/hf_ckpt"
-LINGBOT_VLA2_HF_PATHS = ["robbyant/lingbot-vla-v2-6b", ROBOTWIN_REPO]
 QWEN3_VL_MODEL_ID = "Qwen/Qwen3-VL-4B-Instruct"
 QWEN3_VL_REVISION = "ebb281ec70b05090aa6165b016eac8ec08e71b17"
 BASE_CAMERAS = ("camera_top", "camera_wrist_left", "camera_wrist_right")
 ROBOTWIN_CAMERAS = ("cam_high", "cam_left_wrist", "cam_right_wrist")
-# Both releases have a minimal config.json shared by other Qwen3-VL policies.
-# Confirm the action, sparse expert, and visual branches in the original index.
-_POLICY_WEIGHTS = {
-    "model.action_in_proj.weight",
-    "model.qwenvl_with_expert.qwen_expert.model.layers.0.mlp.shared_expert.up_proj.weight",
-    "model.qwenvl_with_expert.qwenvl.model.visual.patch_embed.proj.weight",
-}
-
-
-def local_checkpoint_layout(path: Path) -> tuple[Path, Path | None]:
-    """Resolve a release root or its original nested RoboTwin hf_ckpt."""
-    path = Path(path).expanduser().absolute()
-    # Keep the recipe beside the release even when hf_ckpt is a symlink,
-    # and also recognize aliases pointing into the original release layout.
-    for weights in (path, path.resolve()):
-        if weights.name == "hf_ckpt" and weights.parent.parent.name == "checkpoints":
-            recipe = weights.parents[2] / "lingbotvla_cli.yaml"
-            if not recipe.is_file():
-                raise FileNotFoundError(f"RoboTwin raw weights require {recipe}")
-            return weights, recipe
-    recipe = path / "lingbotvla_cli.yaml"
-    if recipe.is_file() or (path / ROBOTWIN_SUBDIR).is_dir():
-        if not recipe.is_file():
-            raise FileNotFoundError(f"RoboTwin raw weights require {recipe}")
-        return path / ROBOTWIN_SUBDIR, recipe
-    return path, None
-
-
-def is_lingbot_vla2_package(model_path: str) -> bool:
-    """Identify renamed local releases by their original checkpoint metadata."""
-    try:
-        path = Path(model_path).expanduser()
-        if not path.is_dir():
-            return False
-        weights, _ = local_checkpoint_layout(path)
-        config = json.loads((weights / "config.json").read_bytes())
-        if not isinstance(config, dict) or config.get("vlm_family") != "qwen3_vl":
-            return False
-        index = json.loads((weights / "model.safetensors.index.json").read_bytes())
-        return (
-            isinstance(index, dict)
-            and isinstance(index.get("weight_map"), dict)
-            and _POLICY_WEIGHTS.issubset(index["weight_map"])
-        )
-    except (OSError, ValueError):
-        return False
 
 
 def _recipe_features(data: dict, key: str) -> list[tuple]:
@@ -284,10 +249,7 @@ class LingBotVLA2PipelineConfig(PipelineConfig):
 
 def register():
     from sglang.multimodal_gen.configs.sample import LingBotVLA2SamplingParams
-    from sglang.multimodal_gen.registry import (
-        KNOWN_NON_DIFFUSERS_DIFFUSION_MODEL_PATTERNS,
-        register_configs,
-    )
+    from sglang.multimodal_gen.registry import register_configs
 
     register_configs(
         sampling_param_cls=LingBotVLA2SamplingParams,
@@ -295,7 +257,3 @@ def register():
         hf_model_paths=LINGBOT_VLA2_HF_PATHS,
         model_detectors=[lambda name: name.lower() == "lingbotvla2pipeline"],
     )
-    for path in LINGBOT_VLA2_HF_PATHS:
-        KNOWN_NON_DIFFUSERS_DIFFUSION_MODEL_PATTERNS[path.lower()] = (
-            "LingBotVLA2Pipeline"
-        )

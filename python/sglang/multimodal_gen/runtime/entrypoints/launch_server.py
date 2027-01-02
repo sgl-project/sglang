@@ -19,6 +19,7 @@ import uvicorn
 from sglang.multimodal_gen.registry import (
     defer_pipeline_import,
     is_pipeline_import_deferred,
+    register_builtin_configs,
 )
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import ShutdownReq
@@ -643,6 +644,9 @@ def launch_http_server_only(
     # the workers have their spec.
     from sglang.multimodal_gen.runtime.entrypoints.http_server import create_app
 
+    # Registered already unless the model is a single .safetensors file with its
+    # pipeline's name, and a request must not wait for it.
+    register_builtin_configs()
     init_diffusion_tracing(server_args, "DiffHTTPServer")
 
     # set for endpoints to access global_server_args

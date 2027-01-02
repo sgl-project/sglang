@@ -2,6 +2,7 @@
 from sglang.multimodal_gen.configs.pipeline_configs.joy_echo import (
     JoyEchoPipelineConfig,
 )
+from sglang.multimodal_gen.configs.sample.joy_echo import JoyEchoSamplingParams
 from sglang.multimodal_gen.runtime.pipelines.ltx_2_pipeline import (
     _add_ltx2_front_stages,
     _BaseLTX2Pipeline,
@@ -26,6 +27,8 @@ from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
 class JoyEchoPipeline(_BaseLTX2Pipeline):
     pipeline_name = "JoyEchoPipeline"
+    pipeline_config_cls = JoyEchoPipelineConfig
+    sampling_params_cls = JoyEchoSamplingParams
     is_video_pipeline = True
 
     def __init__(self, *args, **kwargs):

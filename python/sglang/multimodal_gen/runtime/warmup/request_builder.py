@@ -26,8 +26,6 @@ from dataclasses import fields, replace
 from typing import Any
 
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
-from sglang.multimodal_gen.configs.sample.ltx_2_5 import LTX25SamplingParams
-from sglang.multimodal_gen.configs.sample.nomas import NomasSamplingParams
 from sglang.multimodal_gen.configs.sample.sampling_params import (
     SamplingParams,
     align_num_frames_for_num_gpus,
@@ -146,15 +144,15 @@ def _resolve_default_sampling_size(
     unless the caller explicitly overrode width or height."""
     width = sampling_defaults.width
     height = sampling_defaults.height
-    if not (
-        isinstance(sampling_defaults, LTX25SamplingParams)
-        and is_ltx2_two_stage_pipeline_name(server_args.pipeline_class_name)
+    two_stage_size = getattr(sampling_defaults, "two_stage_default_size", None)
+    if two_stage_size is None or not is_ltx2_two_stage_pipeline_name(
+        server_args.pipeline_class_name
     ):
         return width, height
     explicit = vars(sampling_defaults).get("_explicit_fields") or set()
     if explicit & {"width", "height"}:
         return width, height
-    return sampling_defaults.two_stage_default_size
+    return two_stage_size
 
 
 def _resolve_default_warmup_resolution(
@@ -395,7 +393,7 @@ def lighten_warmup_req(server_args: ServerArgs, req: Req) -> Req | None:
         return None
 
     # Explicit Nomas events must span exactly num_frames.
-    if not (isinstance(params, NomasSamplingParams) and params.segments is not None):
+    if getattr(params, "segments", None) is None:
         num_frames = params.num_frames or 1
         lighter_frames = _lighter_valid_num_frames(server_args, num_frames)
         if lighter_frames < num_frames:
