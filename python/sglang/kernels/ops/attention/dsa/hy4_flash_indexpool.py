@@ -6,6 +6,7 @@ Layout contract (shared with ``hunyuan_v4_flash.FlashIndexPool``):
   plus an fp32 scale in the DSA index-key cache, at the KV slot of the group's
   first token. A cache page holds ``PAGE`` tokens: the keys of the page first
   (``PAGE * 128`` bytes), then their scales (``PAGE * 4`` bytes).
+* On NPU each complete 4-token group starts with its key and FP32 scale.
 * Logical token ``t`` of a request lives at slot ``pages[b, t // 64] * 64 + t % 64``.
 * Rope is GPT-J style on the last 64 dims and emits the rotated half
   de-interleaved ([even pairs, odd pairs]); keys and queries share the layout.
@@ -171,6 +172,7 @@ def _pool_write_kernel(
     eps,
     RATIO: tl.constexpr,
     PAGE: tl.constexpr,
+    NPU_BYTES: tl.constexpr,
     MROPE: tl.constexpr,
     S1: tl.constexpr,
     S2: tl.constexpr,
@@ -208,6 +210,7 @@ def _pool_write_kernel(
         buf_page_stride,
         eps,
         PAGE,
+        NPU_BYTES,
     )
 
 
@@ -227,6 +230,7 @@ def _pool_group(
     buf_page_stride,
     eps,
     PAGE: tl.constexpr,
+    NPU_BYTES: tl.constexpr,
 ):
     rows = tl.arange(0, 16)
     d = tl.arange(0, 128)
@@ -256,10 +260,12 @@ def _pool_group(
     pooled = pooled.to(tl.bfloat16).to(tl.float32)
     q, scale = _rope_quant_row(pooled, pos, inv_freq_ptr)
     page = dst // PAGE
-    row = dst % PAGE
+    row = (dst % PAGE) * (NPU_BYTES // 128 if NPU_BYTES else 1)
     base = buf_ptr + page * buf_page_stride
     tl.store(base + row * 128 + d, q.to(tl.float8e4nv).to(tl.uint8, bitcast=True))
-    scale_ptr = (base + PAGE * 128 + row * 4).to(tl.pointer_type(tl.float32))
+    scale_ptr = (base + (row * 128 + 128 if NPU_BYTES else PAGE * 128 + row * 4)).to(
+        tl.pointer_type(tl.float32)
+    )
     tl.store(scale_ptr, scale)
 
 
@@ -288,6 +294,7 @@ def _decode_update_kernel(
     eps,
     RATIO: tl.constexpr,
     PAGE: tl.constexpr,
+    NPU_BYTES: tl.constexpr,
     MROPE: tl.constexpr,
     S1: tl.constexpr,
     S2: tl.constexpr,
@@ -362,6 +369,7 @@ def _decode_update_kernel(
             buf_page_stride,
             eps,
             PAGE,
+            NPU_BYTES,
         )
 
 
@@ -422,6 +430,9 @@ def indexpool_decode_update(
         eps,
         RATIO=4,
         PAGE=page_size,
+        NPU_BYTES=index_buf.stride(0) // page_size
+        if index_buf.device.type == "npu"
+        else 0,
         MROPE=mrope,
         S1=mrope_section[1] if mrope else 0,
         S2=mrope_section[2] if mrope else 0,
@@ -457,6 +468,7 @@ def _verify_update_kernel(
     BLOCK_W: tl.constexpr,
     RATIO: tl.constexpr,
     PAGE: tl.constexpr,
+    NPU_BYTES: tl.constexpr,
     MROPE: tl.constexpr,
     S1: tl.constexpr,
     S2: tl.constexpr,
@@ -549,6 +561,7 @@ def _verify_update_kernel(
             buf_page_stride,
             eps,
             PAGE,
+            NPU_BYTES,
         )
 
 
@@ -615,6 +628,9 @@ def indexpool_verify_update(
         BLOCK_W=triton.next_power_of_2(width),
         RATIO=4,
         PAGE=page_size,
+        NPU_BYTES=index_buf.stride(0) // page_size
+        if index_buf.device.type == "npu"
+        else 0,
         MROPE=mrope,
         S1=mrope_section[1] if mrope else 0,
         S2=mrope_section[2] if mrope else 0,
@@ -665,6 +681,9 @@ def indexpool_pool_write(
         eps,
         RATIO=member_slots.shape[1],
         PAGE=page_size,
+        NPU_BYTES=index_buf.stride(0) // page_size
+        if index_buf.device.type == "npu"
+        else 0,
         num_warps=4,
         **mrope,
     )
@@ -691,6 +710,7 @@ def _logits_kernel(
     H: tl.constexpr,
     RATIO: tl.constexpr,
     PAGE: tl.constexpr,
+    NPU_BYTES: tl.constexpr,
     BLOCK_G: tl.constexpr,
     WRITE_LENGTHS: tl.constexpr,
 ):
@@ -723,6 +743,7 @@ def _logits_kernel(
                 H,
                 RATIO,
                 PAGE,
+                NPU_BYTES,
                 BLOCK_G,
             )
     else:
@@ -748,6 +769,7 @@ def _logits_kernel(
                 H,
                 RATIO,
                 PAGE,
+                NPU_BYTES,
                 BLOCK_G,
             )
 
@@ -770,6 +792,7 @@ def _logits_block(
     H: tl.constexpr,
     RATIO: tl.constexpr,
     PAGE: tl.constexpr,
+    NPU_BYTES: tl.constexpr,
     BLOCK_G: tl.constexpr,
 ):
     groups = gb * BLOCK_G + tl.arange(0, BLOCK_G)
@@ -783,7 +806,7 @@ def _logits_block(
     )
     slot = page * 64 + tok % 64
     kpage = slot // PAGE
-    krow = slot % PAGE
+    krow = (slot % PAGE) * (NPU_BYTES // 128 if NPU_BYTES else 1)
     d = tl.arange(0, 128)
     kbase = buf_ptr + kpage * buf_page_stride
     k = (
@@ -796,7 +819,9 @@ def _logits_block(
         .to(tl.bfloat16)
     )
     ks = tl.load(
-        (kbase + PAGE * 128 + krow * 4).to(tl.pointer_type(tl.float32)),
+        (kbase + (krow * 128 + 128 if NPU_BYTES else PAGE * 128 + krow * 4)).to(
+            tl.pointer_type(tl.float32)
+        ),
         mask=live,
         other=0.0,
     )
@@ -831,6 +856,7 @@ def _logits_rows_kernel(
     H: tl.constexpr,
     RATIO: tl.constexpr,
     PAGE: tl.constexpr,
+    NPU_BYTES: tl.constexpr,
     BLOCK_R: tl.constexpr,
     BLOCK_G: tl.constexpr,
     WRITE_LENGTHS: tl.constexpr,
@@ -886,7 +912,7 @@ def _logits_rows_kernel(
             ).to(tl.int64)
             slot = page * 64 + tok % 64
             kpage = slot // PAGE
-            krow = slot % PAGE
+            krow = (slot % PAGE) * (NPU_BYTES // 128 if NPU_BYTES else 1)
             kbase = buf_ptr + kpage * buf_page_stride
             k = (
                 tl.load(
@@ -898,7 +924,9 @@ def _logits_rows_kernel(
                 .to(tl.bfloat16)
             )
             ks = tl.load(
-                (kbase + PAGE * 128 + krow * 4).to(tl.pointer_type(tl.float32)),
+                (kbase + (krow * 128 + 128 if NPU_BYTES else PAGE * 128 + krow * 4)).to(
+                    tl.pointer_type(tl.float32)
+                ),
                 mask=live_g,
                 other=0.0,
             )
@@ -933,7 +961,7 @@ def _logits_rows_kernel(
                         ).to(tl.int64)
                         slot = page * 64 + tok % 64
                         kbase = buf_ptr + (slot // PAGE) * buf_page_stride
-                        krow = slot % PAGE
+                        krow = (slot % PAGE) * (NPU_BYTES // 128 if NPU_BYTES else 1)
                         k = (
                             tl.load(
                                 kbase[:, None] + krow[:, None] * 128 + d[None, :],
@@ -944,9 +972,14 @@ def _logits_rows_kernel(
                             .to(tl.bfloat16)
                         )
                         ks = tl.load(
-                            (kbase + PAGE * 128 + krow * 4).to(
-                                tl.pointer_type(tl.float32)
-                            ),
+                            (
+                                kbase
+                                + (
+                                    krow * 128 + 128
+                                    if NPU_BYTES
+                                    else PAGE * 128 + krow * 4
+                                )
+                            ).to(tl.pointer_type(tl.float32)),
                             mask=live,
                             other=0.0,
                         )
@@ -999,7 +1032,7 @@ def indexpool_logits(
             lengths.zero_()
         return out
     block = 64
-    if rows >= _LOGITS_ROW_BLOCK_MIN_ROWS:
+    if rows >= _LOGITS_ROW_BLOCK_MIN_ROWS and q_fp8.device.type != "npu":
         block_r, block, warps = _LOGITS_ROWS_CONFIG
         row_blocks = triton.cdiv(rows, block_r)
         group_blocks = triton.cdiv(num_groups, block)
@@ -1029,6 +1062,9 @@ def indexpool_logits(
             H=heads,
             RATIO=4,
             PAGE=page_size,
+            NPU_BYTES=index_buf.stride(0) // page_size
+            if index_buf.device.type == "npu"
+            else 0,
             BLOCK_R=block_r,
             BLOCK_G=block,
             WRITE_LENGTHS=write_lengths,
@@ -1054,6 +1090,9 @@ def indexpool_logits(
         H=heads,
         RATIO=4,
         PAGE=page_size,
+        NPU_BYTES=index_buf.stride(0) // page_size
+        if index_buf.device.type == "npu"
+        else 0,
         BLOCK_G=block,
         WRITE_LENGTHS=write_lengths,
         num_warps=4,

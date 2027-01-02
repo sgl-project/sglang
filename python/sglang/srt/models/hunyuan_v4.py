@@ -567,6 +567,8 @@ def hyv4_mrope_rows_are_equal(forward_mode):
 
 
 class HYV4Attention(DeepseekV2AttentionMLA):
+    _hy4_flash_sparse_mla = False
+
     def __init__(
         self,
         config,
@@ -838,6 +840,10 @@ class HYV4Attention(DeepseekV2AttentionMLA):
         if hasattr(backend, "use_mha") and backend.use_mha is not False:
             backend.use_mha = False
         method = super().dispatch_attn_forward_method(forward_batch)
+        # Keep the Flash custom indexer, rotary embedding and gate in the
+        # generic sparse MLA path. The attention backend still executes on NPU.
+        if method == AttnForwardMethod.DSA_NPU and self._hy4_flash_sparse_mla:
+            return AttnForwardMethod.MLA
         if method != AttnForwardMethod.MLA:
             raise RuntimeError("HYV4 requires the sparse MLA attention path")
         return method
