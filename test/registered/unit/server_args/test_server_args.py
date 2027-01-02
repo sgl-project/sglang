@@ -1348,6 +1348,69 @@ class TestPrepareServerArgs(CustomTestCase):
             ):
                 resolve("fp8", meta, device="cpu" if arch == "cpu" else "cuda")
 
+    def test_builtin_bf16_nextn_draft_moe(self):
+        """BF16 NextN must accept one-sided dispatch without overriding the target."""
+        from sglang.srt.arg_groups.overrides import (
+            _speculative_moe_runner_default,
+            run_post_process_pass,
+        )
+
+        cutedsl = "flashinfer_cutedsl"
+        trtllm = "flashinfer_trtllm"
+        a2a = "flashinfer_nvlink_one_sided"
+        defaults = dict(
+            model_path="dummy",
+            quantization="modelopt_fp4",
+            moe_runner_backend=cutedsl,
+            moe_a2a_backend=a2a,
+            speculative_algorithm="EAGLE",
+        )
+        deepseek = "DeepseekV3ForCausalLM"
+        for changes, expected in (
+            ({}, trtllm),
+            (dict(architecture=deepseek), trtllm),
+            (
+                dict(
+                    architecture="DeepseekV32ForCausalLM",
+                    speculative_algorithm="NEXTN",
+                    speculative_moe_a2a_backend=a2a,
+                ),
+                trtllm,
+            ),
+            (dict(architecture=deepseek, is_sm100=False), cutedsl),
+            (dict(architecture=deepseek, model_dtype=torch.float16), cutedsl),
+            (dict(architecture="GlmMoeDsaForCausalLM"), cutedsl),
+            (dict(speculative_draft_model_quantization="unquant"), trtllm),
+            (
+                dict(architecture=deepseek, speculative_moe_runner_backend="auto"),
+                "auto",
+            ),
+            (dict(speculative_moe_a2a_backend="none"), cutedsl),
+            (dict(moe_a2a_backend="none"), cutedsl),
+            (dict(speculative_draft_model_path="external"), cutedsl),
+            (dict(speculative_algorithm="STANDALONE"), cutedsl),
+            (dict(quantization="fp8"), cutedsl),
+            (dict(speculative_draft_model_quantization="fp8"), cutedsl),
+        ):
+            kwargs = defaults | changes
+            architecture = kwargs.pop(
+                "architecture", "Glm5NextForConditionalGeneration"
+            )
+            is_sm100 = kwargs.pop("is_sm100", True)
+            model_dtype = kwargs.pop("model_dtype", torch.bfloat16)
+            with self.subTest(**changes), override_platform(is_sm100=is_sm100):
+                args = ServerArgs(**kwargs)
+                args._model_config = SimpleNamespace(
+                    dtype=model_dtype,
+                    hf_config=SimpleNamespace(architectures=[architecture]),
+                )
+                handle_missing_default_values(args)
+                run_post_process_pass(args, _speculative_moe_runner_default)
+                self.assertEqual(resolution_result(args, "moe_runner_backend"), cutedsl)
+                self.assertEqual(
+                    resolution_result(args, "speculative_moe_runner_backend"), expected
+                )
+
     def test_draft_moe_runner_backend_explicitness(self):
         # The draft's NVFP4 MoE layers take their own answer from the draft's
         # resolved MoE choices: a draft backend the user passed is

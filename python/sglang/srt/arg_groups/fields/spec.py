@@ -241,7 +241,14 @@ class Spec(msgspec.Struct):
     speculative_moe_runner_backend: A[
         Optional[str],
         Arg(
-            help="Choose the runner backend for MoE in speculative decoding. Defaults to --moe-runner-backend, except flashinfer_megamoe defaults the draft to flashinfer_trtllm (draft layers are typically unquantized, which flashinfer_megamoe's global-expert-id dispatch doesn't support).",
+            help=(
+                "Choose the runner backend for MoE in speculative decoding. "
+                "Defaults to --moe-runner-backend, except flashinfer_megamoe "
+                "defaults the draft to flashinfer_trtllm. On SM10x, NVFP4 "
+                "targets using flashinfer_cutedsl and one-sided FlashInfer A2A "
+                "also default built-in BF16 drafts using the DeepSeek V3 NextN "
+                "or GLM-5-Next loader to flashinfer_trtllm."
+            ),
             choices=MOE_RUNNER_BACKEND_CHOICES,
             resolvable=True,
         ),

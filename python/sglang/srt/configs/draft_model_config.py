@@ -110,6 +110,22 @@ def _lookup_entry(
     return by_algo.get(None)
 
 
+def modelopt_fp4_draft_experts_are_unquantized(
+    target_arch: str, speculative_algorithm: str
+) -> bool:
+    """Whether the built-in NextN loader drops inherited FP4 for expert weights."""
+    # GLM-5-Next uses a custom rewrite and the same NextN loader as DeepSeek.
+    if target_arch == "Glm5NextForConditionalGeneration":
+        return True
+    rule = _lookup_entry(
+        _DRAFT_ARCH_HANDLERS.get(target_arch, {}), speculative_algorithm
+    )
+    return (
+        isinstance(rule, _DraftModelArchRule)
+        and rule.draft_arch == "DeepseekV3ForCausalLMNextN"
+    )
+
+
 def _configure_namespaced_dspark_draft(model_config: Any) -> None:
     from sglang.srt.speculative.dspark_components.dspark_config import (
         resolve_namespaced_dspark_draft_config,
