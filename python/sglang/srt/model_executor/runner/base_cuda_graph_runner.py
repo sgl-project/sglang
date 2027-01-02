@@ -22,6 +22,7 @@ from abc import abstractmethod
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Tuple
 
+from sglang.srt import platforms
 from sglang.srt.configs.model_config import is_deepseek_dsa
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.layers.cp.cp_decode_attn_tp import can_defer_cp_decode_attn_tp
@@ -81,8 +82,9 @@ def get_batch_sizes_to_capture(
 ) -> Tuple[List[int], List[int]]:
     """Build the (capture_bs, compile_bs) lists for the decode runner.
 
-    Filters cuda_graph_config[decode].bs by attention-tp/cp alignment
-    constraints and clamps to req_to_token_pool.size.
+    Applies attention TP/CP alignment by default. Platforms that own
+    alignment and compilation get only configured sizes within the request
+    limit, with an empty compile list.
     """
 
     capture_bs = list(get_exec().graph.cuda_graph_config.decode.bs)
@@ -90,6 +92,11 @@ def get_batch_sizes_to_capture(
     dllm_config = DllmConfig.from_server_args(model_runner.server_args)
     if dllm_config is not None and dllm_config.requires_separate_context_encoding:
         num_max_requests = min(num_max_requests, dllm_config.max_running_requests)
+
+    if platforms.current_platform.capabilities.uses_unaligned_decode_graph_buckets:
+        capture_bs = sorted({bs for bs in capture_bs if 0 < bs <= num_max_requests})
+        assert capture_bs, "No configured decode graph batch size fits the request pool"
+        return capture_bs, []
 
     # These are decode/verify/draft buckets, not CP-prefill buckets. On the
     # full-TP DSA dispatch path their rows are replicated across CP ranks, so
