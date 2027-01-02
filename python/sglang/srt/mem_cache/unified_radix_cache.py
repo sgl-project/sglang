@@ -928,6 +928,7 @@ class UnifiedRadixCache(BasePrefixCache):
             not self.enable_storage
             or self.linker is not None
             or self.host_memory_mode != "cache"
+            or self.is_write_back
             or self.pp_size > 1
         ):
             return None
@@ -938,7 +939,7 @@ class UnifiedRadixCache(BasePrefixCache):
             self.cache_controller.mem_pool_host.logical_size
             - self.token_to_kv_pool_allocator.size_full
         )
-        return max(0, spare // 2)
+        return spare // 2 if spare > 0 else None
 
     def probes_external_store(self) -> bool:
         # PD decode has no linker load-back path; prefetch mode looks up on enqueue.

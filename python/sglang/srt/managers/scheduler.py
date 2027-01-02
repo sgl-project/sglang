@@ -5028,16 +5028,10 @@ class Scheduler(
         ):
             self._retry_storage_prefetch(req, storage_hit_end)
 
-    def _storage_prefetch_window(self) -> Optional[int]:
-        # A PD prefill server looks up on arrival: bootstrap takes the wait.
-        if self.disaggregation_mode != DisaggregationMode.NULL:
-            return None
-        return self.tree_cache.storage_prefetch_window()
-
     def _prefetch_queue_head(self) -> None:
         """Look L3 up for requests close to admission; a prefix loaded earlier is
         evicted from host memory before a long queue reaches it."""
-        window = self._storage_prefetch_window()
+        window = self.tree_cache.storage_prefetch_window()
         if window is None:
             return
         for req in take_unprefetched_in_window(self.waiting_queue, window):
@@ -5137,7 +5131,7 @@ class Scheduler(
                 return
             if self._abort_on_queued_limit(req):
                 return
-            if self._storage_prefetch_window() is None:
+            if self.tree_cache.storage_prefetch_window() is None:
                 self._prefetch_kvcache(req)
             if self.uocr_runtime is None:
                 move([req], self.waiting_queue)
@@ -5580,6 +5574,7 @@ class Scheduler(
             self.tree_cache.check_hicache_events()
             if self.enable_hicache_storage and should_retry_storage_prefetch:
                 self._process_storage_prefetch_retries()
+                # A PD prefill server looks up on arrival: bootstrap takes the wait.
                 if self.disaggregation_mode == DisaggregationMode.NULL:
                     self._prefetch_queue_head()
 
@@ -6402,7 +6397,7 @@ class Scheduler(
     def _prefetch_ready(self, req: Req) -> bool:
         if (
             req.storage_prefetch_last_match_len is None
-            and self._storage_prefetch_window() is not None
+            and self.tree_cache.storage_prefetch_window() is not None
         ):
             # The scan is past the window; one lookup at a time still makes progress
             # when the policy admits in another order than the queue's.
