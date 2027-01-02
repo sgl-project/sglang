@@ -766,9 +766,30 @@ class TestCapEviction(FastFileTestBase):
         evictor = store._evictor
         self.assertTrue(evictor.reserve(key, 60, key="page"))
         evictor.touch(key, store._page_path(key), size=20)
+        self.assertFalse(store.set("other", _t(40)))
         with mock.patch("os.path.getsize", side_effect=PermissionError):
             evictor.abort(key)
         self.assertEqual(evictor.snapshot()["total_bytes"], 60)
+
+    def test_delayed_stat_preserves_a_newer_commit(self):
+        """An old read must not free space already occupied by a new page."""
+        store = self.make_backend(max_size=80)
+        self.assertTrue(store.set("page", _t(20)))
+        self.assertTrue(store.set("filler", _t(80)))
+        key = store._get_suffixed_key("page")
+        getsize = os.path.getsize
+
+        def delayed_stat(path):
+            with mock.patch("os.path.getsize", getsize):
+                self.assertTrue(store.set("page", _t(20)))
+                observed = getsize(path)
+                self.assertTrue(store.set("page", _t(60)))
+                return observed
+
+        with mock.patch("os.path.getsize", delayed_stat):
+            store._evictor.touch(key, store._page_path(key))
+        self.assertTrue(store.set("other", _t(40)))
+        self.assertFalse(store.exists("page"))
 
     def test_transient_read_error_keeps_the_page(self):
         b = self.make_backend(max_size="200")
