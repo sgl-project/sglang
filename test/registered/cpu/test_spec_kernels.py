@@ -853,6 +853,45 @@ class TestBuildTreeKernelEfficient(CustomTestCase):
                 depths, mask.sum(dim=1).to(torch.int64) - 1, atol=0, rtol=0
             )
 
+    def test_build_tree_invalid_params(self):
+        """Non-positive topk, depth, or draft_token_num must raise instead of crashing."""
+        bs = 1
+        seq_lens = torch.tensor([5], dtype=torch.int64)
+        cases = [
+            (0, 2, 3, (bs, 1), (bs, 2), "topk must be positive"),
+            (-1, 2, 3, (bs, 1), (bs, 2), "topk must be positive"),
+            (1, 0, 3, (bs, 0), (bs, 2), "depth must be positive"),
+            (1, 2, 0, (bs, 2), (bs, 0), "draft_token_num must be positive"),
+        ]
+        for topk, depth, draft_token_num, parent_shape, sel_shape, message in cases:
+            with self.subTest(topk=topk, depth=depth, draft_token_num=draft_token_num):
+                parent_list = torch.zeros(parent_shape, dtype=torch.int64)
+                selected_index = torch.zeros(sel_shape, dtype=torch.int64)
+                n_draft = max(draft_token_num, 1)
+                tree_mask = torch.full(
+                    (bs * n_draft * n_draft,), True, dtype=torch.bool
+                )
+                positions = torch.zeros(bs * n_draft, dtype=torch.int64)
+                retrieve_buf = torch.full((3, bs, n_draft), -1, dtype=torch.int64)
+                retrieve_index, retrieve_next_token, retrieve_next_sibling = (
+                    retrieve_buf
+                )
+                with self.assertRaisesRegex(RuntimeError, message):
+                    torch.ops.sgl_kernel.build_tree_kernel_efficient_cpu(
+                        parent_list,
+                        selected_index,
+                        seq_lens,
+                        tree_mask,
+                        positions,
+                        retrieve_index,
+                        retrieve_next_token,
+                        retrieve_next_sibling,
+                        topk,
+                        depth,
+                        draft_token_num,
+                        TreeMaskMode.QLEN_ONLY,
+                    )
+
 
 class TestReconstructIndicesFromTreeMask(CustomTestCase):
     """reconstruct_indices_from_tree_mask on CPU (NGRAM verify metadata),

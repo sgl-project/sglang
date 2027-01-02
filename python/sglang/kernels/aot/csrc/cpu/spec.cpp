@@ -330,6 +330,10 @@ void build_tree_kernel_efficient_cpu(
       tree_mask_mode == 0 || tree_mask_mode == 1,
       "build_tree_kernel_efficient_cpu: only FULL_MASK (0) and QLEN_ONLY (1) are supported, got ",
       tree_mask_mode);
+  TORCH_CHECK(topk > 0, "build_tree_kernel_efficient_cpu: topk must be positive, got ", topk);
+  TORCH_CHECK(depth > 0, "build_tree_kernel_efficient_cpu: depth must be positive, got ", depth);
+  TORCH_CHECK(
+      draft_token_num > 0, "build_tree_kernel_efficient_cpu: draft_token_num must be positive, got ", draft_token_num);
 
   const auto index_dtype = parent_list.scalar_type();
   int64_t bs = parent_list.size(0);
