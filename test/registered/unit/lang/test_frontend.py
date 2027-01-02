@@ -7,6 +7,7 @@ import os
 import shutil
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -27,6 +28,21 @@ from sglang.test.test_utils import CustomTestCase
 from sglang.utils import http_request
 
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
+
+
+class TestFrontendImports(CustomTestCase):
+    def test_server_args_does_not_import_requests(self):
+        """Importing server arguments must not load requests via the frontend."""
+        code = (
+            "import sys\n"
+            "import sglang.srt.server_args\n"
+            "if 'requests' in sys.modules:\n"
+            "    sys.exit('server_args imported requests')"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, timeout=120
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class _SglangServerHandler(BaseHTTPRequestHandler):

@@ -8,7 +8,6 @@ from typing import Dict, List, Optional, Union
 import aiohttp
 import msgspec
 import msgspec.structs
-import requests
 
 from sglang.lang.backend.base_backend import BaseBackend
 from sglang.lang.chat_template import get_chat_template, get_chat_template_by_model_path
@@ -379,6 +378,8 @@ class Runtime:
             *args: Additional arguments passed to ServerArgs.
             **kwargs: Additional keyword arguments passed to ServerArgs.
         """
+        import requests
+
         # We delay the import of any `sglang.srt` components in `sglang.lang`, so users can run
         # client code without installing SRT server and its dependency if they want.
         from sglang.srt.entrypoints.http_server import launch_server
@@ -535,6 +536,8 @@ class Runtime:
         lora_path: Optional[List[Optional[str]]] = None,
         session_id: Optional[str] = None,
     ):
+        import requests
+
         json_data = {
             "text": prompt,
             "sampling_params": sampling_params,
@@ -555,6 +558,8 @@ class Runtime:
         self,
         prompt: Union[str, List[str], List[Dict], List[List[Dict]]],
     ):
+        import requests
+
         json_data = {"text": prompt}
         response = requests.post(self.url + "/encode", json=json_data)
         return json.dumps(response.json())
