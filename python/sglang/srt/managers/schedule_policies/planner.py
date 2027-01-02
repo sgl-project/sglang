@@ -43,6 +43,7 @@ from sglang.srt.runtime_context import get_disagg, get_memory
 from sglang.srt.utils.common import ceil_align, ceil_div
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.policy_sandbox import WaitingQueueSandbox
     from sglang.srt.managers.req import Req
 
 logger = logging.getLogger(__name__)
@@ -226,6 +227,10 @@ class SchedulePlanner:
         self._forced_skip = ForcedChunkSkip(
             envs.SGLANG_TEST_FORCE_SKIP_CHUNK_PROB.get()
         )
+        self._waiting_sandbox: Optional[WaitingQueueSandbox] = None
+
+    def set_waiting_sandbox(self, sandbox: Optional[WaitingQueueSandbox]) -> None:
+        self._waiting_sandbox = sandbox
 
     def calc_priority(
         self,
@@ -245,13 +250,14 @@ class SchedulePlanner:
                 if r.prefill_queue_clock is None:
                     r.prefill_queue_clock = consensus_now
         if (
-            self._bounded is not None
+            self._waiting_sandbox is None
+            and self._bounded is not None
             and self._bounded.refresh(waiting_queue)
             and self.on_bounded_lpm_state_change is not None
         ):
             self.on_bounded_lpm_state_change(self._bounded.active)
 
-        if self.bounded_lpm_active:
+        if self._waiting_sandbox is None and self.bounded_lpm_active:
             self._long_lpm_head_passes.clear()
             self._bounded.reset_skipped()
             # Non-members keep the FCFS refresh cadence and cap.
@@ -262,7 +268,11 @@ class SchedulePlanner:
         if self._lpm_with_priority or (
             self._is_lpm and len(waiting_queue) > WAITING_QUEUE_PREFIX_MATCH_MAX
         ):
-            return self._sort_lpm_with_priority(waiting_queue, bootstrap_queue)
+            return self._sort_lpm_with_priority(
+                waiting_queue,
+                bootstrap_queue,
+                processed_tokens=processed_tokens,
+            )
         self._long_lpm_head_passes.clear()
 
         ranker = self._active_ranker(waiting_queue)
@@ -278,6 +288,7 @@ class SchedulePlanner:
             # gamma-Ada measures latency from a request's first ranking pass.
             self.uniboost_gamma_ada.stamp_first_seen(waiting_queue)
         plan = ranker.match_plan
+        temporary_deprioritized: Set[int] = set()
         if isinstance(plan, NoMatch):
             # Cache-agnostic policies sort without matching; match anyway so the load
             # snapshot sees num_matched_prefix_tokens.
@@ -301,8 +312,15 @@ class SchedulePlanner:
                 running_reqs=running_reqs,
             )
         else:
-            self._match_head_window(
+            temporary_deprioritized = self._match_head_window(
                 waiting_queue, ranker, processed_tokens, running_reqs
+            )
+
+        if self._waiting_sandbox is not None:
+            waiting_queue = self._waiting_sandbox.rank(
+                waiting_queue,
+                processed_tokens=processed_tokens,
+                deprioritized_rids=temporary_deprioritized,
             )
 
         # A queue match already touched every request while matching.
@@ -311,7 +329,11 @@ class SchedulePlanner:
         return waiting_queue
 
     def _sort_lpm_with_priority(
-        self, waiting_queue: list[Req], bootstrap_queue: Iterable[Req]
+        self,
+        waiting_queue: list[Req],
+        bootstrap_queue: Iterable[Req],
+        *,
+        processed_tokens: int = 0,
     ) -> list[Req]:
         """Longest cached prefix first, within a priority if priorities are on.
 
@@ -330,6 +352,13 @@ class SchedulePlanner:
         temporary_deprioritized = self._compute_prefix_matches(
             head, self.ranker.match_plan.leader_key
         )
+        if self._waiting_sandbox is not None:
+            self._long_lpm_head_passes.clear()
+            return self._waiting_sandbox.rank(
+                head + tail,
+                processed_tokens=processed_tokens,
+                deprioritized_rids=temporary_deprioritized,
+            )
         head_order = {id(r): idx for idx, r in enumerate(head)}
         self.ranker.sort(head, temporary_deprioritized)
         if not self._lpm_with_priority and tail:
@@ -504,7 +533,7 @@ class SchedulePlanner:
         ranker: BaseRanker,
         processed_tokens: int,
         running_reqs: Optional[List[Req]],
-    ) -> None:
+    ) -> Set[int]:
         plan = ranker.match_plan
 
         def rank(queue: List[Req], temporary_deprioritized: Set[int]) -> None:
@@ -517,7 +546,7 @@ class SchedulePlanner:
 
         if self.tree_cache.disable:
             rank(waiting_queue, set())
-            return
+            return set()
         if len(waiting_queue) > plan.window:
             # Past the head window, a request is matched only when first seen
             # (new or retracted: last_node is None); its count may go stale.
@@ -540,6 +569,7 @@ class SchedulePlanner:
             # Shared-prefix followers wait at the end of their own priority.
             priority_sign = self._priority_fcfs.priority_sign
             waiting_queue.sort(key=lambda r: r.priority * priority_sign)
+        return temporary_deprioritized
 
     def poll_storage_prefetches(self, waiting_queue: Iterable[Req]) -> None:
         """Observe finished storage prefetches before ranking. Completion is

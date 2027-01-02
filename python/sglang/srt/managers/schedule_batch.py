@@ -61,6 +61,7 @@ from sglang.srt.layers.attention.mamba.prefill_track_metadata import (
     build_prefill_track_metadata,
 )
 from sglang.srt.managers.decode_rows import DecodeRows
+from sglang.srt.managers.policy_sandbox import get_active_retraction_sandbox
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, TokenIdRows
 from sglang.srt.mem_cache.allocation import (
@@ -265,6 +266,10 @@ def decode_retraction_order(reqs: List[Req]) -> List[int]:
     The retraction loop pops from the end of this list, so the least-preferred
     request is retracted first.
     """
+    sandbox = get_active_retraction_sandbox()
+    if sandbox is not None:
+        return sandbox.order(reqs)
+
     sorted_indices = list(range(len(reqs)))
 
     # TODO(lsyin): improve retraction policy for radix cache

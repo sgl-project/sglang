@@ -1,11 +1,47 @@
 from __future__ import annotations
 
+import logging
 import math
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Tuple, Union
+from typing import TYPE_CHECKING, Callable, Optional, Tuple, Union
+
+import msgspec
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.radix_cache import TreeNode
+    from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeNode
+
+logger = logging.getLogger(__name__)
+_FALLBACK_LOG_INTERVAL = 256
+
+
+class EvictionPolicyViolation(RuntimeError):
+    """Raised in strict invariant mode when a sandboxed eviction policy violates its contract."""
+
+
+class EvictionNodeView(msgspec.Struct, frozen=True):
+    """Read-only scalar projection of a radix tree node; hides mutable tree links and locks."""
+
+    last_access_time: float
+    creation_time: float
+    hit_count: int
+    priority: int
+    key_len: int
+    tlru_history_len: int = 0
+    tlru_cached_prefix_len: int = 0
+
+    @classmethod
+    def from_node(cls, node: Union[TreeNode, UnifiedTreeNode]) -> EvictionNodeView:
+        key_len = 0 if node.key is None else len(node.key)
+        return cls(
+            last_access_time=float(node.last_access_time),
+            creation_time=float(node.creation_time),
+            hit_count=int(node.hit_count),
+            priority=int(node.priority),
+            key_len=key_len,
+            tlru_history_len=int(node._tlru_history_len),
+            tlru_cached_prefix_len=int(node._tlru_cached_prefix_len),
+        )
 
 
 class EvictionStrategy(ABC):
@@ -135,3 +171,92 @@ class SLRUStrategy(EvictionStrategy):
 
         is_protected = 1 if node.hit_count >= self.protected_threshold else 0
         return (is_protected, node.last_access_time)
+
+
+def _normalize_priority_elements(
+    raw: Union[int, float, Tuple[Union[int, float], ...]],
+) -> Tuple[float, ...]:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = float(raw)
+        if not math.isfinite(val):
+            raise EvictionPolicyViolation(f"non-finite eviction priority: {raw!r}")
+        return (val,)
+    if isinstance(raw, tuple) and len(raw) > 0:
+        out = []
+        for item in raw:
+            if not isinstance(item, (int, float)) or isinstance(item, bool):
+                raise EvictionPolicyViolation(
+                    f"non-numeric tuple element in eviction priority: {item!r}"
+                )
+            val = float(item)
+            if not math.isfinite(val):
+                raise EvictionPolicyViolation(
+                    f"non-finite tuple element in eviction priority: {item!r}"
+                )
+            out.append(val)
+        return tuple(out)
+    raise EvictionPolicyViolation(
+        f"eviction priority must be a finite number or non-empty numeric tuple, got {raw!r}"
+    )
+
+
+class SandboxedEvictionStrategy(EvictionStrategy):
+    """Executes an untrusted eviction scorer over read-only views with total-order validation."""
+
+    def __init__(
+        self,
+        score_fn: Callable[
+            [EvictionNodeView], Union[int, float, Tuple[Union[int, float], ...]]
+        ],
+        *,
+        strict: Optional[bool] = None,
+    ):
+        self._score_fn = score_fn
+        self._strict = strict
+        self._arity: Optional[int] = None
+        self.fallback_count: int = 0
+
+    def _is_strict(self) -> bool:
+        if self._strict is not None:
+            return self._strict
+        from sglang.srt.environ import InvariantCheckLevel
+        from sglang.srt.utils.invariants import resolve_level
+
+        return resolve_level() >= InvariantCheckLevel.STRICT
+
+    def _handle_violation(
+        self, node: Union[TreeNode, UnifiedTreeNode], exc: Exception
+    ) -> Tuple[float, ...]:
+        if self._is_strict():
+            if isinstance(exc, EvictionPolicyViolation):
+                raise exc
+            raise EvictionPolicyViolation(
+                f"sandboxed eviction scorer failed: {exc!r}"
+            ) from exc
+        if self.fallback_count % _FALLBACK_LOG_INTERVAL == 0:
+            logger.warning(
+                "SandboxedEvictionStrategy falling back to LRU after violation: %s",
+                exc,
+            )
+        self.fallback_count += 1
+        if self._arity is None:
+            self._arity = 1
+        # Prefix 1 sorts fallback keys homogeneously after valid prefix-0 keys of matching arity.
+        recency = float(node.last_access_time)
+        if not math.isfinite(recency):
+            recency = 0.0
+        return (1.0, recency) + (0.0,) * (self._arity - 1)
+
+    def get_priority(self, node: Union[TreeNode, UnifiedTreeNode]) -> Tuple[float, ...]:
+        try:
+            view = EvictionNodeView.from_node(node)
+            elems = _normalize_priority_elements(self._score_fn(view))
+            if self._arity is None:
+                self._arity = len(elems)
+            elif len(elems) != self._arity:
+                raise EvictionPolicyViolation(
+                    f"inconsistent priority tuple arity: expected {self._arity}, got {len(elems)}"
+                )
+            return (0.0, *elems)
+        except Exception as exc:
+            return self._handle_violation(node, exc)
