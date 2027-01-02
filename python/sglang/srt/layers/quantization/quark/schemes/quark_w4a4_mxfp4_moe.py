@@ -269,8 +269,10 @@ _GFX942_W4A16_OPT_FLAGS = {
             1024: {},
             2048: dict(block_n=128, block_k=64, num_warps=4),
             4096: dict(block_n=128, block_k=64, num_warps=4),
-            8192: dict(block_n=128, block_k=64, num_warps=4),
-            16384: dict(block_m=64, block_n=128, block_k=64, num_warps=4),
+            # block_m=64, which triton_kernels picks here when it is unset, gave wrong
+            # values in some runs from about 11000 tokens on.
+            8192: dict(block_m=128, block_n=128, block_k=64, num_warps=4),
+            16384: dict(block_m=128, block_n=128, block_k=64, num_warps=4),
         },
     },
 }
