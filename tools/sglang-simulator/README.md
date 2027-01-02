@@ -366,6 +366,13 @@ A minimal simulator configuration looks like this:
 ```
 
 - `platform` describes the simulated accelerator and storage bandwidth.
+  `accelerator.name` selects a built-in profile such as `h20_sxm`. Other
+  `accelerator` fields override the profile, for example
+  `{"name": "h20_sxm", "hbm_capacity_gb": 141}`. A null field keeps the
+  profile's value, and `tflops` is a mapping from data type to TFLOPS whose
+  entries merge per data type. Another name takes only the fields it sets.
+  A field the accelerator does not define, such as a misspelled one, is an
+  error.
 - `predictor` selects forward-latency prediction. For debugging, use
   `"predictor": {"name": "linear", "base_ms": 10.0, "per_token_ms": 0.0}`.
   Both coefficients are optional. The predictor adds the base to the per-token
